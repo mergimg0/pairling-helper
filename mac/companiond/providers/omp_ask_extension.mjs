@@ -9,7 +9,7 @@
 // first is the answer and the other is dropped. When anything Pairling needs
 // is missing, the built-in is left alone.
 //
-// Checked against OMP 18.20.2.
+// Checked against OMP 18.20.2 and 19.2.1.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -42,16 +42,69 @@ function drop(file) {
 	}
 }
 
+// What OMP's terminal draws is anything with `render(width)` that returns
+// lines. A line wider than the terminal is an error there, so each is cut,
+// counting any character outside ASCII as two columns.
+function rows(texts) {
+	const cut = (text, width) => {
+		let used = 0;
+		let kept = "";
+		for (const char of text) {
+			used += char.charCodeAt(0) < 128 ? 1 : 2;
+			if (used > width) break;
+			kept += char;
+		}
+		return kept;
+	};
+	return { render: width => texts.map(text => cut(text, Math.max(1, width - 1))), invalidate() {} };
+}
+
+// A question or an answer may hold line breaks; a drawn row may not.
+const oneLine = text => String(text ?? "").replace(/\s+/g, " ").trim();
+
+// The finished question where OMP hands over no drawing of its own: each
+// question and what was answered. Without it OMP 19 shows the form's HTML and
+// the answer as JSON.
+const plainDrawing = {
+	renderCall() {
+		return rows([" ? Ask"]);
+	},
+	renderResult(result) {
+		try {
+			const answers = (result?.details?.answers ?? []).filter(answer => typeof answer?.answer === "string");
+			if (answers.length > 0) {
+				return rows(
+					answers.flatMap(answer => [
+						`   ${oneLine(answer.question ?? answer.name)}`,
+						`   ✔ ${oneLine(answer.answer)}`,
+					]),
+				);
+			}
+			const said = (result?.content ?? []).find(part => part?.type === "text" && part.text)?.text;
+			return rows(said ? [`   ${oneLine(said)}`] : []);
+		} catch {
+			return rows([]);
+		}
+	},
+};
+
 // What the stand-in takes from the built-in so that nothing else about a
 // question changes: how it is checked, that it needs no approval and runs
-// alone, and how the terminal draws it. Undefined when this OMP does not
-// offer all of it.
+// alone. Undefined when this OMP does not offer the tool itself.
+//
+// How the terminal draws the finished question is taken where OMP hands it
+// over: OMP 18 draws a tool with the pair the tool brings
+// (`askToolRenderer`). OMP 19 has no such pair and draws its own tools by
+// another way that an extension's tool does not get, so the plain drawing
+// above is used. Requiring the pair made this file stand aside on every
+// OMP 19, with nothing said, and no question could be answered from the phone.
 function builtInAsk() {
 	try {
 		const tool = new omp.AskTool({});
-		const drawn = omp.askToolRenderer;
 		if (tool.name !== "ask" || !tool.parameters) return;
-		if (typeof drawn?.renderCall !== "function" || typeof drawn?.renderResult !== "function") return;
+		const pair = omp.askToolRenderer;
+		const drawn =
+			typeof pair?.renderCall === "function" && typeof pair?.renderResult === "function" ? pair : plainDrawing;
 		return {
 			name: tool.name,
 			label: tool.label,

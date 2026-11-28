@@ -25,7 +25,7 @@ PROVIDER_RUNTIME_ASSETS = (
     ),
     (
         "omp_ask_extension.mjs",
-        "e823e6a71f16bd66e32b387bf03de39b1f8940c8f9d4ace966a7811345485dfb",
+        "26450b546491d5107fec22585e0c4dfb7489f4f966b287f8caff1311905e5a4e",
     ),
 )
 PROVIDER_RUNTIME_ASSET_DIGESTS = dict(PROVIDER_RUNTIME_ASSETS)
