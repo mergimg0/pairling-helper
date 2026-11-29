@@ -599,6 +599,23 @@ def asks_directory(*, home: Path | None = None) -> Path:
     return (home or Path.home()).joinpath(*_ASKS_DIRECTORY)
 
 
+def ask_extension_refusal(*, home: Path | None = None) -> str | None:
+    """Why the newest OMP session that has `ask` cannot take an answer from
+    the phone, as the extension wrote it down. None when it stood in, or has
+    not run. An OMP update that takes something the extension needs shows
+    here, where it used to show nowhere."""
+    path = (home or Path.home()) / ".claude" / "companion" / "omp-ask-extension.json"
+    try:
+        status = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(status, dict) or status.get("stands_in") is not False:
+        return None
+    version = f" (OMP {status['omp']})" if isinstance(status.get("omp"), str) else ""
+    reason = str(status.get("reason") or "no reason given")[:200]
+    return f"Questions in OMP sessions cannot be answered from the phone{version}: {reason}"
+
+
 def _ask_file(session_id, call_id, suffix: str, *, home: Path | None = None) -> Path | None:
     if (
         not isinstance(session_id, str) or not _ASK_SESSION_ID.fullmatch(session_id)
@@ -892,6 +909,9 @@ class OmpProviderAdapter(ProviderAdapter):
         else:
             notes = ("OMP has no reviewed managed launch entry.",)
             setup_actions = ("provider_review_required",)
+        refusal = ask_extension_refusal(home=self.home) if installed else None
+        if refusal:
+            notes = (*notes, refusal)
         return ProviderProbeResult(
             descriptor=self.descriptor,
             availability=ProviderAvailability(

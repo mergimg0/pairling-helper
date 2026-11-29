@@ -545,6 +545,25 @@ except Exception:
     _pending_review_collect = None
     _KeepAwakeManager = None
 
+try:
+    from providers.antigravity import (
+        conversation_facts as _antigravity_conversation_facts,
+        data_directory as _antigravity_data_directory,
+        open_conversations as _antigravity_open_conversations,
+        summaries_path as _antigravity_summaries_path,
+    )
+except Exception:
+    _antigravity_conversation_facts = None
+    _antigravity_data_directory = None
+    _antigravity_open_conversations = None
+    _antigravity_summaries_path = None
+
+# Harnesses whose sessions are listed and nothing more: no transcript and no
+# control. They are not session-capable providers, which launch and control.
+_DETECT_ONLY_SESSION_PROVIDERS = ("antigravity",)
+# Every provider whose open sessions are watched and closed with their process.
+_WATCHED_SESSION_PROVIDERS = ("claude", "codex", "omp", *_DETECT_ONLY_SESSION_PROVIDERS)
+
 
 def _provider_child_environment() -> dict[str, str]:
     if _managed_child_environment is not None:
@@ -2740,6 +2759,21 @@ def _session_lifecycle_projection(
             "control_allowed": False,
         }
     metadata = _registry_metadata_from_row(row)
+    if provider in _DETECT_ONLY_SESSION_PROVIDERS:
+        # Listed, never controlled: the process the scan found, still alive.
+        pid = int(row.get("pid") or 0)
+        alive = bool(
+            pid and _process_alive(pid) and _registry_process_birth_matches(row, pid)
+        )
+        turn = "running_turn" if str(row.get("state") or "") == "thinking" else "idle"
+        return {
+            "lifecycle_state": turn if alive else "unavailable",
+            "is_active": alive,
+            "is_terminal": False,
+            "is_removable": not alive,
+            "control_attachment": "none",
+            "control_allowed": False,
+        }
 
     if managed_lifecycle:
         driver_available = bool(row.get("driver_available"))
@@ -2948,6 +2982,8 @@ def _device_catalog_session(
         capabilities = list(CODEX_CONTROL_CAPABILITIES)
     elif provider == "claude":
         capabilities = list(CLAUDE_SESSION_CAPABILITIES)
+    elif provider in _DETECT_ONLY_SESSION_PROVIDERS:
+        capabilities = ["live_state"]
     elif provider == "omp" and metadata.get("terminal_only") is True:
         capabilities = [
             "live_state",
@@ -2978,6 +3014,10 @@ def _device_catalog_session(
         control_reason = (
             "Pairling cannot verify a live process or control attachment "
             "for this session."
+        )
+    elif provider in _DETECT_ONLY_SESSION_PROVIDERS:
+        control_reason = (
+            "Pairling lists this session. It cannot read or control it yet."
         )
     else:
         control_reason = row.get("control_reason") or row.get("blocked_reason")
@@ -3129,6 +3169,88 @@ def _device_catalog_session(
     return result
 
 
+def _listed_session_provider_ids() -> set[str]:
+    """Providers whose sessions the catalog lists: the visible session-capable
+    ones, and the detect-only ones the person has not hidden."""
+    return set(_visible_agent_provider_ids()) | (
+        set(_DETECT_ONLY_SESSION_PROVIDERS) - _excluded_provider_ids()
+    )
+
+
+_ANTIGRAVITY_RECHECKED_PIDS: set[int] = set()
+
+
+def _antigravity_reconcile_sessions() -> None:
+    """List each Antigravity session open in a terminal, and close the rows
+    whose process no longer holds its conversation.
+
+    A session is an `agy` process in a terminal that holds a conversation's
+    presence lock. `agy` takes the lock a moment after it starts, and nothing
+    it writes then is watched, so a young process without one is looked at
+    once more, three seconds on.
+    """
+    if _antigravity_open_conversations is None:
+        return
+    scan_ok, processes = _scan_provider_process_rows("antigravity")
+    if not scan_ok:
+        return
+    held = _antigravity_open_conversations(
+        [int(process["pid"]) for process in processes], home=HOME
+    )
+    if held is None:
+        return
+    live_ids: set[str] = set()
+    for process in processes:
+        pid = int(process["pid"])
+        native_id = held.get(pid)
+        started_at = _process_start_epoch(pid) or float(process.get("started_at") or 0)
+        if not native_id:
+            if pid not in _ANTIGRAVITY_RECHECKED_PIDS and _time.time() - started_at < 30:
+                _ANTIGRAVITY_RECHECKED_PIDS.add(pid)
+                recheck = threading.Timer(
+                    3.0, _refresh_device_catalog_ambient_truth, kwargs={"force": True}
+                )
+                recheck.daemon = True
+                recheck.start()
+            continue
+        live_ids.add(native_id)
+        facts = _antigravity_conversation_facts(native_id, home=HOME)
+        title = str(facts.get("title") or "")
+        state = "thinking" if facts.get("state") == "thinking" else "idle"
+        existing = _agent_registry_get("antigravity", native_id)
+        if (
+            existing is not None
+            and existing.get("closed_at") is None
+            and int(existing.get("pid") or 0) == pid
+            and str(existing.get("state") or "") == state
+            and str(existing.get("working_on") or "") == title
+        ):
+            continue
+        tty = str(process.get("tty") or "")
+        _agent_registry_upsert(
+            "antigravity",
+            native_id,
+            str(process.get("project") or ""),
+            pid=pid,
+            terminal_tty=f"/dev/{tty}" if tty and not tty.startswith("/") else tty,
+            state=state,
+            metadata={
+                "process_started_at": started_at,
+                "source": "antigravity_presence_lock",
+                "discovered_by": "process_scan",
+                **({"terminal_title": title} if title else {}),
+            },
+            working_on=title,
+        )
+    _ANTIGRAVITY_RECHECKED_PIDS.intersection_update(
+        int(process["pid"]) for process in processes
+    )
+    for row in _agent_registry_live("antigravity", limit=1000):
+        native_id = str(row.get("native_id") or "")
+        if native_id and native_id not in live_ids:
+            _agent_registry_mark_closed("antigravity", native_id)
+
+
 def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
     """Reconcile every exact ambient provider before a catalog generation.
 
@@ -3186,6 +3308,11 @@ def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
                 _capture_sessions_provider_inventory("omp")
             except Exception:
                 pass
+        if "antigravity" in _listed_session_provider_ids():
+            try:
+                _antigravity_reconcile_sessions()
+            except Exception:
+                pass
         try:
             _sync_session_watches()
         except Exception:
@@ -3196,7 +3323,7 @@ def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
 def _device_catalog_rows() -> list[dict]:
     ambient_source: list[dict] = []
     try:
-        providers = sorted(_visible_agent_provider_ids())
+        providers = sorted(_listed_session_provider_ids())
         with _agent_registry_conn() as conn:
             for provider in providers:
                 rows = conn.execute(
@@ -13059,6 +13186,16 @@ def _is_omp_cli_entrypoint(value: str) -> bool:
     return os.path.basename(value.strip().lower()) == "omp"
 
 
+def _is_antigravity_cli_entrypoint(value: str) -> bool:
+    return os.path.basename(value.strip().lower()) == "agy"
+
+
+def _is_antigravity_cli_argv(argv: list[str]) -> bool:
+    # Which of these is a session is decided by the presence lock it holds,
+    # so no list of `agy` subcommands is kept here to go stale.
+    return bool(argv) and _is_antigravity_cli_entrypoint(argv[0])
+
+
 def _is_claude_cli_entrypoint(value: str) -> bool:
     normalized = value.strip().lower()
     basename = os.path.basename(normalized)
@@ -13090,6 +13227,7 @@ def _lossy_command_may_be_provider_entrypoint(
         "claude": _is_claude_cli_entrypoint,
         "codex": _is_codex_cli_entrypoint,
         "omp": _is_omp_cli_entrypoint,
+        "antigravity": _is_antigravity_cli_entrypoint,
     }
     is_entrypoint = entrypoints.get(provider)
     if is_entrypoint is None:
@@ -13127,7 +13265,7 @@ def _scan_provider_process_rows(
 ):
     """Read provider processes from one all-process inventory snapshot."""
     empty = (False, [], {}) if include_snapshot else (False, [])
-    if provider not in {"claude", "codex", "omp"}:
+    if provider not in {"claude", "codex", "omp", "antigravity"}:
         return empty
     snapshot_ok, snapshot = _scan_process_snapshot()
     if not snapshot_ok:
@@ -13153,6 +13291,7 @@ def _scan_provider_process_rows(
             "claude": _is_claude_cli_argv,
             "codex": _is_codex_cli_argv,
             "omp": _is_omp_cli_argv,
+            "antigravity": _is_antigravity_cli_argv,
         }
         command_matches = classifiers[provider](argv)
         if not command_matches:
@@ -23575,6 +23714,10 @@ def _session_file_facts(
         facts = _session_facts(provider, path, deep=deep) if path else None
     except Exception:
         facts = None
+    if provider == "antigravity" and _antigravity_conversation_facts is not None:
+        facts = _antigravity_conversation_facts(
+            str(row.get("native_id") or ""), home=HOME
+        ) or None
     if provider == "omp" and path:
         if not (facts or {}).get("state") and _omp_session_turn_state is not None:
             # The window held no message: the older reader looks further back.
@@ -23844,6 +23987,12 @@ def _session_watch_paths(provider: str, row: dict) -> list[str]:
         asks = str(_omp_asks_directory(home=HOME))
         if os.path.isdir(asks):
             paths.append(asks)
+    if provider == "antigravity" and _antigravity_summaries_path is not None:
+        # `agy` records every conversation's title and turn in one database;
+        # its write-ahead log is the file that changes.
+        summaries = f"{_antigravity_summaries_path(home=HOME)}-wal"
+        if os.path.isfile(summaries):
+            paths.append(summaries)
     return paths
 
 
@@ -23919,6 +24068,14 @@ def _observe_session(provider: str, native_id: str, *, first: bool = False) -> N
             watch["busy_since"] = float(facts.get("turn_started_at") or _time.time())
     if provider == "claude" and moved:
         _claude_record_turn_state(row, facts)
+    if provider == "antigravity" and state is not None:
+        # No turn-state file is kept for a listed-only session: the row holds
+        # the turn the catalog reports.
+        turn_now = "thinking" if busy else "idle"
+        if str(row.get("state") or "") != turn_now:
+            _agent_registry_update_control(
+                provider, native_id, state=turn_now, publish_event=False
+            )
     if stored_changed or (moved and not first):
         _publish_session_event(SESSION_CATALOG_TOPIC, {
             "type": "session_updated",
@@ -24059,6 +24216,15 @@ def _session_membership_watch_paths() -> set[str]:
     the newest day's directory, and a new day adds a directory above it.
     """
     paths = {str(HOME / ".claude" / "sessions")}
+    if _antigravity_data_directory is not None:
+        # A conversation's first message adds its presence lock, and every
+        # start of `agy` adds a log file.
+        antigravity = _antigravity_data_directory(home=HOME)
+        paths.update(
+            str(antigravity / name)
+            for name in ("presence", "log")
+            if (antigravity / name).is_dir()
+        )
     omp_records = HOME / ".omp" / "agent" / "terminal-sessions"
     paths.add(str(omp_records))
     try:
@@ -24120,7 +24286,7 @@ def _close_sessions_of_exited_process(pid: int) -> None:
     """
     if pid <= 0:
         return
-    for provider in ("claude", "codex", "omp"):
+    for provider in _WATCHED_SESSION_PROVIDERS:
         for row in _agent_registry_live(provider, limit=1000):
             if int(row.get("pid") or 0) == pid:
                 _agent_registry_mark_closed(provider, str(row.get("native_id") or ""))
@@ -24201,7 +24367,7 @@ def _sync_session_watches() -> None:
         except OSError:
             pass
     open_rows: dict[tuple[str, str], dict] = {}
-    for provider in ("claude", "codex", "omp"):
+    for provider in _WATCHED_SESSION_PROVIDERS:
         for row in _agent_registry_live(provider, limit=1000):
             native_id = str(row.get("native_id") or "")
             if native_id:
