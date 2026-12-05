@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
@@ -222,5 +226,117 @@ func TestPeerNodeIDRejectsNilNode(t *testing.T) {
 		if ok || nodeID != "" || provenance != "" {
 			t.Fatalf("nil node wrongly accepted: nodeID=%q provenance=%q ok=%t", nodeID, provenance, ok)
 		}
+	}
+}
+
+type countingWhoIsClient struct {
+	calls atomic.Int32
+	fn    func(remoteAddr string) (*apitype.WhoIsResponse, error)
+}
+
+func (c *countingWhoIsClient) WhoIs(_ context.Context, remoteAddr string) (*apitype.WhoIsResponse, error) {
+	c.calls.Add(1)
+	return c.fn(remoteAddr)
+}
+
+func TestWhoIsCacheHitsWithinTTLNormalizesAddrPortAndExpires(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	client := &countingWhoIsClient{
+		fn: func(string) (*apitype.WhoIsResponse, error) {
+			return &apitype.WhoIsResponse{
+				Node: &tailcfg.Node{
+					StableID: tailcfg.StableNodeID("nCachedPhone"),
+					Tags:     []string{"tag:pairling-phone"},
+				},
+			}, nil
+		},
+	}
+	cache := newWhoIsCache(512, 15*time.Second)
+	cache.now = func() time.Time { return now }
+	resolver := tailscalePeerNodeResolver{
+		localClient: func() (whoIsClient, error) { return client, nil },
+		cache:       cache,
+	}
+
+	for _, addr := range []string{
+		"100.64.0.50:54321",
+		" 100.64.0.50:54321 ",
+		"[::ffff:100.64.0.50]:54321",
+	} {
+		nodeID, provenance, ok := resolver.PeerNodeID(context.Background(), addr)
+		if !ok || nodeID != "nCachedPhone" || provenance != "tagged" {
+			t.Fatalf("addr %q resolved = (%q, %q, %t)", addr, nodeID, provenance, ok)
+		}
+	}
+	if got := client.calls.Load(); got != 1 {
+		t.Fatalf("WhoIs IPC calls during burst = %d, want 1", got)
+	}
+
+	// Advance past 15s TTL; cache entry must expire and re-query WhoIs.
+	now = now.Add(16 * time.Second)
+	nodeID, provenance, ok := resolver.PeerNodeID(context.Background(), "100.64.0.50:54321")
+	if !ok || nodeID != "nCachedPhone" || provenance != "tagged" {
+		t.Fatalf("after TTL resolved = (%q, %q, %t)", nodeID, provenance, ok)
+	}
+	if got := client.calls.Load(); got != 2 {
+		t.Fatalf("WhoIs IPC calls after TTL expiry = %d, want 2", got)
+	}
+}
+
+func TestWhoIsCacheNeverCachesErrorsInvalidatesOnResetAndBoundsSize(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	shouldFail := true
+	currentNodeID := "nPhoneOne"
+	client := &countingWhoIsClient{
+		fn: func(string) (*apitype.WhoIsResponse, error) {
+			if shouldFail {
+				return nil, errors.New("transient localapi socket busy")
+			}
+			return &apitype.WhoIsResponse{
+				Node: &tailcfg.Node{
+					StableID: tailcfg.StableNodeID(currentNodeID),
+					Tags:     []string{"tag:pairling-phone"},
+				},
+			}, nil
+		},
+	}
+	cache := newWhoIsCache(4, 15*time.Second)
+	cache.now = func() time.Time { return now }
+	resolver := tailscalePeerNodeResolver{
+		localClient: func() (whoIsClient, error) { return client, nil },
+		cache:       cache,
+	}
+
+	if _, _, ok := resolver.PeerNodeID(context.Background(), "100.64.0.50:11111"); ok {
+		t.Fatal("expected failure while WhoIs errors")
+	}
+	// Transient error must NOT be cached: next request recovers immediately.
+	shouldFail = false
+	nodeID, _, ok := resolver.PeerNodeID(context.Background(), "100.64.0.50:11111")
+	if !ok || nodeID != "nPhoneOne" {
+		t.Fatalf("WhoIs error was cached instead of recovering: ok=%t nodeID=%q", ok, nodeID)
+	}
+
+	// State reset / stop invalidates cached peer bindings immediately.
+	currentNodeID = "nPhoneTwo"
+	resolver.Invalidate()
+	nodeID, _, ok = resolver.PeerNodeID(context.Background(), "100.64.0.50:11111")
+	if !ok || nodeID != "nPhoneTwo" {
+		t.Fatalf("cache invalidation did not evict stale node: ok=%t nodeID=%q", ok, nodeID)
+	}
+
+	// Verify bounded capacity (maxEntries = 4).
+	for i := range 20 {
+		now = now.Add(10 * time.Millisecond)
+		addr := fmt.Sprintf("100.64.0.50:%d", 20000+i)
+		if _, _, ok := resolver.PeerNodeID(context.Background(), addr); !ok {
+			t.Fatalf("lookup %d failed", i)
+		}
+	}
+	cache.mu.RLock()
+	entryCount := len(cache.entries)
+	cache.mu.RUnlock()
+	if entryCount > 4 {
+		t.Fatalf("whoIsCache grew to %d entries, maxEntries = 4", entryCount)
 	}
 }

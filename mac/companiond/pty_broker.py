@@ -11,6 +11,7 @@ import pty
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import secrets
@@ -63,6 +64,7 @@ _FOCUS_REPORTING_ENABLE = b"\x1b[?1004h"
 _FOCUS_REPORTING_DISABLE = b"\x1b[?1004l"
 _FOCUS_IN = b"\x1b[I"
 _PASTE_RENDER_TIMEOUT_SECONDS = 2.0
+TYPE_MODE_MAX_GENERATION_DRIFT = 25_000
 TERMINAL_SURFACE_MAX_LINKS = 128
 
 # Capture retention (Wave A): recordings are the replay corpus and the
@@ -430,7 +432,7 @@ def _terminal_surface_link_payload(
     row_payloads: list[dict],
     raw_links: Any,
 ) -> dict[str, dict]:
-    if not isinstance(raw_links, dict):
+    if not isinstance(raw_links, dict) or not raw_links:
         return {}
     links_payload: dict[str, dict] = {}
     for row in row_payloads:
@@ -469,6 +471,72 @@ def _terminal_surface_link_payload(
 
 
 
+_ROW_PAYLOAD_CACHE_LOCK = threading.Lock()
+_ROW_PAYLOAD_CACHE_MAX = 4096
+_ROW_PAYLOAD_CACHE: dict[int, tuple[tuple, list[dict], int, bool, str]] = {}
+
+
+def _cached_live_row_payload(row, live_window_start: int) -> dict:
+    cells_obj = getattr(row, "cells", ())
+    abs_index = live_window_start + int(getattr(row, "index", 0))
+    wrapped = bool(getattr(row, "wrapped", False))
+    dirty_gen = int(getattr(row, "dirty_generation", 0) or 0)
+    if isinstance(cells_obj, tuple):
+        key = id(cells_obj)
+        with _ROW_PAYLOAD_CACHE_LOCK:
+            cached = _ROW_PAYLOAD_CACHE.get(key)
+        if cached is not None and cached[0] is cells_obj:
+            cells = cached[1]
+            if cached[2] == abs_index and cached[3] == wrapped:
+                cells_hash = cached[4]
+            else:
+                cells_hash = _sha256_prefixed({
+                    "index": abs_index,
+                    "wrapped": wrapped,
+                    "cells": cells,
+                })
+                with _ROW_PAYLOAD_CACHE_LOCK:
+                    _ROW_PAYLOAD_CACHE[key] = (cells_obj, cells, abs_index, wrapped, cells_hash)
+            return {
+                "index": abs_index,
+                "wrapped": wrapped,
+                "dirty_generation": dirty_gen,
+                "cells_hash": cells_hash,
+                "cells": cells,
+            }
+        cells = [_terminal_surface_v2_cell_payload(cell) for cell in cells_obj]
+        cells_hash = _sha256_prefixed({
+            "index": abs_index,
+            "wrapped": wrapped,
+            "cells": cells,
+        })
+        with _ROW_PAYLOAD_CACHE_LOCK:
+            if len(_ROW_PAYLOAD_CACHE) >= _ROW_PAYLOAD_CACHE_MAX:
+                _ROW_PAYLOAD_CACHE.pop(next(iter(_ROW_PAYLOAD_CACHE)), None)
+            _ROW_PAYLOAD_CACHE[key] = (cells_obj, cells, abs_index, wrapped, cells_hash)
+        return {
+            "index": abs_index,
+            "wrapped": wrapped,
+            "dirty_generation": dirty_gen,
+            "cells_hash": cells_hash,
+            "cells": cells,
+        }
+
+    cells = [_terminal_surface_v2_cell_payload(cell) for cell in cells_obj]
+    row_material = {
+        "index": abs_index,
+        "wrapped": wrapped,
+        "cells": cells,
+    }
+    return {
+        "index": abs_index,
+        "wrapped": wrapped,
+        "dirty_generation": dirty_gen,
+        "cells_hash": _sha256_prefixed(row_material),
+        "cells": cells,
+    }
+
+
 def terminal_surface_v2_payload_from_state(
     session_id: str,
     state,
@@ -501,19 +569,7 @@ def terminal_surface_v2_payload_from_state(
     else:
         live_window_start = max(0, int(scrollback_total or 0))
         for row in getattr(state, "visible_rows", ()):
-            cells = [_terminal_surface_v2_cell_payload(cell) for cell in getattr(row, "cells", ())]
-            row_material = {
-                "index": live_window_start + int(getattr(row, "index", 0)),
-                "wrapped": bool(getattr(row, "wrapped", False)),
-                "cells": cells,
-            }
-            row_payloads.append({
-                "index": row_material["index"],
-                "wrapped": row_material["wrapped"],
-                "dirty_generation": int(getattr(row, "dirty_generation", 0) or 0),
-                "cells_hash": _sha256_prefixed(row_material),
-                "cells": cells,
-            })
+            row_payloads.append(_cached_live_row_payload(row, live_window_start))
     links_payload = _terminal_surface_link_payload(
         row_payloads,
         getattr(state, "links", None),
@@ -588,7 +644,16 @@ def terminal_surface_v2_payload_from_state(
         "pending_input_state": pending_input_state,
         "pending_input_detection": pending_input_detection,
     }
-    screen_hash = _sha256_prefixed(hash_material)
+    digest_material = {
+        key: value
+        for key, value in hash_material.items()
+        if key != "rows"
+    }
+    digest_material["row_digests"] = [
+        (r["index"], r["wrapped"], r.get("dirty_generation", 0), r["cells_hash"])
+        for r in row_payloads
+    ]
+    screen_hash = _sha256_prefixed(digest_material)
     nonce = _sha256_prefixed({
         "screen_hash": screen_hash,
         "generation": hash_material["generation"],
@@ -702,6 +767,11 @@ class VTScreen:
     ) -> None:
         self.rows = max(1, min(int(rows or 30), 200))
         self.columns = max(1, min(int(columns or 120), 500))
+        self._default_cell_attr = self._default_attr()
+        self._attr_intern_cache: dict[tuple, dict] = {
+            ("default", "default", False, False, False, False, None): self._default_cell_attr,
+        }
+        self._active_attr_dict: dict | None = self._default_cell_attr
         self.grid = [self._blank_text_row() for _ in range(self.rows)]
         self.attrs = [self._blank_attr_row() for _ in range(self.rows)]
         self.wrapped = [False for _ in range(self.rows)]
@@ -752,6 +822,8 @@ class VTScreen:
         # marks here; the replay conformance corpus proves completeness by
         # reconstructing screens from dirty rows alone.
         self._dirty: set[int] = set(range(self.rows))
+        self._row_revision = 1
+        self._row_revisions: list[int] = [1 for _ in range(self.rows)]
 
     @staticmethod
     def _default_attr() -> dict:
@@ -769,7 +841,38 @@ class VTScreen:
         return [" " for _ in range(self.columns)]
 
     def _blank_attr_row(self) -> list[dict]:
-        return [self._default_attr().copy() for _ in range(self.columns)]
+        return [self._default_cell_attr] * self.columns
+
+    def _interned_active_attr(self) -> dict:
+        cached = self._active_attr_dict
+        if cached is not None:
+            return cached
+        cur = self.current_attr
+        key = (
+            cur["fg"],
+            cur["bg"],
+            cur["bold"],
+            cur["italic"],
+            cur["underline"],
+            cur["inverse"],
+            self.current_link_id,
+        )
+        interned = self._attr_intern_cache.get(key)
+        if interned is None:
+            interned = {
+                "fg": key[0],
+                "bg": key[1],
+                "bold": key[2],
+                "italic": key[3],
+                "underline": key[4],
+                "inverse": key[5],
+                "link_id": key[6],
+            }
+            if len(self._attr_intern_cache) >= 512:
+                self._attr_intern_cache.pop(next(iter(self._attr_intern_cache)), None)
+            self._attr_intern_cache[key] = interned
+        self._active_attr_dict = interned
+        return interned
 
     def feed(self, data: bytes) -> None:
         # PTY reads split UTF-8 sequences at arbitrary byte boundaries; a
@@ -779,32 +882,28 @@ class VTScreen:
         for ch in text:
             self._feed_char(ch)
 
+    def text_row(self, index: int) -> str:
+        return "".join(self.grid[index]).rstrip()
+
     def text_rows(self) -> list[str]:
         return ["".join(row).rstrip() for row in self.grid]
 
-    def cell_rows(self) -> list[list[dict]]:
-        rows: list[list[dict]] = []
-        for row, attr_row in zip(self.grid, self.attrs):
-            last = -1
-            for idx, ch in enumerate(row):
-                if ch not in {" ", ""}:
-                    last = idx
-            cells: list[dict] = []
-            for idx in range(last + 1):
-                ch = row[idx]
-                if ch == "":
-                    continue
-                attr = attr_row[idx]
-                cells.append({
-                    "text": ch,
-                    "width": max(1, self._char_width(ch)),
-                    **attr,
-                })
-            rows.append(cells)
-        return rows
+    def cell_row(self, index: int) -> list[dict]:
+        return self._capture_cell_row(index)
 
-    def snapshot(self, session_id: str, generation: int, source: str = "broker_vt") -> dict:
-        rows = self.text_rows()
+    def cell_rows(self) -> list[list[dict]]:
+        return [self._capture_cell_row(idx) for idx in range(len(self.grid))]
+
+    def snapshot_from_rows(
+        self,
+        session_id: str,
+        generation: int,
+        rows: list[str],
+        *,
+        pending_input: dict | None = None,
+        pending_computed: bool = False,
+        source: str = "broker_vt",
+    ) -> dict:
         dimensions = {"columns": self.columns, "rows": self.rows}
         cursor = {
             "row": self.cursor_row,
@@ -833,20 +932,37 @@ class VTScreen:
             "title": self.title,
             "changed_at": time.time(),
         }
-        pending = _pending_input(rows)
+        pending = pending_input if pending_computed else _pending_input(rows)
         if pending is not None:
             payload["pending_input"] = pending
         return payload
 
+    def snapshot(self, session_id: str, generation: int, source: str = "broker_vt") -> dict:
+        return self.snapshot_from_rows(session_id, generation, self.text_rows(), source=source)
+
     def _touch(self, row: int) -> None:
         if 0 <= row < self.rows:
             self._dirty.add(row)
+            self._row_revision += 1
+            if row < len(self._row_revisions):
+                self._row_revisions[row] = self._row_revision
 
     def _touch_span(self, top: int, bottom: int) -> None:
-        self._dirty.update(range(max(0, top), min(self.rows - 1, bottom) + 1))
+        start = max(0, top)
+        end = min(self.rows - 1, bottom)
+        if start <= end:
+            self._row_revision += 1
+            rev = self._row_revision
+            for row in range(start, end + 1):
+                self._dirty.add(row)
+                if row < len(self._row_revisions):
+                    self._row_revisions[row] = rev
 
     def _touch_all(self) -> None:
         self._dirty.update(range(self.rows))
+        self._row_revision += 1
+        rev = self._row_revision
+        self._row_revisions = [rev for _ in range(self.rows)]
 
     def consume_dirty(self) -> tuple[int, ...]:
         dirty = tuple(sorted(self._dirty))
@@ -965,13 +1081,12 @@ class VTScreen:
             self.wrapped[self.cursor_row] = True
             self.cursor_col = 0
             self._linefeed()
-        attr = self.current_attr.copy()
-        attr["link_id"] = self.current_link_id
+        attr = self._interned_active_attr()
         self.grid[self.cursor_row][self.cursor_col] = ch
         self.attrs[self.cursor_row][self.cursor_col] = attr
         if width == 2 and self.cursor_col + 1 < self.columns:
             self.grid[self.cursor_row][self.cursor_col + 1] = ""
-            self.attrs[self.cursor_row][self.cursor_col + 1] = attr.copy()
+            self.attrs[self.cursor_row][self.cursor_col + 1] = attr
         self._touch(self.cursor_row)
         self.cursor_col += width
 
@@ -1026,7 +1141,7 @@ class VTScreen:
             elif mode == 0:
                 for c in range(self.cursor_col, self.columns):
                     self.grid[self.cursor_row][c] = " "
-                    self.attrs[self.cursor_row][c] = self._default_attr().copy()
+                    self.attrs[self.cursor_row][c] = self._default_cell_attr
                 for r in range(self.cursor_row + 1, self.rows):
                     self.grid[r] = self._blank_text_row()
                     self.attrs[r] = self._blank_attr_row()
@@ -1042,12 +1157,12 @@ class VTScreen:
             elif mode == 1:
                 for c in range(0, self.cursor_col + 1):
                     self.grid[self.cursor_row][c] = " "
-                    self.attrs[self.cursor_row][c] = self._default_attr().copy()
+                    self.attrs[self.cursor_row][c] = self._default_cell_attr
                 self._touch(self.cursor_row)
             else:
                 for c in range(self.cursor_col, self.columns):
                     self.grid[self.cursor_row][c] = " "
-                    self.attrs[self.cursor_row][c] = self._default_attr().copy()
+                    self.attrs[self.cursor_row][c] = self._default_cell_attr
                 self._touch(self.cursor_row)
         elif final == "m":
             self._handle_sgr([int(p) if p.isdigit() else 0 for p in parts] or [0])
@@ -1151,6 +1266,7 @@ class VTScreen:
                     self.current_attr[target] = f"rgb({params[i + 2]},{params[i + 3]},{params[i + 4]})"
                     i += 4
             i += 1
+        self._active_attr_dict = None
 
     def _insert_characters(self, count: int) -> None:
         count = max(1, min(count, self.columns - self.cursor_col))
@@ -1158,7 +1274,7 @@ class VTScreen:
         attrs = self.attrs[self.cursor_row]
         for _ in range(count):
             row.insert(self.cursor_col, " ")
-            attrs.insert(self.cursor_col, self._default_attr().copy())
+            attrs.insert(self.cursor_col, self._default_cell_attr)
             row.pop()
             attrs.pop()
         self._touch(self.cursor_row)
@@ -1171,14 +1287,14 @@ class VTScreen:
             row.pop(self.cursor_col)
             attrs.pop(self.cursor_col)
             row.append(" ")
-            attrs.append(self._default_attr().copy())
+            attrs.append(self._default_cell_attr)
         self._touch(self.cursor_row)
 
     def _erase_characters(self, count: int) -> None:
         count = max(1, min(count, self.columns - self.cursor_col))
         for col in range(self.cursor_col, self.cursor_col + count):
             self.grid[self.cursor_row][col] = " "
-            self.attrs[self.cursor_row][col] = self._default_attr().copy()
+            self.attrs[self.cursor_row][col] = self._default_cell_attr
         self._touch(self.cursor_row)
 
     def _save_cursor(self) -> None:
@@ -1196,6 +1312,7 @@ class VTScreen:
         self.cursor_col = max(0, min(self.columns - 1, int(self._saved_cursor["column"])))
         self.current_attr = dict(self._saved_cursor["attr"])
         self.current_link_id = self._saved_cursor["link_id"]
+        self._active_attr_dict = None
 
     def _reverse_index(self) -> None:
         if self.cursor_row <= self.scroll_top:
@@ -1471,6 +1588,7 @@ class VTScreen:
                 self.current_link_id = link_id
             else:
                 self.current_link_id = None
+            self._active_attr_dict = None
 
     def _reset(self) -> None:
         self.grid = [self._blank_text_row() for _ in range(self.rows)]
@@ -1483,6 +1601,7 @@ class VTScreen:
         self.scroll_bottom = self.rows - 1
         self.current_attr = self._default_attr()
         self.current_link_id = None
+        self._active_attr_dict = self._default_cell_attr
         self._touch_all()
 
     def _enter_alternate_screen(self) -> None:
@@ -1490,7 +1609,7 @@ class VTScreen:
             return
         self._primary_state = {
             "grid": [row[:] for row in self.grid],
-            "attrs": [[cell.copy() for cell in row] for row in self.attrs],
+            "attrs": [row[:] for row in self.attrs],
             "wrapped": self.wrapped[:],
             "cursor_row": self.cursor_row,
             "cursor_col": self.cursor_col,
@@ -1504,7 +1623,7 @@ class VTScreen:
             return
         if self._primary_state:
             self.grid = [row[:] for row in self._primary_state["grid"]]
-            self.attrs = [[cell.copy() for cell in row] for row in self._primary_state["attrs"]]
+            self.attrs = [row[:] for row in self._primary_state["attrs"]]
             self.wrapped = self._primary_state["wrapped"][:]
             self.cursor_row = self._primary_state["cursor_row"]
             self.cursor_col = self._primary_state["cursor_col"]
@@ -1529,6 +1648,9 @@ class VTScreen:
         self.scroll_top = 0
         self.scroll_bottom = self.rows - 1
         self._dirty = set(range(self.rows))
+        self._row_revision += 1
+        rev = self._row_revision
+        self._row_revisions = [rev for _ in range(self.rows)]
 
 
 @dataclass
@@ -1827,10 +1949,22 @@ class PTYBrokerSession:
             return self._snapshot_locked(public_session_id or self.session_id)
 
     def _snapshot_locked(self, public_session_id: str, *, generation: int | None = None) -> dict:
-        snapshot = self.screen.snapshot(
-            public_session_id,
-            self.generation if generation is None else int(generation),
-        )
+        gen = self.generation if generation is None else int(generation)
+        pair_ctx = getattr(self, "_pair_render_context", None)
+        if pair_ctx is not None and hasattr(self.screen, "snapshot_from_rows"):
+            rows, pending_input, pending_computed = pair_ctx
+            snapshot = self.screen.snapshot_from_rows(
+                public_session_id,
+                gen,
+                rows,
+                pending_input=pending_input,
+                pending_computed=pending_computed,
+            )
+        else:
+            snapshot = self.screen.snapshot(
+                public_session_id,
+                gen,
+            )
         snapshot["nonce"] = hashlib.sha256(json.dumps({
             "screen_hash": snapshot.get("screen_hash"),
             "generation": snapshot.get("generation"),
@@ -1865,25 +1999,68 @@ class PTYBrokerSession:
                 self._input_epoch,
             )
 
+    def _snapshot_from_text_rows_locked(
+        self,
+        public_session_id: str,
+        rows: list[str],
+        *,
+        generation: int | None = None,
+        pending_input: dict | None = None,
+        pending_computed: bool = False,
+    ) -> dict:
+        gen = self.generation if generation is None else int(generation)
+        if hasattr(self.screen, "snapshot_from_rows"):
+            snapshot = self.screen.snapshot_from_rows(
+                public_session_id,
+                gen,
+                rows,
+                pending_input=pending_input,
+                pending_computed=pending_computed,
+            )
+        else:
+            snapshot = self.screen.snapshot(public_session_id, gen)
+        snapshot["nonce"] = hashlib.sha256(json.dumps({
+            "screen_hash": snapshot.get("screen_hash"),
+            "generation": snapshot.get("generation"),
+            "input_epoch": self._input_epoch,
+            "session_id": public_session_id,
+        }, sort_keys=True).encode()).hexdigest()
+        return snapshot
+
     def snapshot_pair(self, public_session_id: str | None = None) -> dict:
         """Capture v1 and v2 from one lock-held terminal generation."""
         public_session_id = public_session_id or self.session_id
         with self._lock:
             v2_state = self.screen_backend.snapshot()
-            v1 = self._snapshot_locked(
-                public_session_id,
-                generation=v2_state.generation,
+            cached_fn = getattr(self.screen_backend, "cached_text_rows", None)
+            text_rows = cached_fn() if callable(cached_fn) else None
+            if text_rows is None:
+                text_rows = self.screen.text_rows()
+            pending_computed = (
+                isinstance(getattr(v2_state, "pending_input_detection", None), dict)
+                and v2_state.pending_input_detection.get("status") == "ran"
             )
-            v2 = terminal_surface_v2_payload_from_state(
-                public_session_id,
-                v2_state,
-                scrollback_total=self.screen.scrollback_total,
-                scrollback_retained_start=self.screen.scrollback_retained_start,
-                input_epoch=self._input_epoch,
-            )
-            # Keep the control proof in the broker's internal hash domain and
-            # native generation, even when the public id happens to match it.
-            internal_v1 = self._snapshot_locked(self.session_id)
+            self._pair_render_context = (text_rows, v2_state.pending_input, pending_computed)
+            try:
+                v1 = self._snapshot_locked(
+                    public_session_id,
+                    generation=v2_state.generation,
+                )
+                v2 = terminal_surface_v2_payload_from_state(
+                    public_session_id,
+                    v2_state,
+                    scrollback_total=self.screen.scrollback_total,
+                    scrollback_retained_start=self.screen.scrollback_retained_start,
+                    input_epoch=self._input_epoch,
+                )
+                # Keep the control proof in the broker's internal hash domain and
+                # native generation, even when the public id happens to match it.
+                if public_session_id == self.session_id and int(v2_state.generation) == int(self.generation):
+                    internal_v1 = v1
+                else:
+                    internal_v1 = self._snapshot_locked(self.session_id)
+            finally:
+                self._pair_render_context = None
             control_proof = {
                 "session_id": self.session_id,
                 "screen_hash": internal_v1.get("screen_hash"),
@@ -1927,7 +2104,11 @@ class PTYBrokerSession:
             # oldest unserved byte actually arrived, which is the honest start
             # of the delivery-latency clock.
             self._feed_marks.append((self._raw_offset, arrived_at))
-            self.screen_backend.feed(data, raw_offset=self._raw_offset)
+            feed_bytes_fn = getattr(self.screen_backend, "feed_bytes", None)
+            if callable(feed_bytes_fn):
+                feed_bytes_fn(data, raw_offset=self._raw_offset)
+            else:
+                self.screen_backend.feed(data, raw_offset=self._raw_offset)
             self.generation = self.screen_backend.generation
             self.last_activity = time.time()
             offset_after = self._raw_offset
@@ -1983,6 +2164,10 @@ class PTYBrokerSession:
             # A focus transition racing process exit is ordinary EOF behavior.
             pass
 
+    def raw_offset(self) -> int:
+        with self._lock:
+            return int(self._raw_offset)
+
     def raw_tail(self, since: int = 0) -> tuple[bytes, int, int, bool, int, float | None]:
         # Offsets are stream-absolute (total bytes ever produced), not
         # ring-relative: a ring trim must surface as an explicit gap for a
@@ -2015,6 +2200,10 @@ class PTYBrokerSession:
             )
         if count_input:
             self._input_epoch += 1
+            backend = getattr(self, "screen_backend", None)
+            note_input_epoch = getattr(backend, "note_input_epoch", None)
+            if callable(note_input_epoch):
+                self.generation = int(note_input_epoch(self._input_epoch))
         # The master fd is non-blocking; a type-mode burst (or a paste) can
         # hit EAGAIN when the slave side is momentarily full. Apply bounded
         # backpressure instead of failing the keystroke: wait for
@@ -2238,6 +2427,7 @@ class PTYBrokerSession:
                 "right": b"\x1b[C",
                 "tab": b"\t",
                 "ctrl_c": b"\x03",
+                "backspace": b"\x7f",
             }
             data = mapping.get(str(key))
             if data is None:
@@ -2328,8 +2518,9 @@ class PTYBrokerSession:
                             "next_sequence": self._type_mode_last_sequence + 1,
                         }
                     if (
-                        expected_generation > current
-                        or current - expected_generation > 1000
+                        expected_generation < 0
+                        or expected_generation > current
+                        or current - expected_generation > TYPE_MODE_MAX_GENERATION_DRIFT
                     ):
                         return {
                             "ok": False,
@@ -2474,7 +2665,8 @@ class PTYBrokerSession:
                         bytes_written = self._write_locked(data)
                     except PTYWriteError as exc:
                         return _pty_write_failure_result(exc)
-            return {
+                    raw_offset_after = getattr(self, "_raw_offset", None)
+            result = {
                 "ok": True,
                 "pty_written": True,
                 "bytes_written": bytes_written,
@@ -2482,6 +2674,9 @@ class PTYBrokerSession:
                 "write_outcome": "complete",
                 "outcome_indeterminate": False,
             }
+            if isinstance(raw_offset_after, int):
+                result["raw_offset_after"] = raw_offset_after
+            return result
 
         paste = b"\x1b[200~" + text.encode() + b"\x1b[201~"
         expected = len(paste) + 1
@@ -2546,8 +2741,9 @@ class PTYBrokerSession:
                     result["paste_render_confirmed"] = True
                     result["submit_key_written"] = exc.bytes_written == 1
                     return result
+                raw_offset_after = getattr(self, "_raw_offset", None)
         bytes_written = paste_written + submit_written
-        return {
+        result = {
             "ok": True,
             "pty_written": True,
             "bytes_written": bytes_written,
@@ -2557,6 +2753,9 @@ class PTYBrokerSession:
             "paste_render_confirmed": True,
             "submit_key_written": True,
         }
+        if isinstance(raw_offset_after, int):
+            result["raw_offset_after"] = raw_offset_after
+        return result
 
     def attach(self, conn: socket.socket) -> None:
         with self._lock:
@@ -2594,11 +2793,18 @@ class PTYBrokerSession:
 
     def _read_loop(self) -> None:
         log_f = None
+        log_size = 0
         capture_tail_bytes = max(1, int(CAPTURE_TAIL_BYTES))
+        live_capture_limit = capture_tail_bytes * 2
         try:
             if self.raw_log_path is not None:
                 _secure_private_directory(self.raw_log_path.parent)
                 log_f = _open_capture_append(self.raw_log_path)
+                try:
+                    log_size = os.fstat(log_f.fileno()).st_size
+                except OSError:
+                    log_f.close()
+                    log_f = None
             while not self._closed:
                 if self.process and self.process.poll() is not None:
                     break
@@ -2619,11 +2825,19 @@ class PTYBrokerSession:
                 if log_f:
                     log_f.write(data)
                     log_f.flush()
-                    log_f = _bound_live_capture(
-                        log_f,
-                        self.raw_log_path,
-                        tail_bytes=capture_tail_bytes,
-                    )
+                    log_size += len(data)
+                    if log_size > live_capture_limit:
+                        log_f = _bound_live_capture(
+                            log_f,
+                            self.raw_log_path,
+                            tail_bytes=capture_tail_bytes,
+                        )
+                        if log_f is not None:
+                            try:
+                                log_size = os.fstat(log_f.fileno()).st_size
+                            except OSError:
+                                log_f.close()
+                                log_f = None
                 terminal_responses = self._terminal_protocol_responses_for_output(data)
                 self._ingest_output(data)
                 self._write_terminal_protocol_responses(terminal_responses)
@@ -2659,6 +2873,106 @@ class PTYBrokerSession:
                     hook(self)
                 except Exception:
                     pass
+
+
+_LOGIN_PATH_CACHE_LOCK = threading.Lock()
+_LOGIN_PATH_CACHE: dict[str, Any] = {"checked": False, "path": ""}
+_SHELL_METACHARS = frozenset({"&", "|", ";", "<", ">", "$", "`", "(", ")", "{", "}", "*", "?", "\n"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_CAPTURE_PRUNE_MIN_INTERVAL_SECONDS = 30.0
+_DEFAULT_CAPTURE_DIR_BUDGET_BYTES = CAPTURE_DIR_BUDGET_BYTES
+
+
+def _cached_spawn_search_path(base_env: dict[str, str]) -> str:
+    """Resolve a PATH containing standard macOS and login-shell dirs once per process."""
+    with _LOGIN_PATH_CACHE_LOCK:
+        if not _LOGIN_PATH_CACHE["checked"]:
+            login_path = ""
+            try:
+                proc = subprocess.run(
+                    ["/bin/zsh", "-lc", 'printf "%s" "$PATH"'],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    stdin=subprocess.DEVNULL,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    login_path = proc.stdout.strip()
+            except Exception:
+                login_path = ""
+            _LOGIN_PATH_CACHE["path"] = login_path
+            _LOGIN_PATH_CACHE["checked"] = True
+        cached_login_path = str(_LOGIN_PATH_CACHE["path"] or "")
+
+    home = str(base_env.get("HOME") or Path.home())
+    parts: list[str] = []
+    seen: set[str] = set()
+    for raw in (
+        base_env.get("PATH", ""),
+        cached_login_path,
+        f"{home}/.local/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ):
+        for entry in str(raw or "").split(":"):
+            cleaned = entry.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                parts.append(cleaned)
+    return ":".join(parts)
+
+
+def _command_direct_binary(command: str) -> str | None:
+    """Extract the target executable for a simple exec/env command without shell syntax."""
+    if not command or any(ch in command for ch in _SHELL_METACHARS):
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "exec":
+            idx += 1
+            continue
+        if tok in {"env", "/usr/bin/env"}:
+            idx += 1
+            while idx < len(tokens):
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg == "-u":
+                    idx += 2
+                    continue
+                if arg.startswith("-"):
+                    idx += 1
+                    continue
+                if _ENV_ASSIGN_RE.match(arg):
+                    idx += 1
+                    continue
+                break
+            continue
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        return tok
+    return None
+
+
+def _spawn_shell_argv(provider: str, command: str, merged_env: dict[str, str]) -> list[str]:
+    """Use fast non-interactive zsh (-fc) when the binary resolves without .zshrc."""
+    if str(provider or "").strip().lower() != "omp":
+        binary = _command_direct_binary(command)
+        if binary:
+            search_path = _cached_spawn_search_path(merged_env)
+            if shutil.which(binary, path=search_path):
+                merged_env["PATH"] = search_path
+                return ["/bin/zsh", "-fc", command]
+    return ["/bin/zsh", "-ic", command]
 
 
 class PTYBrokerManager:
@@ -2700,6 +3014,49 @@ class PTYBrokerManager:
         self._output_lock = threading.Lock()
         self._output_cond = threading.Condition(self._output_lock)
         self._output_subscribers: list[dict] = []
+        self._last_capture_prune_at: float = 0.0
+        self._capture_prune_in_flight: bool = False
+
+    def _schedule_capture_prune(self) -> None:
+        if CAPTURE_DIR_BUDGET_BYTES != _DEFAULT_CAPTURE_DIR_BUDGET_BYTES:
+            with self._lock:
+                excluded = tuple(self._active_capture_paths)
+            prune_capture_dir(
+                self.log_dir,
+                budget_bytes=CAPTURE_DIR_BUDGET_BYTES,
+                excluded_paths=excluded,
+            )
+            return
+        now = time.monotonic()
+        with self._lock:
+            if (
+                self._capture_prune_in_flight
+                or (now - self._last_capture_prune_at) < _CAPTURE_PRUNE_MIN_INTERVAL_SECONDS
+            ):
+                return
+            self._capture_prune_in_flight = True
+            self._last_capture_prune_at = now
+
+        def _worker() -> None:
+            try:
+                with self._lock:
+                    excluded = tuple(self._active_capture_paths)
+                prune_capture_dir(
+                    self.log_dir,
+                    budget_bytes=CAPTURE_DIR_BUDGET_BYTES,
+                    excluded_paths=excluded,
+                )
+            except OSError:
+                pass
+            finally:
+                with self._lock:
+                    self._capture_prune_in_flight = False
+
+        threading.Thread(
+            target=_worker,
+            name="pairling-pty-capture-prune",
+            daemon=True,
+        ).start()
 
     # ----- output push: subscribers learn about PTY output at write time ---
 
@@ -2795,20 +3152,14 @@ class PTYBrokerManager:
                 raise ValueError(f"broker capture identity already exists: {raw_log.name}")
             self._reserved_session_ids.add(session_id)
             self._active_capture_paths.add(capture_identity)
-            excluded_capture_paths = tuple(self._active_capture_paths)
 
         session: PTYBrokerSession | None = None
         try:
             safe_command = command
-            argv = ["/bin/zsh", "-ic", safe_command]
-            prune_capture_dir(
-                self.log_dir,
-                budget_bytes=CAPTURE_DIR_BUDGET_BYTES,
-                excluded_paths=excluded_capture_paths,
-            )
             merged_env = dict(os.environ)
             if env:
                 merged_env.update(env)
+            argv = _spawn_shell_argv(provider, safe_command, merged_env)
             session = PTYBrokerSession(
                 session_id=session_id,
                 provider=provider,
@@ -2823,6 +3174,7 @@ class PTYBrokerManager:
             session.on_output = self.notify_output
             session.on_exit = self._session_exited
             session.start()
+            self._schedule_capture_prune()
             with self._lock:
                 self._reserved_session_ids.discard(session_id)
                 if session_id in self._sessions:
@@ -3123,6 +3475,12 @@ class PTYBrokerManager:
             return {"ok": False, "reason": "broker session not found", "status": 404}
         return session.send_text(text)
 
+    def raw_offset(self, session_id: str) -> int | None:
+        session = self.get(session_id)
+        if not session:
+            return None
+        return session.raw_offset()
+
     def raw_tail(self, session_id: str, since: int = 0) -> tuple[bytes, int, int, bool, int, float | None] | None:
         session = self.get(session_id)
         if not session:
@@ -3167,42 +3525,58 @@ class PTYBrokerManager:
 
     def _handle_rpc_client(self, conn: socket.socket) -> None:
         with conn:
-            try:
-                if not self._peer_uid_ok(conn):
+            if not self._peer_uid_ok(conn):
+                try:
                     _write_rpc_frame(conn, {"ok": False, "error": {"code": "unauthorized_peer", "message": "same-uid broker peer required"}})
+                except OSError:
+                    pass
+                return
+            while True:
+                try:
+                    request = _read_rpc_frame(conn)
+                except (EOFError, ConnectionResetError, BrokenPipeError):
                     return
-                request = _read_rpc_frame(conn)
+                except Exception as exc:
+                    try:
+                        _write_rpc_frame(conn, {"ok": False, "error": {"code": type(exc).__name__, "message": str(exc)[:300]}})
+                    except OSError:
+                        pass
+                    return
                 if not self._validate_token(request.get("token")):
-                    _write_rpc_frame(conn, {"ok": False, "error": {"code": "unauthorized", "message": "pty broker token required"}})
+                    try:
+                        _write_rpc_frame(conn, {"ok": False, "error": {"code": "unauthorized", "message": "pty broker token required"}})
+                    except OSError:
+                        pass
                     return
                 if str(request.get("op") or "") == "subscribe_output":
                     # Long-lived push connection; the serve loop owns it now.
                     self._serve_output_subscriber(conn)
                     return
-                response = self._dispatch_rpc(request)
-            except Exception as exc:
-                response = {"ok": False, "error": {"code": type(exc).__name__, "message": str(exc)[:300]}}
-            try:
-                _write_rpc_frame(conn, response)
-            except ValueError:
-                # Never silently close when a future payload exceeds the
-                # bounded contract. Return a small typed error instead.
                 try:
-                    _write_rpc_frame(conn, {
-                        "ok": False,
-                        "error": {
-                            "code": "rpc_response_too_large",
-                            "message": "broker response exceeds bounded transport limit",
-                        },
-                    })
+                    response = self._dispatch_rpc(request)
+                except Exception as exc:
+                    response = {"ok": False, "error": {"code": type(exc).__name__, "message": str(exc)[:300]}}
+                try:
+                    _write_rpc_frame(conn, response)
+                except ValueError:
+                    # Never silently close when a future payload exceeds the
+                    # bounded contract. Return a small typed error instead.
+                    try:
+                        _write_rpc_frame(conn, {
+                            "ok": False,
+                            "error": {
+                                "code": "rpc_response_too_large",
+                                "message": "broker response exceeds bounded transport limit",
+                            },
+                        })
+                    except OSError:
+                        return
                 except OSError:
+                    # Read-only clients use a short deadline so a slow broker
+                    # cannot stall the session viewer. The request can finish
+                    # after that client has closed; this is a normal disconnect,
+                    # not an unhandled broker-thread failure.
                     return
-            except OSError:
-                # Read-only clients use a short deadline so a slow broker
-                # cannot stall the session viewer. The request can finish
-                # after that client has closed; this is a normal disconnect,
-                # not an unhandled broker-thread failure.
-                return
 
     def _dispatch_rpc(self, request: dict[str, Any]) -> dict[str, Any]:
         op = str(request.get("op") or "")
@@ -3253,6 +3627,8 @@ class PTYBrokerManager:
                 int(raw_since or 0),
                 public_session_id=str(request.get("public_session_id") or "") or None,
             )}
+        if op == "raw_offset":
+            return {"ok": True, "raw_offset": self.raw_offset(str(request.get("session_id") or ""))}
         if op == "raw_tail":
             tail = self.raw_tail(str(request.get("session_id") or ""), since=int(request.get("since") or 0))
             if tail is None:

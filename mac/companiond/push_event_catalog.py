@@ -24,6 +24,7 @@ SUPPORTED_KINDS = {
     "mac_route_risk",
     "worker_pressure",
     "deploy_result",
+    "file_changed",
     "remote_join",
     "push_diagnostic",
 }
@@ -43,6 +44,7 @@ PHASE_BY_KIND = {
     "mac_route_risk": "risk",
     "worker_pressure": "attention",
     "deploy_result": "done",
+    "file_changed": "tool",
     "remote_join": "attention",
     "push_diagnostic": "done",
 }
@@ -55,6 +57,7 @@ INTERRUPTION_BY_KIND = {
     "mac_route_risk": "time-sensitive",
     "worker_pressure": "time-sensitive",
     "deploy_result": "active",
+    "file_changed": "passive",
     "remote_join": "time-sensitive",
     "push_diagnostic": "passive",
 }
@@ -67,6 +70,7 @@ ALERT_COPY = {
     "mac_route_risk": ("Mac route timed out", "The paired Mac route needs attention."),
     "worker_pressure": ("Pairling worker pressure", "Worker or token pressure needs review."),
     "deploy_result": ("Deploy result ready", "A build or deploy result is available."),
+    "file_changed": ("Files updated", "A coding session modified files in your project."),
     "remote_join": ("New device paired remotely", "A device joined your Mac over the internet."),
     "push_diagnostic": ("Pairling push test", "Push delivery is configured for this device."),
 }
@@ -228,7 +232,8 @@ def catalog_event(
     }
     normalized_dedupe = _bounded_id(dedupe_key) or _stable_hash(stable)[:32]
     normalized_thread = _bounded_id(thread_id) or _default_thread_id(normalized_kind, normalized_session_id)
-    normalized_collapse = _bounded_id(collapse_id) or f"pairling.{normalized_kind}.{normalized_dedupe}"[:160]
+    collapse_scope = _bounded_id(normalized_session_id) or _bounded_id(normalized_project) or "global"
+    normalized_collapse = _bounded_id(collapse_id) or f"pairling.{normalized_kind}.{collapse_scope}"[:160]
     normalized_event_id = _bounded_id(event_id) or f"push_{normalized_kind}_{_stable_hash(stable)[:24]}"
     if _skip_push_event_init:
         event = object.__new__(PushEvent)

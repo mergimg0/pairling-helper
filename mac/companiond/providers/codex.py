@@ -34,6 +34,7 @@ _FALLBACK_DESCRIPTOR = ProviderDescriptor(
     docs_url="https://developers.openai.com/codex",
 )
 _ENTRY = registry_data.entry_or_none("codex")
+_DEFAULT_COMMAND_LINE_COUNT = command_line_count
 
 
 class CodexProviderAdapter(ProviderAdapter):
@@ -52,7 +53,12 @@ class CodexProviderAdapter(ProviderAdapter):
             Path("/usr/local/bin/codex"),
         ]
 
-    def managed_launch_provider_version(self) -> str | None:
+    def managed_launch_provider_version(
+        self,
+        observed_version: str | None = None,
+    ) -> str | None:
+        if isinstance(observed_version, str) and observed_version.strip():
+            return normalized_codex_app_server_version(observed_version) or observed_version
         env_var = _ENTRY.env_override if _ENTRY is not None else "PAIRLING_CODEX_BIN"
         resolved = resolve_executable("codex", self.candidates, env_var=env_var)
         if resolved is None:
@@ -106,9 +112,10 @@ class CodexProviderAdapter(ProviderAdapter):
             "export",
             "upload",
             "worker_telemetry",
+            "semantic_index",
         }
 
-    def probe(self) -> ProviderProbeResult:
+    def probe(self, *, include_mcp: bool = True) -> ProviderProbeResult:
         env_var = _ENTRY.env_override if _ENTRY is not None else "PAIRLING_CODEX_BIN"
         resolved = resolve_executable("codex", self.candidates, env_var=env_var)
         config_path = self.home / ".codex" / "config.toml"
@@ -143,6 +150,7 @@ class CodexProviderAdapter(ProviderAdapter):
             "export",
             "upload",
             "worker_telemetry",
+            "semantic_index",
         ) if installed else ("detect", "status")
         availability = ProviderAvailability(
             provider_id=self.descriptor.provider_id,
@@ -168,7 +176,21 @@ class CodexProviderAdapter(ProviderAdapter):
             config_exists=config_path.is_file(),
             hook_count=hook_count,
             hooks_configured=hook_count > 0,
-            mcp_count=command_line_count(resolved.path, ["mcp", "list"], timeout=0.75) if resolved else None,
+            mcp_count=(
+                (
+                    command_line_count(
+                        resolved.path,
+                        ["mcp", "list"],
+                        timeout=0.75,
+                        cache_ttl_seconds=120.0,
+                        watch_paths=(config_path,),
+                    )
+                    if command_line_count is _DEFAULT_COMMAND_LINE_COUNT
+                    else command_line_count(resolved.path, ["mcp", "list"], timeout=0.75)
+                )
+                if resolved and include_mcp
+                else None
+            ),
             plugin_count=count_dirs(self.home / ".codex" / "plugins"),
         )
         return ProviderProbeResult(

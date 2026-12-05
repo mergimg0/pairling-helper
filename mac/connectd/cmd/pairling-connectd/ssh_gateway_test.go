@@ -6,6 +6,8 @@ package main
 // intended client.
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 )
@@ -41,5 +43,32 @@ func TestSSHGatewayEnabledDefaultsOff(t *testing.T) {
 	}
 	if !sshGatewayEnabledFromEnv("1") || !sshGatewayEnabledFromEnv("true") || !sshGatewayEnabledFromEnv("on") {
 		t.Fatal("explicit on values must enable")
+	}
+}
+
+func TestSSHGatewayAllowsInteractiveLoopbackBurstAboveOldCliff(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := newSSHGatewayHandler(upstreamURL, 1024*1024, "127.0.0.1:7775", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Previously, 121 requests on 127.0.0.1 within 5 minutes tripped a 429 cliff.
+	for i := range 250 {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7775/sessions-catalog", nil)
+		req.RemoteAddr = "127.0.0.1:50123"
+		req.Header.Set("Authorization", "Bearer paired-device-token")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("loopback SSH request %d failed with status %d: %s", i+1, rec.Code, rec.Body.String())
+		}
 	}
 }

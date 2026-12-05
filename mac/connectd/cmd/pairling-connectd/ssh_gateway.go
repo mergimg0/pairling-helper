@@ -37,11 +37,15 @@ func newSSHGatewayHandler(upstream *url.URL, maxBodyBytes int64, addr string, ga
 	if !loopbackHost(host) {
 		return nil, errors.New("ssh gateway must bind loopback only")
 	}
+	// Every request arriving over `ssh -L` shares loopback 127.0.0.1 and
+	// carries a bearer token (/pair/* is structurally absent in ExposureModeSSH).
+	// Size the operational budget for interactive sessions, terminal input, and
+	// chunked PairDrop transfers (20 req/s per route class, 320 req/s global).
 	return gateway.NewHandler(gateway.Options{
 		Upstream:     upstream,
 		MaxBodyBytes: maxBodyBytes,
 		Mode:         gateway.ExposureModeSSH,
-		RateLimiter:  gateway.NewMemoryRateLimiter(120, 5*time.Minute),
+		RateLimiter:  gateway.NewMemoryRateLimiter(1200, time.Minute),
 		GatewayToken: gatewayToken,
 	})
 }

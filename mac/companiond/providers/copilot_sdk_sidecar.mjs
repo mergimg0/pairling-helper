@@ -72,6 +72,17 @@ await mkdir(baseDirectory, { recursive: true, mode: 0o700 });
 
 let client;
 let canaries;
+let readinessCache = null;
+let modelsCache = null;
+const READINESS_CACHE_TTL_MS = 30_000;
+const MODELS_CACHE_TTL_MS = 60_000;
+const TERMINAL_SESSION_EVENT_TYPES = new Set([
+  "session.closed",
+  "session.stopped",
+  "session.destroyed",
+  "session.terminated",
+  "session.ended",
+]);
 const sessions = new Map();
 const sessionCwds = new Map();
 const pendingApprovals = new Map();
@@ -83,6 +94,32 @@ const mcpBySession = new Map();
 const subagentsBySession = new Map();
 const hooksBySession = new Map();
 let cursor = 0;
+
+function invalidateCanaryCache({ includeModels = true } = {}) {
+  readinessCache = null;
+  if (includeModels) {
+    modelsCache = null;
+  }
+}
+
+function evictSession(sessionId, expectedSession = undefined) {
+  if (!sessionId) return;
+  if (expectedSession !== undefined && sessions.get(sessionId) !== expectedSession) {
+    return;
+  }
+  sessions.delete(sessionId);
+  sessionCwds.delete(sessionId);
+  sessionControlCanaries.delete(sessionId);
+  usageBySession.delete(sessionId);
+  mcpBySession.delete(sessionId);
+  subagentsBySession.delete(sessionId);
+  hooksBySession.delete(sessionId);
+  for (const [requestId, pending] of pendingApprovals) {
+    if (pending?.sessionId === sessionId) {
+      pendingApprovals.delete(requestId);
+    }
+  }
+}
 
 function boundedString(value, limit = MAX_TEXT_BYTES) {
   if (typeof value !== "string") return undefined;
@@ -374,6 +411,9 @@ function observeSession(session) {
     }
 
     emit({ type: "event", event: normalized });
+    if (TERMINAL_SESSION_EVENT_TYPES.has(type)) {
+      evictSession(session.sessionId, session);
+    }
   });
 }
 
@@ -405,7 +445,7 @@ function sessionConfig(workingDirectory, model) {
   return config;
 }
 
-async function liveCanaries() {
+async function liveCanaries({ forceReadiness = false, forceModels = false } = {}) {
   if (!client) {
     client = new sdk.CopilotClient({
       connection: sdk.RuntimeConnection.forStdio({ path: resolve(args["cli-path"]) }),
@@ -417,20 +457,86 @@ async function liveCanaries() {
     });
     await client.start();
   }
-  const [status, ping, auth, models] = await Promise.all([
-    client.getStatus(),
-    client.ping("pairling-sdk-canary"),
-    client.getAuthStatus(),
-    client.listModels(),
-  ]);
-  if (status.protocolVersion !== SDK_PROTOCOL_VERSION || ping.protocolVersion !== SDK_PROTOCOL_VERSION) {
-    throw new Error("Copilot JSON-RPC protocol canary mismatch");
+  const now = Date.now();
+  const needReadiness =
+    forceReadiness ||
+    !readinessCache ||
+    now - readinessCache.cachedAtMs >= READINESS_CACHE_TTL_MS;
+  const needModels =
+    forceModels ||
+    !modelsCache ||
+    now - modelsCache.cachedAtMs >= MODELS_CACHE_TTL_MS;
+
+  if (!needReadiness && !needModels && canaries) {
+    return canaries;
   }
-  if (auth.isAuthenticated !== true || !Array.isArray(models) || models.length === 0) {
-    throw new Error("Copilot auth or model discovery canary failed");
+
+  let status = readinessCache?.status;
+  let auth = readinessCache?.auth;
+  let models = modelsCache?.models;
+  try {
+    const tasks = [];
+    if (needReadiness) {
+      tasks.push(
+        Promise.all([
+          client.getStatus(),
+          client.ping("pairling-sdk-canary"),
+          client.getAuthStatus(),
+        ]).then(([nextStatus, nextPing, nextAuth]) => {
+          if (
+            nextStatus?.protocolVersion !== SDK_PROTOCOL_VERSION ||
+            nextPing?.protocolVersion !== SDK_PROTOCOL_VERSION
+          ) {
+            throw new Error("Copilot JSON-RPC protocol canary mismatch");
+          }
+          if (nextAuth?.isAuthenticated !== true) {
+            throw new Error("Copilot auth or model discovery canary failed");
+          }
+          status = nextStatus;
+          auth = nextAuth;
+        }),
+      );
+    }
+    if (needModels) {
+      tasks.push(
+        client.listModels().then((nextModels) => {
+          if (!Array.isArray(nextModels) || nextModels.length === 0) {
+            throw new Error("Copilot auth or model discovery canary failed");
+          }
+          models = nextModels;
+        }),
+      );
+    }
+    await Promise.all(tasks);
+  } catch (error) {
+    invalidateCanaryCache();
+    throw error;
   }
-  canaries = { status, auth, models, observedAt: new Date().toISOString() };
+
+  const refreshedAt = Date.now();
+  const observedAt = new Date(refreshedAt).toISOString();
+  if (needReadiness) {
+    readinessCache = { status, auth, cachedAtMs: refreshedAt, observedAt };
+  }
+  if (needModels) {
+    modelsCache = { models, cachedAtMs: refreshedAt };
+  }
+  canaries = {
+    status,
+    auth,
+    models,
+    observedAt: readinessCache?.observedAt || observedAt,
+  };
   return canaries;
+}
+
+async function runSdkCall(fn) {
+  try {
+    return await fn();
+  } catch (error) {
+    invalidateCanaryCache();
+    throw error;
+  }
 }
 
 function modelRows(models) {
@@ -617,7 +723,8 @@ async function handle(message) {
   if (!message || typeof message !== "object" || !exactId(message.id) || !REVIEWED_OPERATIONS.has(message.op)) {
     throw Object.assign(new Error("unreviewed sidecar operation"), { code: "unsupported_operation" });
   }
-  const live = await liveCanaries();
+  const explicitProbe = message.op === "handshake" || message.op === "read_diagnostics";
+  let live = await liveCanaries({ forceReadiness: explicitProbe });
   switch (message.op) {
     case "handshake":
       if (
@@ -638,8 +745,13 @@ async function handle(message) {
       requireMutationCorrelation(message, false);
       const cwd = validateWorkingDirectory(message.working_directory);
       const model = message.model === undefined ? undefined : safeId(message.model, 160);
-      if (message.model !== undefined && !modelRows(live.models).some((item) => item.id === model)) throw new Error("model not returned by live discovery");
-      const session = await client.createSession(sessionConfig(cwd, model));
+      if (message.model !== undefined && !modelRows(live.models).some((item) => item.id === model)) {
+        live = await liveCanaries({ forceModels: true });
+        if (!modelRows(live.models).some((item) => item.id === model)) {
+          throw new Error("model not returned by live discovery");
+        }
+      }
+      const session = await runSdkCall(() => client.createSession(sessionConfig(cwd, model)));
       sessions.set(session.sessionId, session);
       sessionCwds.set(session.sessionId, cwd);
       observeSession(session);
@@ -660,7 +772,7 @@ async function handle(message) {
       if (!sessionId) throw new Error("invalid session identity");
       let session = sessions.get(sessionId);
       if (!session) {
-        session = await client.resumeSession(sessionId, sessionConfig(cwd, undefined));
+        session = await runSdkCall(() => client.resumeSession(sessionId, sessionConfig(cwd, undefined)));
         sessions.set(sessionId, session);
         sessionCwds.set(sessionId, cwd);
         sessionControlCanaries.delete(sessionId);
@@ -682,7 +794,7 @@ async function handle(message) {
       const cwd = sessionId ? validateWorkingDirectory(message.working_directory) : null;
       if (sessionId && sessionCwds.get(sessionId) !== cwd) throw new Error("session cwd canary mismatch");
       const canary = controlCanary(message, sessionId, cwd);
-      const listed = await client.listSessions();
+      const listed = await runSdkCall(() => client.listSessions());
       if (sessionId) {
         sessionControlCanaries.set(sessionId, canary);
       } else {
@@ -717,7 +829,7 @@ async function handle(message) {
       const session = sessions.get(sessionId);
       requireSessionControlCanary(message, sessionId);
       if (!session) throw new Error("session is not owned by this sidecar");
-      const events = await session.getEvents();
+      const events = await runSdkCall(() => session.getEvents());
       return historyPage(message, sessionId, events);
     }
     case "send": {
@@ -725,7 +837,8 @@ async function handle(message) {
       const session = sessions.get(safeId(message.native_session_id, 512));
       const prompt = boundedString(message.prompt);
       if (!session || !prompt) throw new Error("invalid owned session or prompt");
-      const messageId = await session.send({ prompt, attachments: validateAttachments(message.attachments), mode: "enqueue" });
+      const attachments = validateAttachments(message.attachments);
+      const messageId = await runSdkCall(() => session.send({ prompt, attachments, mode: "enqueue" }));
       return { provider_operation_id: operationId(message, messageId), message_id: messageId, delivery: "enqueue" };
     }
     case "steer": {
@@ -733,7 +846,7 @@ async function handle(message) {
       const session = sessions.get(safeId(message.native_session_id, 512));
       const instruction = boundedString(message.instruction);
       if (!session || !instruction) throw new Error("invalid owned session or steering instruction");
-      const messageId = await session.send({ prompt: instruction, mode: "immediate" });
+      const messageId = await runSdkCall(() => session.send({ prompt: instruction, mode: "immediate" }));
       return { provider_operation_id: operationId(message, messageId), message_id: messageId, delivery: "immediate" };
     }
     case "abort": {
@@ -741,7 +854,7 @@ async function handle(message) {
       const sessionId = safeId(message.native_session_id, 512);
       const session = sessions.get(sessionId);
       if (!session) throw new Error("session is not owned by this sidecar");
-      await session.abort();
+      await runSdkCall(() => session.abort());
       return { provider_operation_id: operationId(message, `abort:${sessionId}`), aborted: true };
     }
     case "set_model": {
@@ -749,8 +862,14 @@ async function handle(message) {
       const sessionId = safeId(message.native_session_id, 512);
       const session = sessions.get(sessionId);
       const model = safeId(message.model, 160);
-      if (!session || !model || !modelRows(live.models).some((item) => item.id === model)) throw new Error("model is not live or session is not owned");
-      await session.setModel(model);
+      if (!session || !model) throw new Error("model is not live or session is not owned");
+      if (!modelRows(live.models).some((item) => item.id === model)) {
+        live = await liveCanaries({ forceModels: true });
+        if (!modelRows(live.models).some((item) => item.id === model)) {
+          throw new Error("model is not live or session is not owned");
+        }
+      }
+      await runSdkCall(() => session.setModel(model));
       return { provider_operation_id: operationId(message, `model:${sessionId}`), model };
     }
     case "approval_decide": {
@@ -764,7 +883,10 @@ async function handle(message) {
       if (!["once", "session", "deny"].includes(message.decision)) throw new Error("approval decision is not reviewed");
       const session = sessions.get(sessionId);
       if (!session) throw new Error("approval session is not owned");
-      await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: approvalResult(pending, message.decision) });
+      const resolvedDecision = approvalResult(pending, message.decision);
+      await runSdkCall(() =>
+        session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: resolvedDecision }),
+      );
       pendingApprovals.delete(requestId);
       return { provider_operation_id: operationId(message, `approval:${requestId}`), decision: message.decision, approval_id: requestId };
     }
@@ -838,6 +960,10 @@ input.on("line", async (line) => {
 
 async function stop() {
   input.close();
+  for (const sessionId of [...sessions.keys()]) {
+    evictSession(sessionId);
+  }
+  invalidateCanaryCache();
   if (client) {
     try { await client.stop(); } catch {}
   }

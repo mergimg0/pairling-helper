@@ -11,7 +11,7 @@ import stat
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -26,7 +26,10 @@ SKEW_MS = 10 * 60 * 1000
 REPLAY_DB_BUSY_TIMEOUT_MS = 5_000
 REPLAY_HEALTH_CACHE_SECONDS = 2.0
 REPLAY_WRITE_PROBE_INTERVAL_SECONDS = 30.0
+REPLAY_PRUNE_INTERVAL_SECONDS = 15.0
+REPLAY_PRUNE_INTERVAL_OPS = 256
 _REPLAY_DB_INIT_LOCK = threading.Lock()
+_REPLAY_BOOTSTRAPPED_INODES: set[tuple[str, int]] = set()
 REQUEST_ID_MAX_LENGTH = 128
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 SHA256_HEX_PATTERN = re.compile(r"^[0-9A-Fa-f]{64}$")
@@ -39,6 +42,7 @@ class ProofVerificationResult:
     status: int = 200
     code: str = "ok"
     message: str = "ok"
+    body_sha256: str | None = field(default=None, compare=False)
 
 
 class ReplayCacheOutcome(str, Enum):
@@ -75,6 +79,8 @@ class ReplayCache:
         self._status_cache: tuple[float, dict[str, Any]] | None = None
         self._last_write_probe_monotonic: float | None = None
         self._storage_failed = False
+        self._ops_since_prune = 0
+        self._last_prune_current: float | None = None
 
     def check_and_store(
         self,
@@ -120,6 +126,8 @@ class ReplayCache:
             self._status_cache = None
             self._last_write_probe_monotonic = None
             self._storage_failed = False
+            self._ops_since_prune = 0
+            self._last_prune_current = None
 
     def __del__(self) -> None:
         database = getattr(self, "_db", None)
@@ -256,6 +264,49 @@ class ReplayCache:
         self._device_counts[key[0]] = self._device_counts.get(key[0], 0) + 1
         return ReplayCacheOutcome.ACCEPTED
 
+    def _prune_expired_database(self, connection: sqlite3.Connection, current: float) -> int:
+        self._ops_since_prune = 0
+        self._last_prune_current = current
+        earliest_expiry = connection.execute(
+            "SELECT expires_at FROM request_proofs ORDER BY expires_at LIMIT 1"
+        ).fetchone()
+        if earliest_expiry is None or float(earliest_expiry[0]) >= current:
+            return 0
+        expired_device_counts = connection.execute(
+            """
+            SELECT device_id, COUNT(*)
+            FROM request_proofs
+            WHERE expires_at < ?
+            GROUP BY device_id
+            """,
+            (current,),
+        ).fetchall()
+        deleted = connection.execute(
+            "DELETE FROM request_proofs WHERE expires_at < ?",
+            (current,),
+        ).rowcount
+        connection.execute(
+            """
+            UPDATE request_proof_cache_state
+            SET entry_count = MAX(0, entry_count - ?)
+            WHERE singleton = 1
+            """,
+            (deleted,),
+        )
+        for expired_device_id, expired_count in expired_device_counts:
+            connection.execute(
+                """
+                UPDATE request_proof_device_cache_state
+                SET entry_count = MAX(0, entry_count - ?)
+                WHERE device_id = ?
+                """,
+                (int(expired_count), str(expired_device_id)),
+            )
+        connection.execute(
+            "DELETE FROM request_proof_device_cache_state WHERE entry_count = 0"
+        )
+        return int(deleted)
+
     def _check_and_store_database(
         self,
         *,
@@ -266,62 +317,53 @@ class ReplayCache:
         connection = self._database()
         connection.execute("BEGIN IMMEDIATE")
         try:
-            earliest_expiry = connection.execute(
-                "SELECT expires_at FROM request_proofs ORDER BY expires_at LIMIT 1"
-            ).fetchone()
-            if earliest_expiry is not None and float(earliest_expiry[0]) < current:
-                expired_device_counts = connection.execute(
-                    """
-                    SELECT device_id, COUNT(*)
-                    FROM request_proofs
-                    WHERE expires_at < ?
-                    GROUP BY device_id
-                    """,
-                    (current,),
-                ).fetchall()
-                deleted = connection.execute(
-                    "DELETE FROM request_proofs WHERE expires_at < ?",
-                    (current,),
-                ).rowcount
-                connection.execute(
-                    """
-                    UPDATE request_proof_cache_state
-                    SET entry_count = MAX(0, entry_count - ?)
-                    WHERE singleton = 1
-                    """,
-                    (deleted,),
-                )
-                for expired_device_id, expired_count in expired_device_counts:
-                    connection.execute(
-                        """
-                        UPDATE request_proof_device_cache_state
-                        SET entry_count = MAX(0, entry_count - ?)
-                        WHERE device_id = ?
-                        """,
-                        (int(expired_count), str(expired_device_id)),
-                    )
-                connection.execute(
-                    "DELETE FROM request_proof_device_cache_state WHERE entry_count = 0"
-                )
-            replayed = connection.execute(
-                "SELECT 1 FROM request_proofs WHERE device_id = ? AND request_id = ?",
+            pruned_this_call = False
+            if (
+                self._last_prune_current is None
+                or self._ops_since_prune >= REPLAY_PRUNE_INTERVAL_OPS
+                or current - self._last_prune_current >= REPLAY_PRUNE_INTERVAL_SECONDS
+                or current < self._last_prune_current
+            ):
+                self._prune_expired_database(connection, current)
+                pruned_this_call = True
+
+            existing = connection.execute(
+                "SELECT expires_at FROM request_proofs WHERE device_id = ? AND request_id = ?",
                 key,
             ).fetchone()
-            if replayed is not None:
-                connection.execute("COMMIT")
-                return ReplayCacheOutcome.REPLAYED
+            if existing is not None:
+                if float(existing[0]) >= current:
+                    connection.execute("COMMIT")
+                    return ReplayCacheOutcome.REPLAYED
+                self._prune_expired_database(connection, current)
+                pruned_this_call = True
 
             count = int(connection.execute(
                 "SELECT entry_count FROM request_proof_cache_state WHERE singleton = 1"
             ).fetchone()[0])
-            if count >= self.max_entries:
-                connection.execute("COMMIT")
-                return ReplayCacheOutcome.FULL
             device_state = connection.execute(
                 "SELECT entry_count FROM request_proof_device_cache_state WHERE device_id = ?",
                 (key[0],),
             ).fetchone()
             device_count = int(device_state[0]) if device_state is not None else 0
+            if (
+                not pruned_this_call
+                and (count >= self.max_entries or device_count >= self.max_entries_per_device)
+            ):
+                if self._prune_expired_database(connection, current) > 0:
+                    count = int(connection.execute(
+                        "SELECT entry_count FROM request_proof_cache_state WHERE singleton = 1"
+                    ).fetchone()[0])
+                    device_state = connection.execute(
+                        "SELECT entry_count FROM request_proof_device_cache_state WHERE device_id = ?",
+                        (key[0],),
+                    ).fetchone()
+                    device_count = int(device_state[0]) if device_state is not None else 0
+                pruned_this_call = True
+
+            if count >= self.max_entries:
+                connection.execute("COMMIT")
+                return ReplayCacheOutcome.FULL
             if device_count >= self.max_entries_per_device:
                 connection.execute("COMMIT")
                 return ReplayCacheOutcome.FULL
@@ -346,6 +388,8 @@ class ReplayCache:
                 (key[0],),
             )
             connection.execute("COMMIT")
+            if not pruned_this_call:
+                self._ops_since_prune += 1
             return ReplayCacheOutcome.ACCEPTED
         except BaseException:
             if connection.in_transaction:
@@ -383,6 +427,7 @@ class ReplayCache:
             return self._open_database_connection(database_uri)
 
     def _open_database_connection(self, database_uri: str) -> sqlite3.Connection:
+        assert self.database_path is not None
         connection = sqlite3.connect(
             database_uri,
             timeout=REPLAY_DB_BUSY_TIMEOUT_MS / 1000,
@@ -392,84 +437,97 @@ class ReplayCache:
         )
         try:
             connection.execute("PRAGMA busy_timeout=5000")
-            journal_mode = str(connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
-            if journal_mode != "wal":
-                raise RuntimeError(f"Replay cache requires SQLite WAL mode, got {journal_mode}")
-            connection.execute("PRAGMA synchronous=FULL")
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS request_proofs (
-                    device_id TEXT NOT NULL,
-                    request_id TEXT NOT NULL,
-                    expires_at REAL NOT NULL,
-                    PRIMARY KEY (device_id, request_id)
-                ) WITHOUT ROWID
-                """
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS request_proofs_expiry_idx ON request_proofs (expires_at)"
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS request_proof_cache_state (
-                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                    entry_count INTEGER NOT NULL CHECK (entry_count >= 0)
-                )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS request_proof_device_cache_state (
-                    device_id TEXT PRIMARY KEY,
-                    entry_count INTEGER NOT NULL CHECK (entry_count >= 0)
-                ) WITHOUT ROWID
-                """
-            )
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO request_proof_cache_state (singleton, entry_count)
-                SELECT 1, COUNT(*) FROM request_proofs
-                """
-            )
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO request_proof_device_cache_state (device_id, entry_count)
-                SELECT device_id, COUNT(*) FROM request_proofs GROUP BY device_id
-                """
-            )
-            stored_count = int(connection.execute(
-                "SELECT COUNT(*) FROM request_proofs"
-            ).fetchone()[0])
-            state_row = connection.execute(
-                "SELECT entry_count FROM request_proof_cache_state WHERE singleton = 1"
-            ).fetchone()
-            if state_row is None or int(state_row[0]) != stored_count:
-                raise ReplayCacheError("Replay cache entry metadata is inconsistent")
-            inconsistent_device_state = connection.execute(
-                """
-                SELECT 1
-                FROM (
-                    SELECT device_id, COUNT(*) AS entry_count
-                    FROM request_proofs
-                    GROUP BY device_id
-                ) AS actual
-                LEFT JOIN request_proof_device_cache_state AS cached
-                    ON cached.device_id = actual.device_id
-                WHERE cached.device_id IS NULL OR cached.entry_count != actual.entry_count
-                UNION ALL
-                SELECT 1
-                FROM request_proof_device_cache_state AS cached
-                LEFT JOIN request_proofs AS proof ON proof.device_id = cached.device_id
-                WHERE proof.device_id IS NULL OR cached.entry_count < 1
-                LIMIT 1
-                """
-            ).fetchone()
-            if inconsistent_device_state is not None:
-                raise ReplayCacheError("Replay cache per-device metadata is inconsistent")
             database_stat = self.database_path.lstat()
             if stat.S_ISLNK(database_stat.st_mode) or not stat.S_ISREG(database_stat.st_mode):
                 raise ReplayCacheError("Replay cache database must be a regular file")
-            self.database_path.chmod(0o600)
+            resolved_path = str(self.database_path.resolve(strict=False))
+            inode_key = (resolved_path, int(database_stat.st_ino))
+            if inode_key in _REPLAY_BOOTSTRAPPED_INODES:
+                journal_mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                if journal_mode != "wal":
+                    journal_mode = str(connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
+                if journal_mode != "wal":
+                    raise RuntimeError(f"Replay cache requires SQLite WAL mode, got {journal_mode}")
+                connection.execute("PRAGMA synchronous=NORMAL")
+            else:
+                journal_mode = str(connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
+                if journal_mode != "wal":
+                    raise RuntimeError(f"Replay cache requires SQLite WAL mode, got {journal_mode}")
+                connection.execute("PRAGMA synchronous=NORMAL")
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS request_proofs (
+                        device_id TEXT NOT NULL,
+                        request_id TEXT NOT NULL,
+                        expires_at REAL NOT NULL,
+                        PRIMARY KEY (device_id, request_id)
+                    ) WITHOUT ROWID
+                    """
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS request_proofs_expiry_idx ON request_proofs (expires_at)"
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS request_proof_cache_state (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        entry_count INTEGER NOT NULL CHECK (entry_count >= 0)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS request_proof_device_cache_state (
+                        device_id TEXT PRIMARY KEY,
+                        entry_count INTEGER NOT NULL CHECK (entry_count >= 0)
+                    ) WITHOUT ROWID
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO request_proof_cache_state (singleton, entry_count)
+                    SELECT 1, COUNT(*) FROM request_proofs
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO request_proof_device_cache_state (device_id, entry_count)
+                    SELECT device_id, COUNT(*) FROM request_proofs GROUP BY device_id
+                    """
+                )
+                stored_count = int(connection.execute(
+                    "SELECT COUNT(*) FROM request_proofs"
+                ).fetchone()[0])
+                state_row = connection.execute(
+                    "SELECT entry_count FROM request_proof_cache_state WHERE singleton = 1"
+                ).fetchone()
+                if state_row is None or int(state_row[0]) != stored_count:
+                    raise ReplayCacheError("Replay cache entry metadata is inconsistent")
+                inconsistent_device_state = connection.execute(
+                    """
+                    SELECT 1
+                    FROM (
+                        SELECT device_id, COUNT(*) AS entry_count
+                        FROM request_proofs
+                        GROUP BY device_id
+                    ) AS actual
+                    LEFT JOIN request_proof_device_cache_state AS cached
+                        ON cached.device_id = actual.device_id
+                    WHERE cached.device_id IS NULL OR cached.entry_count != actual.entry_count
+                    UNION ALL
+                    SELECT 1
+                    FROM request_proof_device_cache_state AS cached
+                    LEFT JOIN request_proofs AS proof ON proof.device_id = cached.device_id
+                    WHERE proof.device_id IS NULL OR cached.entry_count < 1
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if inconsistent_device_state is not None:
+                    raise ReplayCacheError("Replay cache per-device metadata is inconsistent")
+                self.database_path.chmod(0o600)
+                if len(_REPLAY_BOOTSTRAPPED_INODES) >= 256:
+                    _REPLAY_BOOTSTRAPPED_INODES.clear()
+                _REPLAY_BOOTSTRAPPED_INODES.add(inode_key)
         except BaseException:
             connection.close()
             raise
@@ -618,7 +676,7 @@ def verify_request_proof(
             "proof_cache_full",
             "Request proof cache is full. Retry after existing proofs expire.",
         )
-    return ProofVerificationResult(True)
+    return ProofVerificationResult(True, body_sha256=expected_body_hash)
 
 
 def _normalized_request_id(value: str) -> str | None:

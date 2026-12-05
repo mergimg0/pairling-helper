@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
 import re
 import secrets
 import threading
@@ -13,6 +15,45 @@ from pathlib import Path
 from typing import Any, Callable
 
 from push_event_catalog import build_push_event, standard_alert_payload
+
+NOTIFICATION_CONTROL_PROOF_CONTRACT = "pairling.notification-control.v1"
+
+
+def _sign_notification_control_proof(
+    *,
+    proof_secret: str,
+    control: str,
+    action: str,
+    nonce: str,
+    device_id: str,
+    install_id: str,
+    session_id: str,
+    category: str,
+    issued_at: float,
+    expires_at: float,
+    title: str,
+    body: str,
+) -> tuple[str, str]:
+    visible_digest = hashlib.sha256(f"{title}\0{body}".encode("utf-8")).hexdigest()
+    canonical = "\n".join([
+        NOTIFICATION_CONTROL_PROOF_CONTRACT,
+        control,
+        action,
+        nonce,
+        device_id,
+        install_id,
+        session_id,
+        category,
+        f"{issued_at:.3f}",
+        f"{expires_at:.3f}",
+        visible_digest,
+    ])
+    signature = hmac.new(
+        proof_secret.encode("utf-8"),
+        canonical.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return visible_digest, signature
 
 
 class TurnStateAlertPublisher:
@@ -34,6 +75,7 @@ class TurnStateAlertPublisher:
         min_turn_done_seconds: float = 180.0,
         prime_existing: bool = True,
         mac_install_id: str = "",
+        suppress_session_fn: Callable[[str], bool] | None = None,
         logger: Callable[[str], None] | None = None,
     ) -> None:
         self.turn_state_dir = turn_state_dir
@@ -49,11 +91,14 @@ class TurnStateAlertPublisher:
         self.min_turn_done_seconds = min_turn_done_seconds
         self.prime_existing = prime_existing
         self.mac_install_id = _bounded_optional(mac_install_id, 160)
+        self.suppress_session_fn = suppress_session_fn
         self.logger = logger
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_state: dict[str, dict[str, Any]] = {}
         self._last_attempts: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._dir_cache: tuple[tuple[int, int], list[Path]] | None = None
+        self._file_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
         self._primed = not prime_existing
 
     def start(self) -> None:
@@ -100,10 +145,12 @@ class TurnStateAlertPublisher:
         for item in states:
             previous = self._last_state.get(item["state_key"])
             self._last_state[item["state_key"]] = item["visible"]
+            if self.suppress_session_fn is not None and self.suppress_session_fn(str(item.get("session_id") or "")):
+                continue
             events = self._events_for_transition(item, previous)
             for event in events:
                 for device in devices:
-                    if not self._device_wants_event(device, event["kind"]):
+                    if not self._device_wants_event(device, event["kind"], event):
                         continue
                     authorized_event = self._event_for_device(device, event)
                     if authorized_event is None:
@@ -117,18 +164,53 @@ class TurnStateAlertPublisher:
         now = float(self.now_fn())
         states: list[dict[str, Any]] = []
         try:
-            paths = sorted(self.turn_state_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-        except OSError:
-            return []
-        for path in paths[:300]:
-            try:
-                if now - path.stat().st_mtime > self.max_state_age_seconds:
+            dir_stat = os.stat(self.turn_state_dir)
+            dir_sig = (int(dir_stat.st_mtime_ns), int(dir_stat.st_ino))
+            if self._dir_cache is not None and self._dir_cache[0] == dir_sig:
+                candidate_paths = self._dir_cache[1]
+            else:
+                with os.scandir(self.turn_state_dir) as entries:
+                    candidate_paths = [
+                        Path(entry.path)
+                        for entry in entries
+                        if entry.name.endswith(".json") and not entry.name.startswith(".")
+                    ]
+                self._dir_cache = (dir_sig, candidate_paths)
+                live_keys = {str(p) for p in candidate_paths}
+                for cached_key in list(self._file_cache):
+                    if cached_key not in live_keys:
+                        self._file_cache.pop(cached_key, None)
+            stat_items: list[tuple[float, tuple[int, int], Path]] = []
+            for path in candidate_paths:
+                try:
+                    st = path.stat()
+                except OSError:
+                    self._file_cache.pop(str(path), None)
                     continue
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                stat_items.append((st.st_mtime, (int(st.st_mtime_ns), int(st.st_size)), path))
+            stat_items.sort(key=lambda item: item[0], reverse=True)
+        except OSError:
+            self._dir_cache = None
+            return []
+        for mtime, file_sig, path in stat_items[:300]:
+            if now - mtime > self.max_state_age_seconds:
                 continue
-            if not isinstance(payload, dict):
-                continue
+            cache_key = str(path)
+            cached = self._file_cache.get(cache_key)
+            if cached is not None and cached[0] == file_sig:
+                payload: Any = cached[1]
+            else:
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    self._file_cache.pop(cache_key, None)
+                    continue
+                if not isinstance(payload, dict):
+                    self._file_cache.pop(cache_key, None)
+                    continue
+                if len(self._file_cache) >= 512:
+                    self._file_cache.clear()
+                self._file_cache[cache_key] = (file_sig, payload)
             state = self._visible_state(path, payload)
             if state is not None:
                 states.append(state)
@@ -172,11 +254,181 @@ class TurnStateAlertPublisher:
         if is_done and previous and not was_done:
             started = _optional_float(visible.get("started_at"))
             duration = float(visible.get("last_update") or self.now_fn()) - started if started else 0.0
-            if duration >= self.min_turn_done_seconds:
-                events.append(self._event_payload("turn_result", item, duration_seconds=duration))
+            # Emit candidate turn_result for any completed turn; per-device
+            # turn_done_min_seconds filtering runs in _device_wants_event.
+            ev = self._event_payload("turn_result", item, duration_seconds=duration)
+            ev["_duration_seconds"] = duration
+            events.append(ev)
         if raw_state in {"attention", "failed"} and (not previous or previous.get("raw_state") != raw_state):
             events.append(self._event_payload("action_required" if raw_state == "attention" else "turn_failed", item))
         return events
+
+    def publish_turn_failed(
+        self,
+        session_id: str,
+        *,
+        project: str,
+        reason: str,
+        observed_at: float,
+    ) -> list[dict[str, Any]]:
+        payload = self._event_payload(
+            "turn_failed",
+            {"session_id": session_id, "visible": {"raw_state": "failed", "last_update": observed_at}},
+            waiting_on=reason[:160] if reason else "Open the failed turn.",
+            project=project,
+        )
+        results: list[dict[str, Any]] = []
+        for device in self._standard_push_devices():
+            authorized = self._event_for_device(device, payload)
+            result = self._publish(device["device_id"], authorized) if authorized else None
+            if result is not None:
+                results.append(result)
+        return results
+
+    def publish_file_changed(
+        self,
+        session_id: str,
+        *,
+        project: str,
+        file_count: int,
+        observed_at: float,
+    ) -> list[dict[str, Any]]:
+        now = float(self.now_fn())
+        debounce_key = f"file_changed:{session_id}"
+        last_sent = float(getattr(self, "_event_debounce", {}).get(debounce_key, 0.0))
+        if now - last_sent < 60.0:
+            return []
+        if not hasattr(self, "_event_debounce"):
+            self._event_debounce: dict[str, float] = {}
+        self._event_debounce[debounce_key] = now
+        route_session = self._route_session_id_for_event(session_id)
+        provider, native_id = _parse_session_ref(route_session)
+        label = f"{file_count} files" if file_count != 1 else "1 file"
+        event = build_push_event(
+            event_id=f"push_file_{_stable_hash({'s': route_session, 't': int(now // 60)})[:20]}",
+            kind="file_changed",
+            source="session-events",
+            provider=provider,
+            session_id=route_session,
+            project=project,
+            observed_at=observed_at,
+            phase="tool",
+            result_summary=f"Modified {label} in {project or 'project'}.",
+            action_route="pairling://session/" + route_session,
+        )
+        payload = standard_alert_payload(event)
+        payload.update({
+            "kind": "file_changed",
+            "session_id": native_id,
+            "provider": provider,
+            "project": project[:60],
+            "collapse_id": event.collapse_id,
+            "dedupe_key": event.dedupe_key,
+        })
+        if self.mac_install_id:
+            payload["mac_install_id"] = self.mac_install_id
+        results: list[dict[str, Any]] = []
+        for device in self._standard_push_devices():
+            if not device.get("file_changes_enabled", False):
+                continue
+            authorized = self._event_for_device(device, payload)
+            result = self._publish(device["device_id"], authorized) if authorized else None
+            if result is not None:
+                results.append(result)
+        return results
+
+    def publish_deploy_result(
+        self,
+        session_id: str,
+        *,
+        project: str,
+        build_label: str,
+        summary: str,
+        observed_at: float,
+    ) -> list[dict[str, Any]]:
+        route_session = self._route_session_id_for_event(session_id)
+        provider, native_id = _parse_session_ref(route_session)
+        event = build_push_event(
+            event_id=f"push_deploy_{_stable_hash({'s': route_session, 'b': build_label, 't': int(observed_at)})[:20]}",
+            kind="deploy_result",
+            source="session-events",
+            provider=provider,
+            session_id=route_session,
+            project=project,
+            observed_at=observed_at,
+            phase="done",
+            build_label=build_label[:60],
+            result_summary=summary[:120],
+            action_route="pairling://session/" + route_session,
+        )
+        payload = standard_alert_payload(event)
+        payload.update({
+            "kind": "deploy_result",
+            "session_id": native_id,
+            "provider": provider,
+            "project": project[:60],
+            "build_label": event.build_label,
+            "result_summary": event.result_summary,
+            "collapse_id": event.collapse_id,
+            "dedupe_key": event.dedupe_key,
+        })
+        if self.mac_install_id:
+            payload["mac_install_id"] = self.mac_install_id
+        results: list[dict[str, Any]] = []
+        for device in self._standard_push_devices():
+            if not device.get("deploy_results_enabled", True):
+                continue
+            authorized = self._event_for_device(device, payload)
+            result = self._publish(device["device_id"], authorized) if authorized else None
+            if result is not None:
+                results.append(result)
+        return results
+
+    def publish_tool_risk(
+        self,
+        session_id: str,
+        *,
+        project: str,
+        tool: str,
+        risk_summary: str,
+        observed_at: float,
+    ) -> list[dict[str, Any]]:
+        route_session = self._route_session_id_for_event(session_id)
+        provider, native_id = _parse_session_ref(route_session)
+        event = build_push_event(
+            event_id=f"push_risk_{_stable_hash({'s': route_session, 'tool': tool, 't': int(observed_at)})[:20]}",
+            kind="tool_risk",
+            source="session-events",
+            provider=provider,
+            session_id=route_session,
+            project=project,
+            observed_at=observed_at,
+            phase="risk",
+            current_step=tool[:60],
+            risk_summary=risk_summary[:120],
+            action_route="pairling://session/" + route_session,
+        )
+        payload = standard_alert_payload(event)
+        payload.update({
+            "kind": "tool_risk",
+            "session_id": native_id,
+            "provider": provider,
+            "project": project[:60],
+            "risk_summary": event.risk_summary,
+            "collapse_id": event.collapse_id,
+            "dedupe_key": event.dedupe_key,
+        })
+        if self.mac_install_id:
+            payload["mac_install_id"] = self.mac_install_id
+        results: list[dict[str, Any]] = []
+        for device in self._standard_push_devices():
+            if not device.get("tool_risk_enabled", True):
+                continue
+            authorized = self._event_for_device(device, payload)
+            result = self._publish(device["device_id"], authorized) if authorized else None
+            if result is not None:
+                results.append(result)
+        return results
 
     def publish_waiting(self, session_id: str, *, waiting_on: str, project: str,
                         observed_at: float,
@@ -283,9 +535,22 @@ class TurnStateAlertPublisher:
                 out.append(device)
         return out
 
-    def _device_wants_event(self, device: dict[str, Any], kind: str) -> bool:
+    def _device_wants_event(self, device: dict[str, Any], kind: str, event: dict[str, Any] | None = None) -> bool:
         if kind == "turn_result":
-            return bool(device.get("turn_done_enabled"))
+            if not device.get("turn_done_enabled"):
+                return False
+            if isinstance(event, dict) and "_duration_seconds" in event:
+                min_secs = device.get("turn_done_min_seconds")
+                threshold = float(min_secs) if isinstance(min_secs, (int, float)) else float(self.min_turn_done_seconds)
+                if float(event.get("_duration_seconds") or 0.0) < threshold:
+                    return False
+            return True
+        if kind == "file_changed":
+            return bool(device.get("file_changes_enabled", False))
+        if kind == "deploy_result":
+            return bool(device.get("deploy_results_enabled", True))
+        if kind == "tool_risk":
+            return bool(device.get("tool_risk_enabled", True))
         return True
 
     def _event_for_device(
@@ -293,25 +558,48 @@ class TurnStateAlertPublisher:
         device: dict[str, Any],
         event: dict[str, Any],
     ) -> dict[str, Any] | None:
-        requires_decision = event.get("kind") == "action_required" and bool(event.get("request_nonce"))
-        supports_interrupt_action = event.get("kind") in {"action_required", "turn_failed"}
+        personalized = dict(event)
+        personalized.pop("_duration_seconds", None)
+        if device.get("hide_lock_screen_details") and personalized.get("kind") != "push_diagnostic":
+            kind = str(personalized.get("kind") or "")
+            if kind == "action_required":
+                personalized["title"] = "Pairling needs your decision"
+                personalized["body"] = "Open Pairling or use the controls below."
+            elif kind == "turn_failed":
+                personalized["title"] = "Pairling turn failed"
+                personalized["body"] = "Open Pairling to review the failure."
+            elif kind == "turn_result":
+                personalized["title"] = "Pairling turn finished"
+                personalized["body"] = "Open Pairling to review the result."
+            elif kind == "tool_risk":
+                personalized["title"] = "Pairling tool risk"
+                personalized["body"] = "Open Pairling to review the flagged tool action."
+            elif kind == "deploy_result":
+                personalized["title"] = "Pairling deploy result"
+                personalized["body"] = "Open Pairling to review the result."
+            elif kind == "file_changed":
+                personalized["title"] = "Pairling files updated"
+                personalized["body"] = "Open Pairling to review file changes."
+        requires_decision = personalized.get("kind") == "action_required" and bool(personalized.get("request_nonce"))
+        supports_interrupt_action = personalized.get("kind") in {"action_required", "turn_failed", "tool_risk"}
         if not requires_decision and not supports_interrupt_action:
-            return event
+            return personalized
         if self.device_authorization_fn is None:
-            return None if requires_decision else event
+            return None if requires_decision else personalized
 
         device_id = str(device.get("device_id") or "")
         try:
             authorization = self.device_authorization_fn(device_id)
         except Exception:
-            return None if requires_decision else event
+            return None if requires_decision else personalized
         if not isinstance(authorization, dict):
-            return None if requires_decision else event
+            return None if requires_decision else personalized
         scopes = frozenset(authorization.get("scopes") or ())
         install_id = str(authorization.get("install_id") or "")
-        event_install_id = str(event.get("mac_install_id") or "")
+        proof_secret = str(authorization.get("proof_secret") or "")
+        event_install_id = str(personalized.get("mac_install_id") or "")
         if not device_id or not install_id or event_install_id != install_id:
-            return None if requires_decision else event
+            return None if requires_decision else personalized
 
         issued_at = float(self.now_fn())
         expires_at = issued_at + 120.0
@@ -320,41 +608,89 @@ class TurnStateAlertPublisher:
             try:
                 expires_at = min(expires_at, float(credential_expires_at))
             except (TypeError, ValueError, OverflowError):
-                return None if requires_decision else event
+                return None if requires_decision else personalized
         if expires_at <= issued_at:
-            return None if requires_decision else event
+            return None if requires_decision else personalized
 
-        personalized = dict(event)
+        provider = str(personalized.get("provider") or "").strip()
+        native_id = str(personalized.get("session_id") or "").strip()
+        full_session_id = f"{provider}:{native_id}" if provider and native_id and ":" not in native_id else native_id
+        bounded_title = str(personalized.get("title") or "Pairling needs approval")[:90]
+        bounded_body = str(personalized.get("body") or "Review the requested action before work continues.")[:220]
+        personalized["title"] = bounded_title
+        personalized["body"] = bounded_body
+        effective_category = "PAIRLING_SESSION_ATTENTION"
+
         if requires_decision:
             if "approval:decide" not in scopes:
                 return None
+            effective_category = "PAIRLING_APPROVAL_DECISION"
+            request_nonce = str(personalized.get("request_nonce") or "")
             personalized.update({
-                "category": "PAIRLING_APPROVAL_DECISION",
+                "category": effective_category,
                 "authorization_contract": "pairling.authorization.v1",
                 "authorization_control": "approval.decide",
                 "authorization_device_id": device_id,
                 "authorization_install_id": install_id,
+                "authorization_session_id": full_session_id,
                 "authorization_issued_at": issued_at,
                 "authorization_expires_at": expires_at,
             })
+            if proof_secret and full_session_id and request_nonce:
+                vis_digest, sig = _sign_notification_control_proof(
+                    proof_secret=proof_secret,
+                    control="approval.decide",
+                    action="decide",
+                    nonce=request_nonce,
+                    device_id=device_id,
+                    install_id=install_id,
+                    session_id=full_session_id,
+                    category=effective_category,
+                    issued_at=issued_at,
+                    expires_at=expires_at,
+                    title=bounded_title,
+                    body=bounded_body,
+                )
+                personalized.update({
+                    "authorization_proof_contract": NOTIFICATION_CONTROL_PROOF_CONTRACT,
+                    "authorization_visible_digest": vis_digest,
+                    "authorization_signature": sig,
+                })
 
         if supports_interrupt_action and "session:signal" in scopes:
-            provider = str(event.get("provider") or "").strip()
-            native_id = str(event.get("session_id") or "").strip()
-            session_id = f"{provider}:{native_id}" if provider and native_id else ""
             nonce = _bounded_optional(self.notification_nonce_fn(), 256)
-            if session_id and nonce:
+            if full_session_id and nonce:
                 personalized.update({
                     "notification_action_nonce": nonce,
                     "notification_action_contract": "pairling.authorization.v1",
                     "notification_action_control": "session.interrupt",
                     "notification_action_device_id": device_id,
                     "notification_action_install_id": install_id,
-                    "notification_action_session_id": session_id,
+                    "notification_action_session_id": full_session_id,
                     "notification_action_action": "interrupt",
                     "notification_action_issued_at": issued_at,
                     "notification_action_expires_at": expires_at,
                 })
+                if proof_secret:
+                    vis_digest, sig = _sign_notification_control_proof(
+                        proof_secret=proof_secret,
+                        control="session.interrupt",
+                        action="interrupt",
+                        nonce=nonce,
+                        device_id=device_id,
+                        install_id=install_id,
+                        session_id=full_session_id,
+                        category=effective_category,
+                        issued_at=issued_at,
+                        expires_at=expires_at,
+                        title=bounded_title,
+                        body=bounded_body,
+                    )
+                    personalized.update({
+                        "notification_action_proof_contract": NOTIFICATION_CONTROL_PROOF_CONTRACT,
+                        "notification_action_visible_digest": vis_digest,
+                        "notification_action_signature": sig,
+                    })
         return personalized
 
     def _publish(self, device_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:

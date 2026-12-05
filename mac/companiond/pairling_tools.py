@@ -1018,10 +1018,33 @@ def _truncate_output(value: str, max_chars: int) -> str:
     return text[: max_chars - len(suffix)] + suffix
 
 
+def _load_personal_context(max_chars: int = 4000) -> str:
+    candidates = [
+        Path.home() / ".claude" / "personal-context.md",
+        Path.home() / ".pairling" / "personal-context.md",
+    ]
+    for path in candidates:
+        try:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace").strip()
+                if text:
+                    return text[:max_chars]
+        except OSError:
+            continue
+    return ""
+
+
 def _mac_prompt(tool: str, input_payload: dict[str, Any]) -> tuple[str, str]:
+    personal_context = _load_personal_context()
+    context_suffix = (
+        "\n\nAuthor personal context & preferences (use directly):\n" + personal_context
+        if personal_context
+        else ""
+    )
     if tool == "vibe_check":
         return (
-            "You are checking whether a draft sounds like the user's usual voice. Return one of: yes, partial, no. Then give one concrete edit. Be concise. Do not rewrite the whole draft unless asked.",
+            "You are checking whether a draft sounds like the user's usual voice. Return one of: yes, partial, no. Then give one concrete edit. Be concise. Do not rewrite the whole draft unless asked."
+            + context_suffix,
             "Draft:\n" + str(input_payload.get("draft") or ""),
         )
     if tool == "second_opinion":
@@ -1030,8 +1053,13 @@ def _mac_prompt(tool: str, input_payload: dict[str, Any]) -> tuple[str, str]:
             "Claim:\n" + str(input_payload.get("claim") or ""),
         )
     if tool == "user_likely_prefers":
+        base = (
+            "Choose A or B based on the user's stated preferences and personal context. "
+            "If no personal context is provided, prefer clarity, simplicity, and directness. "
+            "Return exactly \"A - ...\" or \"B - ...\" with one sentence of rationale."
+        )
         return (
-            "Choose A or B based on the user's known preference for velocity, simplicity, and directness. Return exactly \"A - ...\" or \"B - ...\" with one sentence of rationale.",
+            base + context_suffix,
             "Option A:\n"
             + str(input_payload.get("option_a") or "")
             + "\n\nOption B:\n"
@@ -1085,6 +1113,9 @@ def _search_local_corpus(query: str, *, limit: int = 5) -> str:
     roots = [
         Path.home() / ".claude" / "projects",
         Path.home() / ".codex" / "sessions",
+        Path.home() / ".omp" / "agent" / "sessions",
+        Path.home() / ".gemini" / "antigravity" / "brain",
+        Path.home() / ".gemini" / "antigravity-cli" / "brain",
     ]
     for root in roots:
         if not root.exists():

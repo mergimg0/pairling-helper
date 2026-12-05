@@ -116,12 +116,18 @@ struct TerminalScriptTemplate: Sendable {
                 set matchCount to 0
                 set targetWindow to missing value
                 set targetTab to missing value
+                set targetWindowID to ""
+                set targetTabIndex to 0
                 repeat with w in windows
+                    set currentTabIndex to 0
                     repeat with t in tabs of w
+                        set currentTabIndex to currentTabIndex + 1
                         if (tty of t as text) is targetTTY and (count of (processes of t)) is greater than 0 then
                             set matchCount to matchCount + 1
                             set targetWindow to w
                             set targetTab to t
+                            set targetWindowID to (id of w as text)
+                            set targetTabIndex to currentTabIndex
                         end if
                     end repeat
                 end repeat
@@ -130,7 +136,7 @@ struct TerminalScriptTemplate: Sendable {
                 activate
                 set index of targetWindow to 1
                 set selected tab of targetWindow to targetTab
-                return {"ok", (tty of targetTab as text)}
+                return {"ok", (tty of targetTab as text), targetWindowID, (targetTabIndex as text)}
             end tell
         end selectTerminalTabForInput
         """
@@ -197,20 +203,41 @@ protocol TerminalScriptExecuting {
 }
 
 final class SystemTerminalScriptExecutor: TerminalScriptExecuting {
+    private static let maxCachedScripts = 16
+    private let lock = NSLock()
+    private var compiledScripts: [String: NSAppleScript] = [:]
+    private var cacheOrder: [String] = []
+
     func execute(
         _ template: TerminalScriptTemplate,
         arguments: [String]
     ) throws -> TerminalScriptResult {
-        guard let script = NSAppleScript(source: template.source) else {
-            throw AutomationValidationError(code: .internalError)
+        lock.lock()
+        defer { lock.unlock() }
+
+        let script: NSAppleScript
+        if let cached = compiledScripts[template.source] {
+            script = cached
+        } else {
+            guard let created = NSAppleScript(source: template.source) else {
+                throw AutomationValidationError(code: .internalError)
+            }
+            var compileError: NSDictionary?
+            guard created.compileAndReturnError(&compileError) else {
+                throw AutomationValidationError(code: .internalError)
+            }
+            if compiledScripts.count >= Self.maxCachedScripts, let oldest = cacheOrder.first {
+                cacheOrder.removeFirst()
+                compiledScripts.removeValue(forKey: oldest)
+            }
+            compiledScripts[template.source] = created
+            cacheOrder.append(template.source)
+            script = created
         }
 
-        var error: NSDictionary?
-        guard script.compileAndReturnError(&error) else {
-            throw AutomationValidationError(code: .internalError)
-        }
         let event = makeSubroutineEvent(handler: template.handler, arguments: arguments)
 
+        var error: NSDictionary?
         let result = script.executeAppleEvent(event, error: &error)
         guard error == nil else {
             throw AutomationValidationError(code: .operationUnavailable)

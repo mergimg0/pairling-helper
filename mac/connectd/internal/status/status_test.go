@@ -336,3 +336,40 @@ func TestRedactRemovesAuthURLsAndBearerMaterial(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordGatewayEventFastPathZeroAllocsAndSnapshotDefensiveCopy(t *testing.T) {
+	store := NewStore("pairling-inst-abcdef")
+	store.SetAuthenticated()
+	store.SetTailnetIP("100.64.0.10")
+	store.SetTailnetIdentity("nNode1", []string{"tag:pairling-connect"}, []string{"100.64.0.10"})
+	store.SetListenerRunning(true)
+	store.SetUpstreamReachable(true)
+	proveGatewayReady(store)
+
+	before := store.Snapshot()
+	if !before.GatewayHealthy || len(before.AdvertisedRoutes) != 1 {
+		t.Fatalf("unexpected initial snapshot: %+v", before)
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		store.RecordGatewayEvent(http.MethodGet, "/sessions-catalog", http.StatusOK, "forwarded")
+	})
+	if allocs != 0 {
+		t.Fatalf("RecordGatewayEvent 200 OK fast path allocated %.1f objects, want 0", allocs)
+	}
+
+	after := store.Snapshot()
+	if !after.GatewayHealthy || after.UpdatedAt != before.UpdatedAt {
+		t.Fatalf("200 OK fast path unexpectedly mutated snapshot: before=%+v after=%+v", before, after)
+	}
+
+	// Mutating slices returned by Snapshot() must never corrupt internal Store state.
+	after.AdvertisedRoutes[0].Host = "mutated-host"
+	after.Tags[0] = "tag:mutated"
+	after.TailnetIPs[0] = "192.0.2.1"
+
+	clean := store.Snapshot()
+	if clean.AdvertisedRoutes[0].Host != "100.64.0.10" || clean.Tags[0] != "tag:pairling-connect" || clean.TailnetIPs[0] != "100.64.0.10" {
+		t.Fatalf("Snapshot() exposed mutable internal slices: %+v", clean)
+	}
+}

@@ -112,7 +112,7 @@ func (s *Store) SetAuthKeyMode(mode string) {
 }
 
 func (s *Store) SetListenPort(port int) {
-	s.update(func(snapshot *Snapshot) {
+	s.updateRoutes(func(snapshot *Snapshot) {
 		if port <= 0 {
 			port = DefaultListenPort
 		}
@@ -143,13 +143,13 @@ func (s *Store) SetBuildIdentity(pid int, version, sourceRevision string, source
 // Empty when Funnel is disabled, which keeps the snapshot and advertised routes
 // byte-identical to the no-funnel build.
 func (s *Store) SetFunnelHostname(host string) {
-	s.update(func(snapshot *Snapshot) {
+	s.updateRoutes(func(snapshot *Snapshot) {
 		snapshot.FunnelHostname = strings.TrimSpace(host)
 	})
 }
 
 func (s *Store) SetAuthPending(message string) {
-	s.update(func(snapshot *Snapshot) {
+	s.updateRoutes(func(snapshot *Snapshot) {
 		snapshot.AuthState = "pending"
 		if authURL, ok := extractAuthURL(message); ok {
 			s.authURL = authURL
@@ -159,7 +159,7 @@ func (s *Store) SetAuthPending(message string) {
 }
 
 func (s *Store) SetAuthenticated() {
-	s.update(func(snapshot *Snapshot) {
+	s.updateRoutes(func(snapshot *Snapshot) {
 		snapshot.AuthState = "authenticated"
 		s.authURL = ""
 		snapshot.AuthURLPresent = false
@@ -167,7 +167,7 @@ func (s *Store) SetAuthenticated() {
 }
 
 func (s *Store) SetTailnetIP(ip string) {
-	s.update(func(snapshot *Snapshot) {
+	s.updateRoutes(func(snapshot *Snapshot) {
 		snapshot.TailnetIP = ip
 		if ip == "" {
 			snapshot.TailnetIPCount = 0
@@ -207,43 +207,54 @@ func (s *Store) SetUpstreamReachable(reachable bool) {
 }
 
 func (s *Store) SetListenerRunning(running bool) {
-	s.update(func(snapshot *Snapshot) {
+	s.updateRoutes(func(snapshot *Snapshot) {
 		snapshot.ListenerRunning = running
 	})
 }
 
 func (s *Store) RecordGatewayEvent(method, path string, status int, outcome string) {
-	s.update(func(snapshot *Snapshot) {
-		method = strings.ToUpper(strings.TrimSpace(method))
-		path = strings.TrimSpace(path)
-		outcome = strings.TrimSpace(outcome)
-		if gatewayEventIsFailure(status, outcome) {
-			s.gatewaySuccessStreak = 0
-			snapshot.GatewayHealthy = false
-			snapshot.LastGatewayFailure = redact(fmt.Sprintf("%s %s status=%d outcome=%s", method, path, status, outcome))
-			snapshot.LastGatewayFailureAt = nowString()
-			return
+	path = strings.TrimSpace(path)
+	outcome = strings.TrimSpace(outcome)
+	isFailure := gatewayEventIsFailure(status, outcome)
+	if !isFailure && path != "/routez" {
+		// Fast path: ordinary forwarded 2xx/3xx/4xx/500/503 responses do not
+		// change gateway readiness, failure counters, or advertised routes.
+		return
+	}
+
+	method = strings.ToUpper(strings.TrimSpace(method))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := nowString()
+	if isFailure {
+		s.gatewaySuccessStreak = 0
+		s.snapshot.GatewayHealthy = false
+		s.snapshot.LastGatewayFailure = redact(fmt.Sprintf("%s %s status=%d outcome=%s", method, path, status, outcome))
+		s.snapshot.LastGatewayFailureAt = now
+		s.snapshot.UpdatedAt = now
+		return
+	}
+	if gatewayEventIsRecoveryProbe(path, status, outcome) {
+		if s.gatewaySuccessStreak < GatewayRecoveryProofs {
+			s.gatewaySuccessStreak++
 		}
-		if gatewayEventIsRecoveryProbe(path, status, outcome) {
-			if s.gatewaySuccessStreak < GatewayRecoveryProofs {
-				s.gatewaySuccessStreak++
-			}
-			snapshot.LastRouteProofAt = nowString()
-			if s.gatewaySuccessStreak >= GatewayRecoveryProofs {
-				s.upstreamEverReady = true
-				snapshot.GatewayHealthy = true
-				snapshot.LastGatewayFailure = ""
-				snapshot.LastGatewayFailureAt = ""
-			}
-			return
+		s.snapshot.LastRouteProofAt = now
+		if s.gatewaySuccessStreak >= GatewayRecoveryProofs {
+			s.upstreamEverReady = true
+			s.snapshot.GatewayHealthy = true
+			s.snapshot.LastGatewayFailure = ""
+			s.snapshot.LastGatewayFailureAt = ""
 		}
-		if path == "/routez" {
-			s.gatewaySuccessStreak = 0
-			snapshot.GatewayHealthy = false
-			snapshot.LastGatewayFailure = redact(fmt.Sprintf("%s %s status=%d outcome=%s", method, path, status, outcome))
-			snapshot.LastGatewayFailureAt = nowString()
-		}
-	})
+		s.snapshot.UpdatedAt = now
+		return
+	}
+	if path == "/routez" {
+		s.gatewaySuccessStreak = 0
+		s.snapshot.GatewayHealthy = false
+		s.snapshot.LastGatewayFailure = redact(fmt.Sprintf("%s %s status=%d outcome=%s", method, path, status, outcome))
+		s.snapshot.LastGatewayFailureAt = now
+		s.snapshot.UpdatedAt = now
+	}
 }
 
 func (s *Store) SetLastError(message string) {
@@ -257,8 +268,30 @@ func (s *Store) SetLastError(message string) {
 
 func (s *Store) Snapshot() Snapshot {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.snapshot
+	out := s.snapshot
+	if s.snapshot.AdvertisedRoutes != nil {
+		routes := make([]AdvertisedRoute, len(s.snapshot.AdvertisedRoutes))
+		copy(routes, s.snapshot.AdvertisedRoutes)
+		out.AdvertisedRoutes = routes
+	} else {
+		out.AdvertisedRoutes = []AdvertisedRoute{}
+	}
+	if len(s.snapshot.Tags) > 0 {
+		tags := make([]string, len(s.snapshot.Tags))
+		copy(tags, s.snapshot.Tags)
+		out.Tags = tags
+	}
+	if len(s.snapshot.TailnetIPs) > 0 {
+		ips := make([]string, len(s.snapshot.TailnetIPs))
+		copy(ips, s.snapshot.TailnetIPs)
+		out.TailnetIPs = ips
+	}
+	if s.snapshot.TailnetLockEnabled != nil {
+		v := *s.snapshot.TailnetLockEnabled
+		out.TailnetLockEnabled = &v
+	}
+	s.mu.RUnlock()
+	return out
 }
 
 func (s *Store) AuthURLForOpen() (string, bool) {
@@ -282,6 +315,13 @@ func (s *Store) Handler() http.Handler {
 }
 
 func (s *Store) update(fn func(*Snapshot)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(&s.snapshot)
+	s.snapshot.UpdatedAt = nowString()
+}
+
+func (s *Store) updateRoutes(fn func(*Snapshot)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn(&s.snapshot)

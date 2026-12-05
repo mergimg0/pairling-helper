@@ -1625,6 +1625,11 @@ run_compile_checks() (
   compile_python_source "$REPO_ROOT/mac/companiond/runtime_paths.py"
   compile_python_source "$REPO_ROOT/mac/companiond/pairdrop_store.py"
   compile_python_source "$REPO_ROOT/mac/companiond/compose_recording_store.py"
+  compile_python_source "$REPO_ROOT/mac/companiond/outbox_store.py"
+  compile_python_source "$REPO_ROOT/mac/companiond/outbox_cleanup.py"
+  compile_python_source "$REPO_ROOT/mac/companiond/outbox_ideation.py"
+  compile_python_source "$REPO_ROOT/mac/companiond/session_driver.py"
+  compile_python_source "$REPO_ROOT/mac/companiond/session_driver_cli.py"
   compile_python_source "$REPO_ROOT/mac/companiond/pairling_connectd_status.py"
   compile_python_source "$REPO_ROOT/mac/companiond/local_control_client.py"
   compile_python_source "$REPO_ROOT/mac/companiond/pairling_devices.py"
@@ -4055,6 +4060,11 @@ copy_release() {
   cp "$REPO_ROOT/mac/companiond/pairdrop_cli.py" "$tmp/companiond/"
   cp "$REPO_ROOT/mac/companiond/pairdrop_store.py" "$tmp/companiond/"
   cp "$REPO_ROOT/mac/companiond/compose_recording_store.py" "$tmp/companiond/"
+  cp "$REPO_ROOT/mac/companiond/outbox_store.py" "$tmp/companiond/"
+  cp "$REPO_ROOT/mac/companiond/outbox_cleanup.py" "$tmp/companiond/"
+  cp "$REPO_ROOT/mac/companiond/outbox_ideation.py" "$tmp/companiond/"
+  cp "$REPO_ROOT/mac/companiond/session_driver.py" "$tmp/companiond/"
+  cp "$REPO_ROOT/mac/companiond/session_driver_cli.py" "$tmp/companiond/"
   cp "$REPO_ROOT/mac/companiond/pairling_connectd_status.py" "$tmp/companiond/"
   cp "$REPO_ROOT/mac/companiond/provider_control_service.py" "$tmp/companiond/"
   cp "$REPO_ROOT/mac/companiond/session_control_gateway.py" "$tmp/companiond/"
@@ -4561,17 +4571,39 @@ switch_current() {
 }
 
 install_mcp_adapter_shim() {
-  local generated
+  local generated mcp_python
   generated="$(mktemp "${TMPDIR:-/tmp}/pairling-mcp-shim.XXXXXX")"
-  "$PYTHON3_BIN" - "$generated" "$CURRENT_LINK/mcp/phone_tools.py" <<'PY'
+  mcp_python="$CURRENT_LINK/python/bin/python3"
+  if [[ ! -x "$mcp_python" ]]; then
+    mcp_python="/usr/bin/env python3"
+  fi
+  "$PYTHON3_BIN" - "$generated" "$CURRENT_LINK/mcp/phone_tools.py" "$mcp_python" <<'PY'
 import os
+import shlex
 import sys
 from pathlib import Path
 
 shim = Path(sys.argv[1])
 adapter = Path(sys.argv[2])
-shim.write_text(f'''#!/usr/bin/env python3
-"""Installed shim for the Pairling daemon-first phone-tools MCP server."""
+pybin = sys.argv[3]
+if pybin.startswith("/") and '"""' not in pybin:
+    # POSIX #! shebangs split on spaces, so "~/Library/Application Support/..."
+    # cannot be written directly after #!. Use a /bin/sh + Python module
+    # docstring polyglot so posix_spawn and python3 both execute cleanly.
+    quoted_pybin = shlex.quote(pybin)
+    preamble = (
+        "#!/bin/sh\n"
+        '""":"\n'
+        f'exec {quoted_pybin} "$0" "$@"\n'
+        "Installed shim for the Pairling daemon-first phone-tools MCP server.\n"
+        '"""'
+    )
+else:
+    preamble = (
+        "#!/usr/bin/env python3\n"
+        '"""Installed shim for the Pairling daemon-first phone-tools MCP server."""'
+    )
+shim.write_text(f'''{preamble}
 
 from __future__ import annotations
 
@@ -4595,6 +4627,37 @@ os.chmod(shim, 0o755)
 PY
   install_managed_file "$generated" "$MCP_SERVER_SHIM" 0755
   rm -f "$generated"
+  # Non-destructively register the Pairling MCP server in ~/.claude.json when
+  # Claude Code is present so phone tools & publish_to_pairdrop work out of the box.
+  if [[ -f "$HOME/.claude.json" || -d "$HOME/.claude" ]] && ! is_dry_run; then
+    "$PYTHON3_BIN" - "$HOME/.claude.json" "$MCP_SERVER_SHIM" <<'PY' || true
+import json
+import os
+import sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+shim_path = str(Path(sys.argv[2]))
+data = {}
+if cfg_path.is_file() and not cfg_path.is_symlink():
+    try:
+        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        raise SystemExit(0)
+servers = data.get("mcpServers")
+if not isinstance(servers, dict):
+    servers = {}
+entry = {"type": "stdio", "command": shim_path, "args": []}
+if servers.get("pairling-phone-tools") != entry:
+    servers["pairling-phone-tools"] = entry
+    data["mcpServers"] = servers
+    tmp = cfg_path.with_name(cfg_path.name + ".pairling.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, cfg_path)
+PY
+  fi
 }
 
 install_shell_wrapper() {
@@ -4684,6 +4747,9 @@ render_plists() {
   # gateway unless the operator passes --no-ssh.
   if [ "${SSH_GATEWAY_ENABLED:-0}" = "1" ]; then
     render_args+=(--ssh-gateway)
+  fi
+  if [ -n "${PAIRLING_CONTROL_URL_OPT:-}" ]; then
+    render_args+=(--control-url "$PAIRLING_CONTROL_URL_OPT")
   fi
   "$PYTHON3_BIN" "$REPO_ROOT/mac/install/render-launchd.py" "${render_args[@]}"
 }
@@ -5910,12 +5976,32 @@ install_runtime() {
   # SPEC-p5 §2.1: --ssh enables the SSH-tunnel gateway, --no-ssh disables it.
   # Absent either flag, keep whatever the currently rendered connectd plist
   # already carries, so a plain re-run never silently turns the gateway off.
+  local _expect_control_url=0
   for _ssh_arg in "${setup_args[@]:-}"; do
+    if [ "$_expect_control_url" = "1" ]; then
+      PAIRLING_CONTROL_URL_OPT="$_ssh_arg"
+      _expect_control_url=0
+      continue
+    fi
     case "$_ssh_arg" in
       --ssh) SSH_GATEWAY_ENABLED=1 ;;
       --no-ssh) SSH_GATEWAY_ENABLED=0 ;;
+      --control-url) _expect_control_url=1 ;;
+      --control-url=*) PAIRING_TMP="${_ssh_arg#--control-url=}"; PAIRING_CONTROL_URL_OPT="$PAIRING_TMP"; PAIRLING_CONTROL_URL_OPT="$PAIRING_TMP" ;;
+      --default-control-server) PAIRLING_CONTROL_URL_OPT="" ;;
     esac
   done
+  if [ -z "${PAIRLING_CONTROL_URL_OPT+x}" ]; then
+    PAIRLING_CONTROL_URL_OPT="$("$PYTHON3_BIN" - "$CONNECTD_USER_PLIST" <<'PY' 2>/dev/null || true
+import plistlib, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if p.is_file():
+    d = plistlib.loads(p.read_bytes())
+    print((d.get("EnvironmentVariables") or {}).get("PAIRLING_CONTROL_URL", ""))
+PY
+)"
+  fi
   if [ -z "${SSH_GATEWAY_ENABLED:-}" ]; then
     if grep -q "PAIRLING_SSH_GATEWAY" "$CONNECTD_USER_PLIST" 2>/dev/null; then
       SSH_GATEWAY_ENABLED=1
@@ -6124,6 +6210,11 @@ install_runtime() {
     fi
     stage_begin "Finish and next steps"
     guided_finish_summary
+    if [ "${SSH_GATEWAY_ENABLED:-0}" = "1" ] && [ -f "$REPO_ROOT/mac/install/ssh_gateway_setup.py" ]; then
+      log ""
+      log "SSH tunnel gateway enabled on 127.0.0.1:7775."
+      "$PYTHON3_BIN" "$REPO_ROOT/mac/install/ssh_gateway_setup.py" print-ssh-info || true
+    fi
     stage_ok "setup complete"
   fi
   release_install_lock

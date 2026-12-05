@@ -1971,9 +1971,9 @@ class CopilotProviderAdapter(ProviderAdapter):
             setup_actions.append("install_cli")
         try:
             sdk = resolve_copilot_sdk_package(self.sdk_candidates)
-        except CopilotSDKPackageUnavailable as exc:
+        except CopilotSDKPackageUnavailable:
             sdk = None
-            notes.append(str(exc))
+            notes.append(f"official {_SUPPORTED_SDK_PACKAGE} package could not be resolved")
         if node is None:
             notes.append("Node.js runtime required by the official Copilot SDK was not found")
         control_ready = installed and node is not None and sdk is not None

@@ -207,10 +207,16 @@
         "/usr/local/bin/agy"
       ],
       "env_override": "PAIRLING_ANTIGRAVITY_BIN",
-      "config_paths": [],
+      "config_paths": [
+        "~/.gemini/antigravity-cli/settings.json"
+      ],
       "version_command": ["--version"],
-      "version_identity_pattern": "(?i)(?:\\bagy\\b|\\bAntigravity(?:\\s+CLI)?\\b)",
-      "docs_url": "https://antigravity.google/docs/cli/headless"
+      "version_identity_pattern": "(?i)(?:\\bagy\\b|\\bAntigravity(?:\\s+CLI)?\\b|^\\s*v?\\d+\\.\\d+\\.\\d+(?:[-+][A-Za-z0-9._-]+)?\\s*$)",
+      "docs_url": "https://antigravity.google/docs/cli/headless",
+      "terminal_launch": {
+        "profile": "antigravity_workspace",
+        "backends": ["terminal_app", "broker"]
+      }
     },
     {
       "id": "gemini_cli",

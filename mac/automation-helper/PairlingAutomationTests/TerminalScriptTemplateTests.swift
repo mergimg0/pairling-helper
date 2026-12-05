@@ -57,7 +57,7 @@ final class TerminalScriptTemplateTests: XCTestCase {
         )
         XCTAssertTrue(
             source.contains(
-                "return {\"ok\", (tty of targetTab as text)}"
+                "return {\"ok\", (tty of targetTab as text), targetWindowID, (targetTabIndex as text)}"
             )
         )
     }

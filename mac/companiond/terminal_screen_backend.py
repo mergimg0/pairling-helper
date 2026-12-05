@@ -263,8 +263,26 @@ class VTScreenBackend:
         self.backend = backend
         self.generation = 0
         self.raw_offset = 0
+        self._input_epoch = 0
         self._dirty_row_indexes: tuple[int, ...] = tuple(range(int(getattr(screen, "rows", 0) or 0)))
         self._dirty_history: deque[tuple[int, tuple[int, ...]]] = deque(maxlen=self.DIRTY_HISTORY_GENERATIONS)
+        self._row_cache: list[tuple[Any, tuple[TerminalCell, ...], str, bool] | None] = []
+        self._pending_input_cache: tuple[tuple[str, ...], dict[str, Any] | None] | None = None
+
+    def note_input_epoch(self, input_epoch: int | None = None) -> int:
+        """Advance generation for a PTY input epoch bump so SSE dirty_delta
+        emits a refreshed nonce even when the key produces no immediate echo."""
+        if input_epoch is None:
+            self._input_epoch += 1
+        else:
+            self._input_epoch = max(self._input_epoch + 1, int(input_epoch))
+        self.generation += 1
+        self._dirty_row_indexes = ()
+        self._dirty_history.append((self.generation, ()))
+        return self.generation
+
+    def bump_input_epoch(self) -> int:
+        return self.note_input_epoch()
 
     def _consume_screen_dirty(self) -> tuple[int, ...]:
         consume = getattr(self.screen, "consume_dirty", None)
@@ -272,23 +290,80 @@ class VTScreenBackend:
             return tuple(consume())
         return tuple(range(int(getattr(self.screen, "rows", 0) or 0)))
 
-    def feed(self, data: bytes, *, raw_offset: int) -> TerminalScreenState:
+    def feed_bytes(self, data: bytes, *, raw_offset: int) -> None:
         self.screen.feed(data)
         self.generation += 1
         self.raw_offset = max(self.raw_offset, int(raw_offset or 0))
         self._dirty_row_indexes = self._consume_screen_dirty()
         self._dirty_history.append((self.generation, self._dirty_row_indexes))
-        return self.snapshot()
+
+    def feed(self, data: bytes, *, raw_offset: int) -> TerminalScreenState:
+        self.feed_bytes(data, raw_offset=raw_offset)
+        return self._build_state(dirty_row_indexes=self._dirty_row_indexes)
 
     def resize(self, rows: int, columns: int) -> TerminalScreenState:
         if hasattr(self.screen, "resize"):
             self.screen.resize(rows, columns)
         self.generation += 1
+        self._row_cache = []
         self._dirty_row_indexes = self._consume_screen_dirty()
         self._dirty_history.append((self.generation, self._dirty_row_indexes))
-        return self.snapshot()
+        return self._build_state(dirty_row_indexes=self._dirty_row_indexes)
 
-    def snapshot(self) -> TerminalScreenState:
+    def cached_text_rows(self) -> list[str] | None:
+        if not self._row_cache or any(entry is None for entry in self._row_cache):
+            return None
+        return [entry[2] for entry in self._row_cache if entry is not None]
+
+    def _sync_rows(self) -> tuple[tuple[TerminalRow, ...], list[str], int]:
+        cell_row_fn = getattr(self.screen, "cell_row", None)
+        text_row_fn = getattr(self.screen, "text_row", None)
+        revisions = getattr(self.screen, "_row_revisions", None)
+        grid = getattr(self.screen, "grid", None)
+        attrs = getattr(self.screen, "attrs", None)
+        if (
+            callable(cell_row_fn)
+            and callable(text_row_fn)
+            and isinstance(revisions, list)
+            and isinstance(grid, list)
+            and isinstance(attrs, list)
+            and len(grid) == len(attrs)
+        ):
+            row_count = len(grid)
+            wrapped_list = getattr(self.screen, "wrapped", None)
+            if len(self._row_cache) != row_count:
+                self._row_cache = [None] * row_count
+            text_rows: list[str] = []
+            visible_list: list[TerminalRow] = []
+            gen = self.generation
+            for index in range(row_count):
+                wrapped = (
+                    bool(wrapped_list[index])
+                    if isinstance(wrapped_list, list) and index < len(wrapped_list)
+                    else False
+                )
+                rev = revisions[index] if index < len(revisions) else None
+                row_key = (rev, id(grid[index]), id(attrs[index]), wrapped)
+                cached = self._row_cache[index]
+                if cached is not None and cached[0] == row_key:
+                    _, cells_tuple, text_str, wrapped = cached
+                else:
+                    raw_cells = cell_row_fn(index)
+                    cells_tuple = tuple(TerminalCell(**cell) for cell in raw_cells)
+                    text_str = text_row_fn(index)
+                    self._row_cache[index] = (row_key, cells_tuple, text_str, wrapped)
+                text_rows.append(text_str)
+                visible_list.append(
+                    TerminalRow(
+                        index=index,
+                        cells=cells_tuple,
+                        wrapped=wrapped,
+                        dirty_generation=gen,
+                    )
+                )
+            reported_rows = int(getattr(self.screen, "rows", row_count) or row_count)
+            return tuple(visible_list), text_rows, reported_rows
+
         if hasattr(self.screen, "cell_rows"):
             cell_rows = self.screen.cell_rows()
             text_rows = ["".join(str(cell.get("text", "")) for cell in row).rstrip() for row in cell_rows]
@@ -302,19 +377,24 @@ class VTScreenBackend:
                 )
                 for index, row in enumerate(cell_rows)
             )
-        else:
-            rows = list(self.screen.text_rows())
-            text_rows = rows
-            row_count = int(getattr(self.screen, "rows", len(rows)) or len(rows))
-            visible_rows = tuple(
-                TerminalRow(
-                    index=index,
-                    cells=tuple(TerminalCell(text=ch) for ch in row),
-                    wrapped=False,
-                    dirty_generation=self.generation,
-                )
-                for index, row in enumerate(rows)
+            return visible_rows, text_rows, row_count
+
+        rows = list(self.screen.text_rows())
+        text_rows = rows
+        row_count = int(getattr(self.screen, "rows", len(rows)) or len(rows))
+        visible_rows = tuple(
+            TerminalRow(
+                index=index,
+                cells=tuple(TerminalCell(text=ch) for ch in row),
+                wrapped=False,
+                dirty_generation=self.generation,
             )
+            for index, row in enumerate(rows)
+        )
+        return visible_rows, text_rows, row_count
+
+    def _build_state(self, *, dirty_row_indexes: tuple[int, ...]) -> TerminalScreenState:
+        visible_rows, text_rows, row_count = self._sync_rows()
         title = _bounded_terminal_text(
             getattr(self.screen, "title", None),
             max_chars=TERMINAL_TITLE_MAX_CHARS,
@@ -332,7 +412,12 @@ class VTScreenBackend:
             column=getattr(self.screen, "cursor_col", None),
             visible=bool(getattr(self.screen, "cursor_visible", True)),
         )
-        pending_input = detect_terminal_pending_input(text_rows)
+        text_tuple = tuple(text_rows)
+        if self._pending_input_cache is not None and self._pending_input_cache[0] == text_tuple:
+            pending_input = self._pending_input_cache[1]
+        else:
+            pending_input = detect_terminal_pending_input(text_rows)
+            self._pending_input_cache = (text_tuple, pending_input)
         pending_detection = {
             "status": "ran",
             "parser_version": PENDING_INPUT_PARSER_VERSION,
@@ -351,21 +436,35 @@ class VTScreenBackend:
             alternate_screen=bool(getattr(self.screen, "alternate_screen", False)),
             cursor=cursor,
             visible_rows=visible_rows,
-            dirty_row_indexes=self._dirty_row_indexes,
+            dirty_row_indexes=dirty_row_indexes,
             capabilities=tuple(dict.fromkeys(capabilities)),
             pending_input=pending_input,
             pending_input_detection=pending_detection,
             links=links,
         )
 
-    def dirty_delta(self, *, since_generation: int) -> TerminalScreenState | None:
+    def snapshot(self) -> TerminalScreenState:
+        return self._build_state(dirty_row_indexes=self._dirty_row_indexes)
+
+    def dirty_delta(
+        self,
+        *,
+        since_generation: int,
+        since_input_epoch: int | None = None,
+    ) -> TerminalScreenState | None:
         """State whose dirty_row_indexes is exactly the union of rows changed
         after since_generation. None when nothing changed. When the request
         predates retained history, every row reports dirty, which is a
         correct (full) delta rather than a silent gap."""
         since = int(since_generation or 0)
-        if self.generation <= since:
+        epoch_changed = (
+            since_input_epoch is not None
+            and self._input_epoch > int(since_input_epoch)
+        )
+        if self.generation <= since and not epoch_changed:
             return None
+        if self.generation <= since:
+            return self._build_state(dirty_row_indexes=())
         history = list(self._dirty_history)
         rows = int(getattr(self.screen, "rows", 0) or 0)
         if not history or history[0][0] > since + 1:
@@ -375,8 +474,8 @@ class VTScreenBackend:
             for generation, dirty in history:
                 if generation > since:
                     union.update(dirty)
-        state = self.snapshot()
-        return replace(state, dirty_row_indexes=tuple(sorted(index for index in union if index < rows)))
+        delta_indexes = tuple(sorted(index for index in union if index < rows))
+        return self._build_state(dirty_row_indexes=delta_indexes)
 
 
 class DegradedTerminalScreenBackend:
@@ -393,6 +492,26 @@ class DegradedTerminalScreenBackend:
     def raw_offset(self) -> int:
         return int(getattr(self.fallback, "raw_offset", 0) or 0)
 
+    def note_input_epoch(self, input_epoch: int | None = None) -> int:
+        note_fn = getattr(self.fallback, "note_input_epoch", None)
+        if callable(note_fn):
+            return int(note_fn(input_epoch))
+        return self.generation
+
+    def bump_input_epoch(self) -> int:
+        return self.note_input_epoch()
+
+    def feed_bytes(self, data: bytes, *, raw_offset: int) -> None:
+        feed_bytes_fn = getattr(self.fallback, "feed_bytes", None)
+        if callable(feed_bytes_fn):
+            feed_bytes_fn(data, raw_offset=raw_offset)
+        else:
+            self.fallback.feed(data, raw_offset=raw_offset)
+
+    def cached_text_rows(self) -> list[str] | None:
+        cached_fn = getattr(self.fallback, "cached_text_rows", None)
+        return cached_fn() if callable(cached_fn) else None
+
     def feed(self, data: bytes, *, raw_offset: int) -> TerminalScreenState:
         return self._degrade(self.fallback.feed(data, raw_offset=raw_offset))
 
@@ -402,8 +521,19 @@ class DegradedTerminalScreenBackend:
     def snapshot(self) -> TerminalScreenState:
         return self._degrade(self.fallback.snapshot())
 
-    def dirty_delta(self, *, since_generation: int) -> TerminalScreenState | None:
-        state = self.fallback.dirty_delta(since_generation=since_generation)
+    def dirty_delta(
+        self,
+        *,
+        since_generation: int,
+        since_input_epoch: int | None = None,
+    ) -> TerminalScreenState | None:
+        if since_input_epoch is not None:
+            state = self.fallback.dirty_delta(
+                since_generation=since_generation,
+                since_input_epoch=since_input_epoch,
+            )
+        else:
+            state = self.fallback.dirty_delta(since_generation=since_generation)
         return self._degrade(state) if state is not None else None
 
     def _degrade(self, state: TerminalScreenState) -> TerminalScreenState:

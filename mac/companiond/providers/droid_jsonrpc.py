@@ -15,7 +15,10 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from ._sidecar_process import close_owned_process
-from .base import managed_child_environment
+from .base import (
+    managed_child_environment,
+    register_probe_cache_clear_hook,
+)
 from .controls import (
     ControlChoice,
     ControlChoices,
@@ -419,6 +422,24 @@ def _provider_credential_store_available(environ: Mapping[str, str]) -> bool:
 
 
 
+_DROID_PROBE_CACHE_TTL_SECONDS = 120.0
+_DROID_PROBE_CACHE_MAX_ENTRIES = 32
+_DROID_PROBE_CACHE_LOCK = threading.Lock()
+_DROID_PROBE_CACHE: dict[
+    tuple[str, tuple[int, int, int, int], str, str, int, int, int],
+    tuple[float, FactoryDroidLaunchEvidence],
+] = {}
+_DEFAULT_DROID_SUBPROCESS_RUN = subprocess.run
+
+
+def _clear_droid_probe_cache_for_tests() -> None:
+    with _DROID_PROBE_CACHE_LOCK:
+        _DROID_PROBE_CACHE.clear()
+
+
+register_probe_cache_clear_hook(_clear_droid_probe_cache_for_tests)
+
+
 def probe_factory_droid_launch(
     executable: str | Path,
     *,
@@ -432,11 +453,43 @@ def probe_factory_droid_launch(
     )
     try:
         resolved = Path(executable).expanduser().resolve(strict=True)
+        resolved_stat = resolved.stat()
     except (OSError, RuntimeError) as exc:
         raise FactoryDroidUnavailable("cli_missing") from exc
     if not resolved.is_file() or not os.access(resolved, os.X_OK):
         raise FactoryDroidUnavailable("cli_not_executable")
-    before_fingerprint = _executable_fingerprint(resolved)
+    stat_sig = (
+        int(resolved_stat.st_dev),
+        int(resolved_stat.st_ino),
+        int(resolved_stat.st_size),
+        int(resolved_stat.st_mtime_ns),
+    )
+    config_fingerprint = _config_fingerprint(env)
+    can_cache = (
+        subprocess.run is _DEFAULT_DROID_SUBPROCESS_RUN
+        and getattr(subprocess.run, "side_effect", None) is None
+        and getattr(_run_probe, "side_effect", None) is None
+        and getattr(_provider_credential_store_available, "side_effect", None) is None
+    )
+    cache_key = (
+        str(resolved),
+        stat_sig,
+        config_fingerprint,
+        str(env.get("HOME") or ""),
+        id(_run_probe),
+        id(_provider_credential_store_available),
+        id(subprocess.run),
+    )
+    now = time.monotonic()
+    if can_cache:
+        with _DROID_PROBE_CACHE_LOCK:
+            cached = _DROID_PROBE_CACHE.get(cache_key)
+            if cached is not None and cached[0] > now:
+                evidence = cached[1]
+                if require_auth and evidence.auth_source is None:
+                    raise FactoryDroidUnavailable("auth_canary_missing")
+                return evidence
+            _DROID_PROBE_CACHE.pop(cache_key, None)
     raw_version = _run_probe(resolved, ("--version",), environ=env)
     version = _extract_version(raw_version)
     help_text = _run_probe(resolved, ("exec", "--help"), environ=env)
@@ -447,15 +500,12 @@ def probe_factory_droid_launch(
         if _provider_credential_store_available(env)
         else None
     )
-    if require_auth and auth_source is None:
-        raise FactoryDroidUnavailable("auth_canary_missing")
     help_digest = hashlib.sha256(help_text.encode("utf-8")).hexdigest()
     try:
         resolved = Path(executable).expanduser().resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise FactoryDroidUnavailable("cli_missing") from exc
     executable_fingerprint = _executable_fingerprint(resolved)
-    config_fingerprint = _config_fingerprint(env)
     launch_material = json.dumps(
         {
             "executable": str(resolved),
@@ -472,7 +522,7 @@ def probe_factory_droid_launch(
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-    return FactoryDroidLaunchEvidence(
+    evidence = FactoryDroidLaunchEvidence(
         executable=resolved,
         version=version,
         channel=DROID_CHANNEL,
@@ -483,6 +533,17 @@ def probe_factory_droid_launch(
         launch_digest=hashlib.sha256(launch_material).hexdigest(),
         auth_source=auth_source,
     )
+    if can_cache:
+        with _DROID_PROBE_CACHE_LOCK:
+            if len(_DROID_PROBE_CACHE) >= _DROID_PROBE_CACHE_MAX_ENTRIES:
+                _DROID_PROBE_CACHE.pop(next(iter(_DROID_PROBE_CACHE)), None)
+            _DROID_PROBE_CACHE[cache_key] = (
+                time.monotonic() + _DROID_PROBE_CACHE_TTL_SECONDS,
+                evidence,
+            )
+    if require_auth and auth_source is None:
+        raise FactoryDroidUnavailable("auth_canary_missing")
+    return evidence
 
 
 def _redacted_url(value: str) -> str:

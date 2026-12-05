@@ -447,29 +447,46 @@ function bindQuestionInput(input) {
   if (!Array.isArray(source) || source.length < 1 || source.length > 4) {
     throw new Error("AskUserQuestion must contain one to four questions");
   }
+  const metadata = [];
   const questions = source.map((item, index) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       throw new Error("AskUserQuestion question is malformed");
     }
-    const question = bounded(item.question, 10_000);
-    const topic = bounded(item.header, 160);
-    if (!question || !topic || item.multiSelect === true) {
-      throw new Error("AskUserQuestion requires single-select titled questions");
+    const question = bounded(item.question, 10_000).trim();
+    const rawHeader = typeof item.header === "string" ? item.header.trim() : "";
+    const fallbackTopic = source.length === 1 ? "Question" : `Question ${index + 1}`;
+    const topic = bounded(rawHeader || fallbackTopic, 100);
+    if (!question) {
+      throw new Error("AskUserQuestion question text is empty");
     }
+    const multiSelect = item.multiSelect === true;
     if (!Array.isArray(item.options) || item.options.length < 2 || item.options.length > 4) {
       throw new Error("AskUserQuestion options are malformed");
     }
+    const optionDetails = [];
     const options = item.options.map((option) => {
       if (!option || typeof option !== "object" || Array.isArray(option)) {
         throw new Error("AskUserQuestion option is malformed");
       }
       const label = bounded(option.label, 512);
       if (!label) throw new Error("AskUserQuestion option label is empty");
+      const description = typeof option.description === "string"
+        ? bounded(option.description.trim(), 1000)
+        : "";
+      optionDetails.push(
+        description ? { label, description } : { label },
+      );
       return label;
     });
     if (new Set(options).size !== options.length) {
       throw new Error("AskUserQuestion option labels must be unique");
     }
+    metadata.push({
+      index: index + 1,
+      topic,
+      multi_select: multiSelect,
+      options: optionDetails,
+    });
     return {
       index: index + 1,
       topic,
@@ -483,6 +500,7 @@ function bindQuestionInput(input) {
   }
   return {
     questions,
+    metadata,
     questionDigest: createHash("sha256").update(canonicalJSON(input), "utf8").digest("hex"),
   };
 }
@@ -786,6 +804,7 @@ async function requestClaudeQuestions(input, options, questionRequestId, toolUse
     toolUseId,
     questionDigest: binding.questionDigest,
     questions: binding.questions,
+    questionMetadata: binding.metadata,
     input,
     expiresAt,
     signal: options?.signal,
@@ -814,6 +833,7 @@ async function requestClaudeQuestions(input, options, questionRequestId, toolUse
     question_digest: binding.questionDigest,
     binding_id: activeBindingId,
     questions: binding.questions,
+    question_metadata: binding.metadata,
     expires_at: Math.floor(expiresAt / 1000),
   }, questionRequestId);
   return promise;
@@ -1009,7 +1029,7 @@ function normalizeSDKMessage(message) {
         event("tool_use", {
           name: bounded(block.name, 160),
           call_id: bounded(block.id, 256),
-          input: sanitize(block.input),
+          input: block.input,
         }, block.id || message.uuid);
       }
     }
@@ -1021,7 +1041,7 @@ function normalizeSDKMessage(message) {
       if (block?.type === "tool_result") {
         event("tool_result", {
           call_id: bounded(block.tool_use_id, 256),
-          content: sanitize(block.content),
+          content: block.content,
           is_error: Boolean(block.is_error),
         }, message.uuid);
       } else if (typeof block === "string") {
@@ -1429,20 +1449,50 @@ async function handle(request) {
           }
           submittedByIndex.set(answer.index, answer);
         }
+        const metadataByIndex = new Map(
+          (Array.isArray(waiter.questionMetadata) ? waiter.questionMetadata : [])
+            .map((entry) => [entry.index, entry]),
+        );
         const updatedAnswers = {};
         for (const question of waiter.questions) {
           const answer = submittedByIndex.get(question.index);
+          const meta = metadataByIndex.get(question.index);
+          const isMultiSelect = meta?.multi_select === true;
           if (
             !answer
             || answer.topic !== question.topic
             || answer.question !== question.question
             || canonicalJSON(answer.options) !== canonicalJSON(question.options)
-            || typeof answer.answer !== "string"
-            || !question.options.includes(answer.answer)
           ) {
             throw new Error("question response does not match the pending form");
           }
-          updatedAnswers[question.question] = answer.answer;
+          if (isMultiSelect) {
+            let selected = null;
+            if (Array.isArray(answer.answer)) {
+              selected = answer.answer;
+            } else if (typeof answer.answer === "string" && answer.answer.length > 0) {
+              selected = question.options.includes(answer.answer)
+                ? [answer.answer]
+                : answer.answer.split(",").map((part) => part.trim()).filter(Boolean);
+            }
+            if (
+              !Array.isArray(selected)
+              || selected.length === 0
+              || selected.some((item) => typeof item !== "string" || !question.options.includes(item))
+              || new Set(selected).size !== selected.length
+            ) {
+              throw new Error("question response does not match the pending form");
+            }
+            updatedAnswers[question.question] = selected.join(", ");
+          } else {
+            if (
+              typeof answer.answer !== "string"
+              || !question.options.includes(answer.answer)
+            ) {
+              throw new Error("question response does not match the pending form");
+            }
+            updatedAnswers[question.question] = answer.answer;
+          }
         }
         releaseQuestionWaiter(questionRequestId, waiter);
         waiter.resolve({
@@ -1624,6 +1674,7 @@ process.once("SIGINT", () => {
 });
 
 let input = Buffer.alloc(0);
+const inflightRequests = new Set();
 try {
   for await (const chunk of process.stdin) {
     input = Buffer.concat([input, Buffer.from(chunk)]);
@@ -1640,9 +1691,20 @@ try {
         reject({ id: "invalid" }, "invalid_input", "malformed JSONL request");
         continue;
       }
-      await handle(request);
+      const task = Promise.resolve()
+        .then(() => handle(request))
+        .catch((error) => {
+          reject(request, "provider_rejected", safeError(error));
+        })
+        .finally(() => {
+          inflightRequests.delete(task);
+        });
+      inflightRequests.add(task);
     }
     if (input.length > MAX_LINE_BYTES) throw new Error("oversized JSONL request");
+  }
+  if (inflightRequests.size > 0) {
+    await Promise.allSettled([...inflightRequests]);
   }
 } catch (error) {
   event("lifecycle", { subtype: "sidecar_protocol_error", status: "unavailable", reason: safeError(error) });

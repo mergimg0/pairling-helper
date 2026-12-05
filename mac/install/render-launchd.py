@@ -263,7 +263,12 @@ def daemon_plist(
     }
 
 
-def connectd_plist(current: Path, logs: Path, ssh_gateway: bool = False) -> dict:
+def connectd_plist(
+    current: Path,
+    logs: Path,
+    ssh_gateway: bool = False,
+    control_url: str | None = None,
+) -> dict:
     app_support = current.parent.parent
     connectd_env = {
         "PAIRLING_RUNTIME_PORT": PAIRLING_RUNTIME_PORT,
@@ -275,21 +280,26 @@ def connectd_plist(current: Path, logs: Path, ssh_gateway: bool = False) -> dict
         # SPEC-p5 §2.1: `pairling setup --ssh` flips this on. connectd opens
         # the loopback SSH-tunnel gateway on 7775; default stays off.
         connectd_env["PAIRLING_SSH_GATEWAY"] = "1"
+    program_args = [
+        str(current / "connectd" / "pairling-connectd"),
+        "--upstream",
+        f"http://127.0.0.1:{PAIRLING_RUNTIME_PORT}",
+        "--listen",
+        f":{PAIRLING_RUNTIME_PORT}",
+        "--status-addr",
+        "127.0.0.1:7774",
+        "--control-socket",
+        str(Path.home() / ".claude" / "companion" / "connectd-control.sock"),
+        "--state-dir",
+        str(app_support / "connectd" / "tsnet-state"),
+    ]
+    cleaned_control_url = (control_url or "").strip()
+    if cleaned_control_url:
+        program_args.extend(["--control-url", cleaned_control_url])
+        connectd_env["PAIRLING_CONTROL_URL"] = cleaned_control_url
     return {
         "Label": PAIRLING_CONNECTD_LABEL,
-        "ProgramArguments": [
-            str(current / "connectd" / "pairling-connectd"),
-            "--upstream",
-            f"http://127.0.0.1:{PAIRLING_RUNTIME_PORT}",
-            "--listen",
-            f":{PAIRLING_RUNTIME_PORT}",
-            "--status-addr",
-            "127.0.0.1:7774",
-            "--control-socket",
-            str(Path.home() / ".claude" / "companion" / "connectd-control.sock"),
-            "--state-dir",
-            str(app_support / "connectd" / "tsnet-state"),
-        ],
+        "ProgramArguments": program_args,
         "EnvironmentVariables": connectd_env,
         "RunAtLoad": True,
         "KeepAlive": True,
@@ -354,6 +364,8 @@ def main() -> int:
     parser.add_argument("--app-support-root")
     parser.add_argument("--ssh-gateway", action="store_true",
                         help="render connectd with the loopback SSH-tunnel gateway enabled (SPEC-p5)")
+    parser.add_argument("--control-url", default=os.environ.get("PAIRLING_CONTROL_URL", ""),
+                        help="optional custom tailnet control server URL (e.g. Headscale)")
     args = parser.parse_args()
 
     current = Path(args.current_root)
@@ -370,7 +382,10 @@ def main() -> int:
         daemon_plist(current, logs, args.daemon_python, pairdrop_root),
     )
     write_plist(out / f"{PAIRLING_PTYBROKER_LABEL}.plist", ptybroker_plist(current, logs, args.daemon_python))
-    write_plist(out / f"{PAIRLING_CONNECTD_LABEL}.plist", connectd_plist(current, logs, ssh_gateway=args.ssh_gateway))
+    write_plist(
+        out / f"{PAIRLING_CONNECTD_LABEL}.plist",
+        connectd_plist(current, logs, ssh_gateway=args.ssh_gateway, control_url=args.control_url),
+    )
     write_plist(
         out / f"{PAIRLING_AUTOMATION_LABEL}.plist",
         automation_plist(app_support, logs),

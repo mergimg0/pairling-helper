@@ -65,6 +65,15 @@ if [[ "${1:-}" == "pairdrop" ]]; then
   exec "$pairling_python" "$REPO_ROOT/mac/companiond/pairdrop_cli.py" "$@"
 fi
 
+if [[ "${1:-}" == "child" ]]; then
+  shift
+  if ! pairling_python="$(resolve_pairling_python)"; then
+    printf 'Pairling could not find its runtime Python. Re-run pairling setup.\n' >&2
+    exit 127
+  fi
+  exec "$pairling_python" "$REPO_ROOT/mac/companiond/session_driver_cli.py" "$@"
+fi
+
 if [[ "${1:-}" == "connect-auth-open" ]]; then
   shift || true
   if ! pairling_python="$(resolve_pairling_python)"; then

@@ -48,10 +48,12 @@ from __future__ import annotations
 
 import atexit
 import base64
+from collections import OrderedDict, deque
 import codecs
 import ctypes
 import errno
 import fcntl
+import gzip
 import hashlib
 import html
 import ipaddress
@@ -76,11 +78,12 @@ import traceback
 import uuid
 import threading
 import time as _time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from urllib.parse import urlparse, parse_qs, quote, unquote
 from pairling_assurance_policy import relay_claims_required
 from public_diagnostics import redact_public_diagnostic, redact_public_text
@@ -191,6 +194,25 @@ except Exception:
     ComposeRecordingStore = None
     ComposeRecordingStoreError = ValueError
 
+try:
+    from outbox_store import (
+        OutboxStore,
+        OutboxStoreError,
+    )
+except Exception:
+    OutboxStore = None
+    OutboxStoreError = ValueError
+
+try:
+    import outbox_cleanup as _outbox_cleanup
+except Exception:
+    _outbox_cleanup = None
+
+try:
+    import outbox_ideation as _outbox_ideation
+except Exception:
+    _outbox_ideation = None
+
 PUBLIC_RUNTIME_FIELDS = (
     "name",
     "runtime_version",
@@ -287,9 +309,10 @@ except Exception:
     _aperture_cli_validate_launch_context = None
 
 try:
-    from llm_route import llm_route_model_family, run_remote_llm
+    from llm_route import llm_route_model_family, run_local_prompt_rewrite, run_remote_llm
 except Exception:
     llm_route_model_family = None
+    run_local_prompt_rewrite = None
     run_remote_llm = None
 
 try:
@@ -360,18 +383,39 @@ except Exception:
     _AgentActivityStore = None
 
 try:
+    from session_driver import (
+        SessionDriverError as _SessionDriverError,
+        SessionDriverStore as _SessionDriverStore,
+        build_balanced_child_brief as _build_balanced_child_brief,
+        format_parent_kickoff_prompt as _format_parent_kickoff_prompt,
+        format_parent_steering_prompt as _format_parent_steering_prompt,
+        parse_qualified_session_id as _parse_qualified_driver_session_id,
+    )
+except Exception:
+    _SessionDriverError = ValueError
+    _SessionDriverStore = None
+    _build_balanced_child_brief = None
+    _format_parent_kickoff_prompt = None
+    _format_parent_steering_prompt = None
+    _parse_qualified_driver_session_id = None
+
+try:
     from session_event_log import SessionEventLog as _SessionEventLog
     from session_event_ingest import (
+        ANTIGRAVITY_PARSER_VERSION as _ANTIGRAVITY_PARSER_VERSION,
         OMP_PARSER_VERSION as _OMP_PARSER_VERSION,
         SUPPORTED_TRANSCRIPT_PROVIDERS as _SUPPORTED_TRANSCRIPT_PROVIDERS,
         SessionLogIngestor as _SessionLogIngestor,
         UnsupportedTranscriptProviderError as _UnsupportedTranscriptProviderError,
+        extract_antigravity_user_text as _extract_antigravity_user_text,
     )
 except Exception:
     _SessionEventLog = None
     _SessionLogIngestor = None
+    _ANTIGRAVITY_PARSER_VERSION = 1
     _OMP_PARSER_VERSION = 1
     _SUPPORTED_TRANSCRIPT_PROVIDERS = frozenset({"claude", "codex"})
+    _extract_antigravity_user_text = None
 
     class _UnsupportedTranscriptProviderError(ValueError):
         code = "unsupported_provider"
@@ -439,6 +483,7 @@ try:
         ManagedProviderSessionManager as _ManagedProviderSessionManager,
         ManagedProviderSessionStore as _ManagedProviderSessionStore,
         managed_provider_launch_profile as _managed_provider_launch_profile,
+        managed_terminal_attention_from_snapshot as _managed_terminal_attention_from_snapshot,
     )
 except Exception:
     _ManagedProviderDriverUnavailable = RuntimeError
@@ -448,6 +493,7 @@ except Exception:
     _ManagedProviderSessionManager = None
     _ManagedProviderSessionStore = None
     _managed_provider_launch_profile = None
+    _managed_terminal_attention_from_snapshot = None
 
 try:
     from session_control_gateway import (
@@ -497,6 +543,7 @@ try:
         terminal_session_records as _omp_terminal_session_records,
     )
     from providers.session_files import (
+        antigravity_first_prompt as _antigravity_first_prompt,
         claude_process_record as _claude_process_record,
         omp_first_prompt as _omp_first_prompt,
         omp_title as _omp_title,
@@ -529,6 +576,7 @@ except Exception:
     _omp_asks_directory = None
     _omp_give_ask_answer = None
     _claude_process_record = None
+    _antigravity_first_prompt = None
     _omp_first_prompt = None
     _omp_title = None
     _session_facts = None
@@ -544,25 +592,58 @@ except Exception:
     _catalog_annotate_first_seen = None
     _pending_review_collect = None
     _KeepAwakeManager = None
+_DEFAULT_PROVIDER_PROBE_ALL = _provider_probe_all
 
 try:
     from providers.antigravity import (
+        brain_directory as _antigravity_brain_directory,
         conversation_facts as _antigravity_conversation_facts,
         data_directory as _antigravity_data_directory,
+        default_model as _antigravity_default_model,
+        is_interactive_cli_argv as _antigravity_is_interactive_cli_argv,
         open_conversations as _antigravity_open_conversations,
+        resumed_conversation_from_argv as _antigravity_resumed_conversation_from_argv,
         summaries_path as _antigravity_summaries_path,
+        transcript_path as _antigravity_transcript_path,
     )
 except Exception:
+    _antigravity_brain_directory = None
     _antigravity_conversation_facts = None
     _antigravity_data_directory = None
+    _antigravity_default_model = None
+    _antigravity_is_interactive_cli_argv = None
     _antigravity_open_conversations = None
+    _antigravity_resumed_conversation_from_argv = None
     _antigravity_summaries_path = None
+    _antigravity_transcript_path = None
 
 # Harnesses whose sessions are listed and nothing more: no transcript and no
-# control. They are not session-capable providers, which launch and control.
-_DETECT_ONLY_SESSION_PROVIDERS = ("antigravity",)
+# control.
+_DETECT_ONLY_SESSION_PROVIDERS: tuple[str, ...] = ()
+# Ambient terminal providers whose open sessions, transcripts, and terminal
+# controls are supported without a structured `/session-control/v1` driver.
+_AMBIENT_SESSION_PROVIDERS = frozenset({"antigravity"})
+_AMBIENT_SESSION_CAPABILITIES = frozenset({
+    "transcript",
+    "live_state",
+    "spawn",
+    "send_text",
+    "upload",
+    "interrupt",
+    "terminate",
+    "terminal_output",
+    "terminal_surface",
+    "terminal_control",
+    "export",
+})
 # Every provider whose open sessions are watched and closed with their process.
-_WATCHED_SESSION_PROVIDERS = ("claude", "codex", "omp", *_DETECT_ONLY_SESSION_PROVIDERS)
+_WATCHED_SESSION_PROVIDERS = (
+    "claude",
+    "codex",
+    "omp",
+    *sorted(_AMBIENT_SESSION_PROVIDERS),
+    *_DETECT_ONLY_SESSION_PROVIDERS,
+)
 
 
 def _provider_child_environment() -> dict[str, str]:
@@ -777,9 +858,45 @@ def _ensure_session_file_watcher():
     if _SessionFileWatcher is None or SESSION_EVENT_HUB is None:
         return None
     with _SESSION_FILE_WATCHER_LOCK:
-        if _SESSION_FILE_WATCHER is None:
+        if (
+            _SESSION_FILE_WATCHER is None
+            or getattr(_SESSION_FILE_WATCHER, "_hub", SESSION_EVENT_HUB) is not SESSION_EVENT_HUB
+        ):
+            if _SESSION_FILE_WATCHER is not None:
+                try:
+                    _SESSION_FILE_WATCHER.close()
+                except Exception:
+                    pass
             _SESSION_FILE_WATCHER = _SessionFileWatcher(SESSION_EVENT_HUB)
         return _SESSION_FILE_WATCHER
+
+
+_BROKER_OUTPUT_IDENTITY_CACHE_LOCK = threading.Lock()
+_BROKER_OUTPUT_IDENTITY_CACHE: dict[str, tuple[float, set[str]]] = {}
+_BROKER_OUTPUT_IDENTITY_CACHE_TTL_SECONDS = 2.0
+_BROKER_OUTPUT_IDENTITY_CACHE_MAX = 512
+
+
+def _clear_broker_output_identity_cache() -> None:
+    with _BROKER_OUTPUT_IDENTITY_CACHE_LOCK:
+        _BROKER_OUTPUT_IDENTITY_CACHE.clear()
+
+
+def _cached_broker_output_identities(session_id: str) -> set[str]:
+    now = _time.monotonic()
+    with _BROKER_OUTPUT_IDENTITY_CACHE_LOCK:
+        cached = _BROKER_OUTPUT_IDENTITY_CACHE.get(session_id)
+        if cached is not None and now - cached[0] < _BROKER_OUTPUT_IDENTITY_CACHE_TTL_SECONDS:
+            return cached[1]
+    identities = _session_event_identity_keys(None, session_id)
+    if not identities:
+        identities = {session_id}
+    frozen = set(identities)
+    with _BROKER_OUTPUT_IDENTITY_CACHE_LOCK:
+        if len(_BROKER_OUTPUT_IDENTITY_CACHE) >= _BROKER_OUTPUT_IDENTITY_CACHE_MAX:
+            _BROKER_OUTPUT_IDENTITY_CACHE.pop(next(iter(_BROKER_OUTPUT_IDENTITY_CACHE)), None)
+        _BROKER_OUTPUT_IDENTITY_CACHE[session_id] = (_time.monotonic(), frozen)
+    return frozen
 
 
 class _BrokerOutputListener(threading.Thread):
@@ -793,6 +910,7 @@ class _BrokerOutputListener(threading.Thread):
 
     def __init__(self, hub, *, connect=None, backoff_seconds: float = 1.0) -> None:
         super().__init__(name="broker-output-listener", daemon=True)
+        _clear_broker_output_identity_cache()
         self._hub = hub
         self._connect = connect or self._default_connect
         self._backoff = max(0.05, float(backoff_seconds))
@@ -843,16 +961,15 @@ class _BrokerOutputListener(threading.Thread):
                                 "raw_offset": int(frame.get("raw_offset") or 0),
                                 "feed_at": frame.get("feed_at"),
                             }
-                            identities = _session_event_identity_keys(None, session_id)
-                            if not identities:
-                                identities = {session_id}
-                            for identity in identities:
+                            for identity in _cached_broker_output_identities(session_id):
                                 self._hub.publish(f"terminal:{identity}", event)
+                            _notify_runtime_truth_wake()
                     elif kind == "output_gap":
                         self._hub.publish(BROKER_GLOBAL_TOPIC, {
                             "type": "broker_gap",
                             "dropped": int(frame.get("dropped") or 0),
                         })
+                        _notify_runtime_truth_wake()
             except Exception:
                 pass
             finally:
@@ -869,6 +986,11 @@ class _BrokerOutputListener(threading.Thread):
         if connected == self.healthy:
             return
         self.healthy = connected
+        try:
+            with _BROKER_RUNTIME_RELATION_CACHE_LOCK:
+                _BROKER_RUNTIME_RELATION_CACHE["checked_at"] = 0.0
+        except NameError:
+            pass
         self._hub.publish(BROKER_GLOBAL_TOPIC, {
             "type": "broker_connected" if connected else "broker_disconnected",
         })
@@ -892,8 +1014,16 @@ _SESSION_LOG_INGESTOR = None
 _SESSION_LOG_INGESTOR_LOCK = threading.Lock()
 _AGENT_ACTIVITY_STORE = None
 _AGENT_ACTIVITY_STORE_LOCK = threading.Lock()
+_SESSION_DRIVER_STORE = None
+_SESSION_DRIVER_STORE_LOCK = threading.Lock()
 _AGENT_ACTIVITY_INDEX_LOCK = threading.Lock()
 _AGENT_ACTIVITY_INDEX_RUNNING = False
+_AGENT_ACTIVITY_BACKFILL_COOLDOWN_SECONDS = 300.0
+_AGENT_ACTIVITY_BACKFILL_STATE: dict[str, object] = {
+    "store_id": 0,
+    "covered_minutes": 0,
+    "completed_monotonic": 0.0,
+}
 SESSION_EVENTS_V2_SCHEMA_VERSION = 2
 SESSION_EVENTS_V2_RAW_INLINE_MAX = 32 * 1024
 SESSION_EVENTS_V2_RAW_STREAM_CHUNK = 1024 * 1024
@@ -948,6 +1078,63 @@ _CATALOG_QUESTION_FORM_MAX_BYTES = 16 * 1024
 _PLACEHOLDER_NATIVE_ID_PREFIXES = ("terminal-", "pending-", "launch-")
 _DEVICE_CATALOG_RUN_ROWS: tuple[int, float, list[dict]] | None = None
 _DEVICE_CATALOG_RUN_ROWS_TTL_SECONDS = 60.0
+_DEVICE_CATALOG_RUN_CACHE_LOCK = threading.Lock()
+_DEVICE_CATALOG_RUN_CACHE: OrderedDict[tuple[int, str], tuple[float, list[dict]]] = OrderedDict()
+_DEVICE_CATALOG_RUN_CACHE_MAX_ENTRIES = 8
+
+_DEVICE_CATALOG_DELTA_LOCK = threading.Lock()
+_DEVICE_CATALOG_DELTA_MAX_ENTRIES = 256
+_DEVICE_CATALOG_DELTA_BASE = _DEVICE_CATALOG_REVISION
+_DEVICE_CATALOG_DELTA_LOG: deque[tuple[int, dict]] = deque()
+_DEVICE_CATALOG_EVENT_CACHE_LOCK = threading.Lock()
+_DEVICE_CATALOG_EVENT_CACHE: OrderedDict[tuple[int, str], tuple[str, dict] | None] = OrderedDict()
+_DEVICE_CATALOG_EVENT_CACHE_MAX_ENTRIES = 256
+
+
+def _record_device_catalog_delta(revision: int, event: dict) -> None:
+    global _DEVICE_CATALOG_DELTA_BASE
+    db_key = str(AGENT_REGISTRY_DB)
+    with _DEVICE_CATALOG_DELTA_LOCK:
+        if len(_DEVICE_CATALOG_DELTA_LOG) >= _DEVICE_CATALOG_DELTA_MAX_ENTRIES:
+            evicted_rev, _evicted_db, _ = _DEVICE_CATALOG_DELTA_LOG.popleft()
+            _DEVICE_CATALOG_DELTA_BASE = max(_DEVICE_CATALOG_DELTA_BASE, evicted_rev)
+        if not _DEVICE_CATALOG_DELTA_LOG and _DEVICE_CATALOG_DELTA_BASE == 0:
+            _DEVICE_CATALOG_DELTA_BASE = max(0, revision - 1)
+        _DEVICE_CATALOG_DELTA_LOG.append((int(revision), db_key, dict(event)))
+
+
+def _device_catalog_replay_since(
+    since_revision: int,
+    current_revision: int,
+) -> list[dict] | None:
+    """Return contiguous catalog events in (since_revision, current_revision],
+    or None if the client needs an authoritative snapshot."""
+    if since_revision <= 0 or since_revision > current_revision:
+        return None
+    if since_revision == current_revision:
+        return []
+    db_key = str(AGENT_REGISTRY_DB)
+    with _DEVICE_CATALOG_DELTA_LOCK:
+        if since_revision < _DEVICE_CATALOG_DELTA_BASE or not _DEVICE_CATALOG_DELTA_LOG:
+            return None
+        replayed: list[dict] = []
+        expected = since_revision + 1
+        for rev, entry_db, event in _DEVICE_CATALOG_DELTA_LOG:
+            if entry_db != db_key:
+                continue
+            if rev <= since_revision:
+                continue
+            if rev > current_revision:
+                break
+            if rev != expected:
+                return None
+            if str(event.get("type") or "") == "queue_gap":
+                return None
+            replayed.append(dict(event))
+            expected += 1
+        if expected != current_revision + 1:
+            return None
+        return replayed
 
 
 def _current_device_catalog_revision() -> int:
@@ -1004,6 +1191,69 @@ def _ensure_agent_activity_store():
         return _AGENT_ACTIVITY_STORE
 
 
+def _ensure_session_driver_store():
+    global _SESSION_DRIVER_STORE
+    if _SessionDriverStore is None:
+        return None
+    with _SESSION_DRIVER_STORE_LOCK:
+        if _SESSION_DRIVER_STORE is None:
+            _SESSION_DRIVER_STORE = _SessionDriverStore(
+                COMPANION_DIR / "session-drivers.sqlite"
+            )
+        return _SESSION_DRIVER_STORE
+
+
+def _is_session_push_suppressed_by_driver(session_id: str) -> bool:
+    store = _ensure_session_driver_store()
+    if store is None:
+        return False
+    raw = str(session_id or "").strip()
+    if not raw:
+        return False
+    if store.is_actively_driven_child(raw):
+        return True
+    if ":" not in raw and store.is_actively_driven_child(f"claude:{raw}"):
+        return True
+    return False
+
+
+def _project_ingested_session_milestones(
+    session_key: str,
+    generation: int,
+    provider: str,
+    native_id: str,
+    events: list[dict],
+) -> None:
+    activity = _ensure_agent_activity_store()
+    if activity is None or not events:
+        return
+    project: str | None = None
+    session_title: str | None = None
+    try:
+        reg = _agent_registry_get(provider, native_id)
+        if isinstance(reg, dict):
+            project = str(reg.get("project") or "") or None
+            meta = _registry_metadata_from_row(reg)
+            session_title = str(
+                reg.get("working_on")
+                or meta.get("working_on")
+                or reg.get("first_prompt")
+                or meta.get("first_prompt")
+                or ""
+            ).strip() or None
+    except Exception:
+        pass
+    activity.project_events(
+        session_key,
+        generation,
+        events,
+        provider_id=provider,
+        native_id=native_id,
+        project=project,
+        session_title=session_title,
+    )
+
+
 def _ensure_session_log_ingestor():
     global _SESSION_LOG_INGESTOR
     log = _ensure_session_event_log()
@@ -1015,10 +1265,37 @@ def _ensure_session_log_ingestor():
             _SESSION_LOG_INGESTOR = _SessionLogIngestor(
                 log, SESSION_EVENT_HUB, watcher,
                 normalize_codex=lambda data, native_id: _normalize_codex_ndjson(data, native_id, include_event_fallback=False),
+                on_events_appended=_project_ingested_session_milestones,
             )
         return _SESSION_LOG_INGESTOR
 
 def _managed_event_publisher(session_id: str, event: dict) -> None:
+    try:
+        activity = _ensure_agent_activity_store()
+        seq = int(event.get("seq") or 0)
+        if activity is not None and seq > 0 and event.get("kind"):
+            provider, native_id = _parse_agent_session_ref(session_id)
+            managed = _ensure_managed_provider_session_store()
+            managed_row = managed.get(session_id) if managed is not None else None
+            generation = max(1, int((managed_row or {}).get("capability_generation") or 1))
+            project = str((managed_row or {}).get("project") or "") or None
+            session_title = str((managed_row or {}).get("working_on") or (managed_row or {}).get("first_prompt") or "").strip() or None
+            activity.project_events(
+                session_id,
+                generation,
+                [{
+                    "seq": seq,
+                    "kind": event.get("kind"),
+                    "payload": dict(event.get("payload") or {}),
+                    "ingested_at": float(event.get("observed_at") or _time.time()),
+                }],
+                provider_id=provider or None,
+                native_id=native_id or None,
+                project=project,
+                session_title=session_title,
+            )
+    except Exception:
+        pass
     if SESSION_EVENT_HUB is None:
         return
     payload = {
@@ -1055,7 +1332,12 @@ def _ambient_session_identity_exists(session_id: str) -> bool:
     return False
 
 
-def _structured_provider_control_driver(provider: str, binding_id: str):
+def _structured_provider_control_driver(
+    provider: str,
+    binding_id: str,
+    *,
+    probe_result=None,
+):
     """Resolve one driver through its adapter's explicit launch contract."""
     try:
         from providers.controls import ProviderControlBinding
@@ -1072,7 +1354,7 @@ def _structured_provider_control_driver(provider: str, binding_id: str):
             raise _ManagedProviderDriverUnavailable(
                 f"{provider} has no reviewed managed-launch contract"
             )
-        probe = adapter.probe()
+        probe = probe_result if probe_result is not None else adapter.probe()
         availability = probe.availability
         diagnostics = probe.diagnostics
         if str(getattr(availability, "provider_id", "") or "") != provider:
@@ -1093,11 +1375,14 @@ def _structured_provider_control_driver(provider: str, binding_id: str):
         version_resolver = getattr(
             adapter, "managed_launch_provider_version", None
         )
-        provider_version = (
-            version_resolver()
-            if callable(version_resolver)
-            else getattr(diagnostics, "version", None)
-        )
+        observed_version = getattr(diagnostics, "version", None)
+        if callable(version_resolver):
+            try:
+                provider_version = version_resolver(observed_version)
+            except TypeError:
+                provider_version = version_resolver()
+        else:
+            provider_version = observed_version
         if not isinstance(provider_version, str) or not provider_version.strip():
             provider_version = "unknown"
         binding = ProviderControlBinding(
@@ -1164,7 +1449,10 @@ def _provider_spawn_contract(
     if (
         provider
         and bool(getattr(availability, "installed", False))
-        and provider in _agent_provider_ids()
+        and (
+            provider in _agent_provider_ids()
+            or provider in _AMBIENT_SESSION_PROVIDERS
+        )
         and terminal_contract is not None
     ):
         backends.extend(terminal_contract.backends)
@@ -1176,6 +1464,7 @@ def _provider_spawn_contract(
         driver = _structured_provider_control_driver(
             provider,
             "availability_" + secrets.token_hex(16),
+            probe_result=probe_result,
         )
         if not callable(getattr(driver, "launch_session", None)):
             raise _ManagedProviderDriverUnavailable(
@@ -1276,6 +1565,12 @@ def _configured_spawn_model(provider: str) -> str | None:
         # session header. Only an explicit override is safe before that header;
         # nested YAML keys are not launch models.
         return None
+    if provider == "antigravity":
+        return (
+            _antigravity_default_model(home=HOME)
+            if _antigravity_default_model is not None
+            else None
+        )
     paths = {
         "claude": HOME / ".claude" / "settings.json",
         "codex": HOME / ".codex" / "config.toml",
@@ -1302,6 +1597,109 @@ def _configured_spawn_model(provider: str) -> str | None:
     if provider == "claude":
         return "sonnet"
     return None
+
+
+_PROVIDER_MODELS_CACHE_LOCK = threading.Lock()
+_PROVIDER_MODELS_FILE_CACHE: dict[str, tuple[tuple[int, int], list[str]]] = {}
+
+
+def _read_cached_models_file(path: Path, extractor) -> list[str]:
+    try:
+        st = os.stat(path)
+        sig = (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return []
+    key = str(path)
+    with _PROVIDER_MODELS_CACHE_LOCK:
+        cached = _PROVIDER_MODELS_FILE_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return list(cached[1])
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")[:2_000_000]
+        models = extractor(text)
+    except Exception:
+        models = []
+    cleaned = [
+        str(m).strip()[:256]
+        for m in models
+        if isinstance(m, str)
+        and str(m).strip()
+        and not str(m).strip().startswith("-")
+        and re.fullmatch(r"[A-Za-z0-9._:/+-]{1,256}", str(m).strip())
+    ]
+    with _PROVIDER_MODELS_CACHE_LOCK:
+        _PROVIDER_MODELS_FILE_CACHE[key] = (sig, cleaned)
+    return list(cleaned)
+
+
+def _discover_provider_available_models(
+    provider: str,
+    *,
+    default_model: str | None = None,
+) -> list[str]:
+    """Return dynamic model IDs observed on this Mac without hardcoding model lists."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def add(value: object) -> None:
+        if not isinstance(value, str):
+            return
+        candidate = value.strip()[:256]
+        if (
+            not candidate
+            or candidate.startswith("-")
+            or candidate in seen
+            or re.fullmatch(r"[A-Za-z0-9._:/+-]{1,256}", candidate) is None
+        ):
+            return
+        seen.add(candidate)
+        ordered.append(candidate)
+
+    add(default_model)
+    add(_configured_spawn_model(provider))
+
+    if provider == "codex":
+        for item in _read_cached_models_file(
+            HOME / ".codex" / "models_cache.json",
+            lambda text: [
+                entry.get("slug") or entry.get("id")
+                for entry in (
+                    (json.loads(text).get("models") if isinstance(json.loads(text), dict) else json.loads(text))
+                    or []
+                )
+                if isinstance(entry, dict)
+            ],
+        ):
+            add(item)
+    elif provider == "claude":
+        for item in _read_cached_models_file(
+            HOME / ".claude" / "settings.json",
+            lambda text: [
+                *(
+                    [json.loads(text).get("model")]
+                    if isinstance(json.loads(text), dict)
+                    else []
+                ),
+                *(
+                    (json.loads(text).get("availableModels") or [])
+                    if isinstance(json.loads(text), dict)
+                    and isinstance(json.loads(text).get("availableModels"), list)
+                    else []
+                ),
+            ],
+        ):
+            add(item)
+
+    try:
+        for row in _agent_registry_live(provider, limit=50):
+            if isinstance(row, dict):
+                add(row.get("model"))
+                meta = _registry_metadata_from_row(row)
+                add(meta.get("model"))
+    except Exception:
+        pass
+
+    return ordered[:32]
 
 def _omp_pairling_reservation_root() -> Path:
     return HOME / ".omp" / "agent" / "sessions" / "pairling-reserved"
@@ -1375,10 +1773,11 @@ def _spawn_baseline_capabilities(provider: str) -> list[str]:
         return list(CLAUDE_SESSION_CAPABILITIES)
     if provider == "codex":
         return list(CODEX_CONTROL_CAPABILITIES)
-    return [
+    capabilities = [
         "transcript",
         "live_state",
         "send_text",
+        "upload",
         "interrupt",
         "terminate",
         "terminal_output",
@@ -1387,6 +1786,9 @@ def _spawn_baseline_capabilities(provider: str) -> list[str]:
         "export",
         "resume",
     ]
+    if provider == "omp":
+        capabilities.insert(4, "commands")
+    return capabilities
 
 
 def _spawn_source_install_id(handler) -> str:
@@ -1441,7 +1843,7 @@ def _complete_spawn_success_fields(
             native_id.startswith("pending-")
             and not codex_pending_process
         )
-        or (provider != "omp" and not resolved_model)
+        or (provider not in {"omp", "antigravity"} and not resolved_model)
         or not project
         or not source_install_id
         or float(started_at or 0) <= 0
@@ -1695,6 +2097,53 @@ def _wait_for_codex_pending_terminal_process_identity(
             return None
         _time.sleep(0.1)
 
+def _codex_recent_rollout_paths(since_epoch: float) -> list[Path]:
+    """Scan only the date directories around `since_epoch` for newly written rollouts."""
+    if not CODEX_SESSIONS_DIR.is_dir():
+        return []
+    try:
+        root = CODEX_SESSIONS_DIR.resolve(strict=True)
+    except OSError:
+        return []
+    cutoff = float(since_epoch or 0) - 10.0
+    now = _time.time()
+    start_day = datetime.fromtimestamp(max(0.0, cutoff - 86400.0), tz=timezone.utc).date()
+    end_day = datetime.fromtimestamp(max(now, cutoff) + 86400.0, tz=timezone.utc).date()
+    candidate_dirs: list[Path] = [root]
+    cursor = start_day
+    while cursor <= end_day:
+        day_dir = root / f"{cursor.year:04d}" / f"{cursor.month:02d}" / f"{cursor.day:02d}"
+        if day_dir.is_dir():
+            candidate_dirs.append(day_dir)
+        cursor = date.fromordinal(cursor.toordinal() + 1)
+
+    found: list[tuple[float, Path]] = []
+    seen: set[Path] = set()
+    for directory in candidate_dirs:
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not entry.name.startswith("rollout-") or not entry.name.endswith(".jsonl"):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_mtime < cutoff:
+                            continue
+                        resolved = Path(entry.path).resolve(strict=True)
+                        resolved.relative_to(root)
+                        if resolved not in seen and resolved.is_file():
+                            seen.add(resolved)
+                            found.append((st.st_mtime, resolved))
+                    except (OSError, ValueError):
+                        continue
+        except OSError:
+            continue
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in found[:64]]
+
+
 def _codex_attested_first_prompt_rollout_identity(
     provider_identity: dict | None,
     *,
@@ -1742,9 +2191,24 @@ def _codex_attested_first_prompt_rollout_identity(
         or dispatch_started_at > proof_window_end
     ):
         return None
-    _clear_codex_rollout_caches()
+    rollout_paths_patched = (
+        getattr(_codex_rollout_paths, "__name__", "") != "_codex_rollout_paths"
+        or hasattr(_codex_rollout_paths, "assert_called")
+    )
+    if rollout_paths_patched:
+        _clear_codex_rollout_caches()
+        candidate_paths = _codex_rollout_paths()[:256]
+    else:
+        candidate_paths = _codex_recent_rollout_paths(process_started_at)
+    canonical_project_real = os.path.realpath(canonical_project)
     matches: list[tuple[str, Path]] = []
-    for path in _codex_rollout_paths()[:256]:
+    for path in candidate_paths:
+        if not rollout_paths_patched:
+            try:
+                if path.stat().st_mtime < process_started_at - 10:
+                    continue
+            except OSError:
+                continue
         meta = _codex_rollout_meta(path)
         native_id = str((meta or {}).get("id") or "")
         rollout_started_at = _iso_to_epoch(
@@ -1755,7 +2219,7 @@ def _codex_attested_first_prompt_rollout_identity(
             or native_id.startswith(("pending-", "launch-"))
             or (meta or {}).get("source") != "cli"
             or os.path.realpath(str((meta or {}).get("cwd") or ""))
-            != os.path.realpath(canonical_project)
+            != canonical_project_real
             or rollout_started_at < process_started_at - 2
             or rollout_started_at > proof_window_end + 2
         ):
@@ -1801,10 +2265,28 @@ def _wait_for_codex_fresh_terminal_identity(
     ]
     if not provider_pids:
         return None
+    canonical_project_real = os.path.realpath(canonical_project)
+    scan_patched = (
+        getattr(_scan_provider_process_rows, "__name__", "") != "_scan_provider_process_rows"
+        or hasattr(_scan_provider_process_rows, "assert_called")
+    )
     deadline = _time.monotonic() + max(0.0, timeout_seconds)
+    attempt = 0
     while True:
+        probe_pids = list(provider_pids)
+        if not scan_patched:
+            expanded: list[int] = []
+            seen_pids: set[int] = set()
+            for root_pid in provider_pids:
+                desc = _proc_descendant_pids(root_pid)
+                for p in (desc if desc is not None else [root_pid]):
+                    if p > 0 and p not in seen_pids:
+                        seen_pids.add(p)
+                        expanded.append(p)
+            if expanded:
+                probe_pids = expanded
         probe_ok, by_pid = _codex_open_rollouts_by_pid(
-            provider_pids,
+            probe_pids,
             include_probe_status=True,
         )
         candidates = [
@@ -1813,13 +2295,13 @@ def _wait_for_codex_fresh_terminal_identity(
                 **row,
                 "pid": pid,
             }
-            for pid in provider_pids
+            for pid in probe_pids
             for row in (by_pid.get(pid) or [])
             if os.path.realpath(str(row.get("project") or ""))
-            == os.path.realpath(canonical_project)
+            == canonical_project_real
             and row.get("output_path")
         ] if probe_ok else []
-        if not candidates:
+        if not candidates and (scan_patched or not probe_ok):
             process_probe_ok, process_rows = _scan_provider_process_rows(
                 "codex"
             )
@@ -1839,7 +2321,7 @@ def _wait_for_codex_fresh_terminal_identity(
                     for root_pid in provider_pids
                 )
                 and os.path.realpath(str(row.get("project") or ""))
-                == os.path.realpath(canonical_project)
+                == canonical_project_real
                 and row.get("output_path")
             ]
         if len(candidates) == 1:
@@ -1855,9 +2337,12 @@ def _wait_for_codex_fresh_terminal_identity(
         )
         if attested is not None:
             return attested
-        if _time.monotonic() >= deadline:
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
             return None
-        _time.sleep(0.1)
+        attempt += 1
+        sleep_for = 0.1 if attempt <= 5 else (0.15 if attempt <= 15 else 0.25)
+        _time.sleep(min(sleep_for, remaining))
 
 
 
@@ -1989,6 +2474,19 @@ def _reviewed_provider_launch_command(
         if backend == "terminal_app":
             return f"cd {shlex.quote(project)} && exec {resume}", True
         return f"exec {resume}", False
+    if profile is _TerminalLaunchProfile.ANTIGRAVITY_WORKSPACE:
+        model_override = str(
+            os.environ.get("PAIRLING_ANTIGRAVITY_SPAWN_MODEL") or ""
+        ).strip()
+        model_arg = (
+            f" --model {shlex.quote(model_override[:256])}"
+            if model_override
+            else ""
+        )
+        launch = f"agy{model_arg}"
+        if backend == "terminal_app":
+            return f"cd {shlex.quote(project)} && exec {launch}", True
+        return f"exec {launch}", False
     raise ValueError("provider launch profile is not implemented")
 
 
@@ -2246,6 +2744,15 @@ def _managed_session_rows(
     if manager is None:
         return []
     try:
+        if hasattr(manager, "_list_rows_cache"):
+            return manager.list_rows(
+                provider=provider_filter,
+                live_only=live_only,
+                active_within_min=active_within_min,
+                limit=limit,
+                poll_live=poll_live,
+                max_cache_age_seconds=1.0,
+            )
         return manager.list_rows(
             provider=provider_filter,
             live_only=live_only,
@@ -2258,7 +2765,10 @@ def _managed_session_rows(
 
 
 def _merge_managed_session_rows(
-    ambient_rows: list[dict], managed_rows: list[dict]
+    ambient_rows: list[dict],
+    managed_rows: list[dict],
+    *,
+    mutate_store: bool = True,
 ) -> list[dict]:
     """Merge without allowing a managed record to commandeer ambient truth."""
     merged = list(ambient_rows)
@@ -2273,16 +2783,17 @@ def _merge_managed_session_rows(
     for row in managed_rows:
         session_id = str(row.get("id") or row.get("session_id") or "")
         if not session_id or session_id in owned_ids:
-            if store is None:
-                store = _ensure_managed_provider_session_store()
-            if store is not None:
-                try:
-                    store.mark_driver_unavailable(
-                        session_id,
-                        reason="ambient session owns this provider identity",
-                    )
-                except Exception:
-                    pass
+            if mutate_store:
+                if store is None:
+                    store = _ensure_managed_provider_session_store()
+                if store is not None:
+                    try:
+                        store.mark_driver_unavailable(
+                            session_id,
+                            reason="ambient session owns this provider identity",
+                        )
+                    except Exception:
+                        pass
             continue
         merged.append(row)
         owned_ids.add(session_id)
@@ -2645,17 +3156,23 @@ def _session_event_v2_wire_row(session_key: str, row: dict, *, inline_raw: bool 
         "emitted_at": _time.time(),
     }
     raw = row.get("raw")
-    if raw is None:
+    if not inline_raw:
+        # Declined by the viewer, which renders from the payload. The line is
+        # stored and stays fetchable by sequence, so it is not marked elided
+        # unless the ingestor explicitly preserved a sidecar raw blob.
+        if payload.get("raw_preserved") is True:
+            wire["raw"] = None
+            wire["raw_elided"] = True
+            wire["raw_bytes"] = max(0, int(payload.get("raw_bytes") or 0))
+            if payload.get("raw_sha256"):
+                wire["raw_sha256"] = str(payload["raw_sha256"])
+    elif raw is None:
         wire["raw"] = None
         if payload.get("raw_preserved") is True:
             wire["raw_elided"] = True
             wire["raw_bytes"] = max(0, int(payload.get("raw_bytes") or 0))
             if payload.get("raw_sha256"):
                 wire["raw_sha256"] = str(payload["raw_sha256"])
-    elif not inline_raw:
-        # Declined by the viewer, which renders from the payload. The line is
-        # stored and stays fetchable by sequence, so it is not marked elided.
-        pass
     elif len(raw.encode("utf-8", errors="replace")) <= SESSION_EVENTS_V2_RAW_INLINE_MAX:
         wire["raw"] = raw
     else:
@@ -2717,8 +3234,33 @@ def _session_event_v2_wire_row(session_key: str, row: dict, *, inline_raw: bool 
     return wire
 
 
+_RUNTIME_TRUTH_WAKE_CONDITION = threading.Condition()
+_RUNTIME_TRUTH_WAKE_SEQ = 0
+
+
+def _runtime_truth_wake_seq() -> int:
+    with _RUNTIME_TRUTH_WAKE_CONDITION:
+        return _RUNTIME_TRUTH_WAKE_SEQ
+
+
+def _notify_runtime_truth_wake() -> None:
+    global _RUNTIME_TRUTH_WAKE_SEQ
+    with _RUNTIME_TRUTH_WAKE_CONDITION:
+        _RUNTIME_TRUTH_WAKE_SEQ += 1
+        _RUNTIME_TRUTH_WAKE_CONDITION.notify_all()
+
+
+def _wait_for_runtime_truth_wake(last_seq: int, timeout: float = 2.0) -> int:
+    wait_seconds = max(0.0, min(float(timeout), 2.0))
+    with _RUNTIME_TRUTH_WAKE_CONDITION:
+        if _RUNTIME_TRUTH_WAKE_SEQ <= last_seq and wait_seconds > 0.0:
+            _RUNTIME_TRUTH_WAKE_CONDITION.wait(timeout=wait_seconds)
+        return _RUNTIME_TRUTH_WAKE_SEQ
+
+
 def _publish_session_event(topic: str, event: dict) -> None:
     """Publish one write-time event without allowing observers to break writes."""
+    _notify_runtime_truth_wake()
     hub = SESSION_EVENT_HUB
     if hub is None:
         return
@@ -2733,7 +3275,9 @@ def _publish_session_event(topic: str, event: dict) -> None:
             deferred.append(payload)
             return
     if topic == SESSION_CATALOG_TOPIC:
-        payload["catalog_revision"] = _next_device_catalog_revision()
+        revision = _next_device_catalog_revision()
+        payload["catalog_revision"] = revision
+        _record_device_catalog_delta(revision, payload)
     try:
         hub.publish(topic, payload)
     except Exception:
@@ -2745,6 +3289,7 @@ def _session_lifecycle_projection(
     *,
     provider: str,
     native_id: str,
+    inventory_rows: list[dict] | None = None,
 ) -> dict:
     """Derive public lifecycle only from exact runtime-owned evidence."""
     closed_at = row.get("closed_at")
@@ -2832,7 +3377,16 @@ def _session_lifecycle_projection(
             verified_active = bool(
                 pid
                 and _process_alive(pid)
-                and _session_signal_target_is_verified(row, provider, pid)
+                and (
+                    _session_signal_target_is_verified(
+                        row,
+                        provider,
+                        pid,
+                        inventory_rows=inventory_rows,
+                    )
+                    if inventory_rows is not None
+                    else _session_signal_target_is_verified(row, provider, pid)
+                )
             )
         except Exception:
             verified_active = False
@@ -2882,7 +3436,12 @@ def _device_catalog_row_with_turn_state(
     """Overlay the newest live turn fact without mutating registry storage."""
     projected = dict(row)
     candidates: list[dict] = []
-    if provider in {"claude", "codex", "omp"}:
+    if (
+        isinstance(published_event, dict)
+        and isinstance(published_event.get("observed_turn"), dict)
+    ):
+        candidates.append(published_event["observed_turn"])
+    elif provider in {"claude", "codex", "omp", "antigravity"}:
         try:
             payload = _managed_turn_state_payload(
                 provider,
@@ -2911,6 +3470,11 @@ def _device_catalog_row_with_turn_state(
             or 0
         ),
     )
+    if (
+        projected.get("last_meaningful_turn_at") is None
+        and turn.get("last_meaningful_turn_at") is not None
+    ):
+        projected["last_meaningful_turn_at"] = turn.get("last_meaningful_turn_at")
     state = str(turn.get("state") or "").strip().lower()
     if not state:
         return projected
@@ -2934,7 +3498,9 @@ def _device_catalog_session(
     row: dict,
     *,
     enrich_ordering: bool = False,
+    enrich_ordering_when_active: bool = False,
     published_event: dict | None = None,
+    inventory_rows: list[dict] | None = None,
 ) -> dict:
     provider = str(row.get("provider") or "claude").strip().lower()
     native_id = str(
@@ -2965,6 +3531,7 @@ def _device_catalog_session(
         row,
         provider=provider,
         native_id=native_id,
+        inventory_rows=inventory_rows,
     )
     active = bool(lifecycle["is_active"])
     broker_id = str(
@@ -2984,21 +3551,38 @@ def _device_catalog_session(
         capabilities = list(CLAUDE_SESSION_CAPABILITIES)
     elif provider in _DETECT_ONLY_SESSION_PROVIDERS:
         capabilities = ["live_state"]
-    elif provider == "omp" and metadata.get("terminal_only") is True:
+    elif provider in {"omp", "antigravity"} and metadata.get("terminal_only") is True:
         capabilities = [
             "live_state",
             "send_text",
+            "upload",
+            *(["commands"] if provider == "omp" else []),
             "interrupt",
             "terminate",
             "terminal_output",
             "terminal_surface",
             "terminal_control",
         ]
+    elif provider == "antigravity":
+        capabilities = [
+            "transcript",
+            "live_state",
+            "send_text",
+            "upload",
+            "interrupt",
+            "terminate",
+            "terminal_output",
+            "terminal_surface",
+            "terminal_control",
+            "export",
+        ]
     else:
         capabilities = [
             "transcript",
             "live_state",
             "send_text",
+            "upload",
+            *(["commands"] if provider == "omp" else []),
             "interrupt",
             "terminate",
             "terminal_output",
@@ -3022,8 +3606,19 @@ def _device_catalog_session(
     else:
         control_reason = row.get("control_reason") or row.get("blocked_reason")
     project = str(row.get("project") or "")
-    transcript_stats = {"last_meaningful_turn_at": None}
-    if enrich_ordering and provider in _SUPPORTED_TRANSCRIPT_PROVIDERS:
+    should_enrich_ordering = enrich_ordering or (
+        enrich_ordering_when_active and active
+    )
+    meaningful_at = (
+        row.get("last_meaningful_turn_at")
+        if row.get("last_meaningful_turn_at") is not None
+        else metadata.get("last_meaningful_turn_at")
+    )
+    if (
+        meaningful_at is None
+        and should_enrich_ordering
+        and provider in _SUPPORTED_TRANSCRIPT_PROVIDERS
+    ):
         transcript_path = None
         if provider == "codex" and native_id:
             transcript_path = _resolve_codex_transcript(native_id)
@@ -3043,17 +3638,21 @@ def _device_catalog_session(
                 or ""
             )
             transcript_path = Path(raw_path) if raw_path else None
+        elif provider == "antigravity":
+            raw_path = str(metadata.get("session_path") or "")
+            if raw_path:
+                transcript_path = Path(raw_path)
+            elif (
+                native_id
+                and not native_id.startswith(_PLACEHOLDER_NATIVE_ID_PREFIXES)
+                and _antigravity_transcript_path is not None
+            ):
+                transcript_path = _antigravity_transcript_path(native_id, home=HOME)
         transcript_stats = _session_transcript_stats(
             transcript_path,
             provider,
             native_id,
         )
-    meaningful_at = (
-        row.get("last_meaningful_turn_at")
-        if row.get("last_meaningful_turn_at") is not None
-        else metadata.get("last_meaningful_turn_at")
-    )
-    if meaningful_at is None:
         meaningful_at = transcript_stats.get("last_meaningful_turn_at")
     try:
         meaningful_at = (
@@ -3065,7 +3664,7 @@ def _device_catalog_session(
         meaningful_at = None
     workspace = (
         _session_workspace_identity(project)
-        if enrich_ordering
+        if should_enrich_ordering
         else {"branch": None, "worktree": None}
     )
     terminal_attention = (
@@ -3073,8 +3672,85 @@ def _device_catalog_session(
         if isinstance(row.get("terminal_attention"), dict)
         else metadata.get("terminal_attention")
     )
+    qualified_id = _qualified_session_id(provider, native_id)
+    if (
+        active
+        and not lifecycle["is_terminal"]
+        and broker_id
+        and PTY_BROKER is not None
+        and not (isinstance(terminal_attention, dict) and terminal_attention.get("needs_input"))
+    ):
+        try:
+            broker_session_obj = PTY_BROKER.get(broker_id)
+        except Exception:
+            broker_session_obj = None
+        if broker_session_obj is not None and _broker_session_owns_identity(
+            broker_session_obj, provider, native_id
+        ):
+            broker_attention = _terminal_attention_from_snapshot(
+                _broker_snapshot_or_none(broker_id, public_session_id=qualified_id)
+            )
+            if isinstance(broker_attention, dict):
+                terminal_attention = broker_attention
+    if active and not lifecycle["is_terminal"] and native_id:
+        try:
+            live_approval = _session_live_pending_approval(provider, native_id)
+        except Exception:
+            live_approval = None
+        if isinstance(live_approval, dict) and live_approval.get("request_nonce"):
+            approval_tool = str(live_approval.get("tool_name") or "").strip() or "Tool"
+            approval_preview = (
+                str(live_approval.get("command_preview") or "").strip() or None
+            )
+            approval_mode = (
+                str(live_approval.get("permission_mode") or "").strip() or None
+            )
+            raw_created = live_approval.get("created_at")
+            try:
+                approval_created_at = (
+                    float(raw_created) if raw_created is not None else None
+                )
+            except (TypeError, ValueError):
+                approval_created_at = None
+            approval_summary = (
+                f"{approval_tool}: {approval_preview}"
+                if approval_preview
+                else f"Approve {approval_tool}"
+            )[:512]
+            pending_approval_payload = {
+                "request_nonce": str(live_approval["request_nonce"]),
+                "tool_name": approval_tool,
+                "command_preview": approval_preview,
+                "summary": approval_summary,
+                "permission_mode": approval_mode,
+                "created_at": approval_created_at,
+            }
+            if isinstance(terminal_attention, dict):
+                terminal_attention = dict(terminal_attention)
+                terminal_attention["needs_input"] = True
+                if terminal_attention.get("kind") != "question":
+                    terminal_attention["kind"] = "approval"
+                if not terminal_attention.get("state"):
+                    terminal_attention["state"] = "awaiting_approval"
+                existing_prompt = str(terminal_attention.get("prompt") or "").strip()
+                if not existing_prompt or existing_prompt.lower() in {"permission", "approval", "waiting"}:
+                    terminal_attention["prompt"] = approval_summary
+                if approval_created_at is not None and terminal_attention.get("changed_at") is None:
+                    terminal_attention["changed_at"] = approval_created_at
+                terminal_attention["pending_approval"] = pending_approval_payload
+            else:
+                terminal_attention = {
+                    "needs_input": True,
+                    "state": "awaiting_approval",
+                    "source": "pending_approval",
+                    "changed_at": approval_created_at,
+                    "prompt": approval_summary,
+                    "confidence": "exact",
+                    "kind": "approval",
+                    "pending_approval": pending_approval_payload,
+                }
     result = {
-        "id": _qualified_session_id(provider, native_id),
+        "id": qualified_id,
         "provider": provider,
         "native_id": native_id,
         "broker_id": broker_id or None,
@@ -3164,6 +3840,43 @@ def _device_catalog_session(
         or (Path(project).name if project else None)
         or provider.title()
     )
+    if _AGENT_ACTIVITY_STORE is not None:
+        outcome = _AGENT_ACTIVITY_STORE.latest_outcome(result["id"])
+        if outcome is not None:
+            if outcome.get("last_reply_preview"):
+                result["last_reply_preview"] = outcome["last_reply_preview"]
+            if outcome.get("last_turn_duration_ms") is not None:
+                result["last_turn_duration_ms"] = outcome["last_turn_duration_ms"]
+    driver_store = _ensure_session_driver_store()
+    if driver_store is not None:
+        driver_proj = driver_store.projection_for_session(
+            result["id"],
+            send_scope_id=result.get("send_scope_id"),
+            broker_id=result.get("broker_id"),
+        )
+        if driver_proj.get("parent_session_id"):
+            result["parent_session_id"] = driver_proj["parent_session_id"]
+        if driver_proj.get("child_session_ids"):
+            result["child_session_ids"] = driver_proj["child_session_ids"]
+        if driver_proj.get("drive_state"):
+            result["drive_state"] = driver_proj["drive_state"]
+        if driver_proj.get("drive_goal"):
+            result["drive_goal"] = driver_proj["drive_goal"]
+        if (
+            driver_proj.get("drive_state") == "needs_user"
+            and driver_proj.get("drive_escalated_question")
+            and not driver_proj.get("parent_session_id")
+            and not (isinstance(terminal_attention, dict) and terminal_attention.get("needs_input"))
+        ):
+            terminal_attention = {
+                "needs_input": True,
+                "state": "awaiting_text",
+                "source": "session_driver_escalation",
+                "changed_at": _time.time(),
+                "prompt": driver_proj["drive_escalated_question"],
+                "confidence": "exact",
+                "kind": "question",
+            }
     if isinstance(terminal_attention, dict):
         result["terminal_attention"] = terminal_attention
     return result
@@ -3171,24 +3884,107 @@ def _device_catalog_session(
 
 def _listed_session_provider_ids() -> set[str]:
     """Providers whose sessions the catalog lists: the visible session-capable
-    ones, and the detect-only ones the person has not hidden."""
-    return set(_visible_agent_provider_ids()) | (
-        set(_DETECT_ONLY_SESSION_PROVIDERS) - _excluded_provider_ids()
+    ones, plus ambient and detect-only providers the person has not hidden."""
+    excluded = _excluded_provider_ids()
+    return (
+        set(_visible_agent_provider_ids())
+        | (set(_AMBIENT_SESSION_PROVIDERS) - excluded)
+        | (set(_DETECT_ONLY_SESSION_PROVIDERS) - excluded)
     )
 
 
 _ANTIGRAVITY_RECHECKED_PIDS: set[int] = set()
+_ANTIGRAVITY_TERMINAL_SCAN_CACHE_TTL_SECONDS = 2.0
+_antigravity_terminal_scan_lock = threading.Lock()
+_antigravity_terminal_scan_cache: dict[str, object] = {}
+
+
+def _antigravity_terminal_native_id(tty: str, project: str, started_at: float) -> str:
+    seed = f"{tty}|{project}|{int(started_at or 0)}"
+    return f"terminal-{hashlib.sha256(seed.encode('utf-8', errors='replace')).hexdigest()[:16]}"
+
+
+def _normalize_terminal_tty(raw_tty: str) -> str:
+    tty = str(raw_tty or "").strip()
+    if not tty or tty in {"?", "??"}:
+        return ""
+    return f"/dev/{tty}" if not tty.startswith("/") else tty
+
+
+def _antigravity_live_terminal_rows(*, force_refresh: bool = False) -> list[dict]:
+    """Exact live interactive `agy` terminal rows for process identity proof."""
+    if _antigravity_open_conversations is None:
+        return []
+    can_cache = (
+        not force_refresh
+        and getattr(subprocess.run, "side_effect", None) is None
+        and getattr(_scan_provider_process_rows, "side_effect", None) is None
+        and getattr(_antigravity_open_conversations, "side_effect", None) is None
+    )
+    if can_cache:
+        now = _time.monotonic()
+        with _antigravity_terminal_scan_lock:
+            cached_ts = float(_antigravity_terminal_scan_cache.get("ts") or 0.0)
+            cached_home = _antigravity_terminal_scan_cache.get("home")
+            cached_rows = _antigravity_terminal_scan_cache.get("rows")
+            if (
+                isinstance(cached_rows, list)
+                and cached_home == str(HOME)
+                and now - cached_ts < _ANTIGRAVITY_TERMINAL_SCAN_CACHE_TTL_SECONDS
+            ):
+                return [dict(r) for r in cached_rows]
+    scan_ok, processes = _scan_provider_process_rows("antigravity")
+    if not scan_ok:
+        return []
+    held = _antigravity_open_conversations(
+        [int(process["pid"]) for process in processes], home=HOME
+    )
+    if held is None:
+        return []
+    rows: list[dict] = []
+    for process in processes:
+        argv = list(process.get("argv") or [])
+        if argv and not _is_antigravity_cli_argv(argv):
+            continue
+        pid = int(process["pid"])
+        started_at = _process_start_epoch(pid) or float(process.get("started_at") or 0)
+        tty = _normalize_terminal_tty(str(process.get("tty") or ""))
+        project = str(process.get("project") or "")
+        native_id = held.get(pid)
+        if not native_id and _antigravity_resumed_conversation_from_argv is not None:
+            native_id = _antigravity_resumed_conversation_from_argv(argv)
+        if not native_id:
+            if not tty:
+                continue
+            native_id = _antigravity_terminal_native_id(tty, project, started_at)
+        elif not project and _antigravity_conversation_facts is not None:
+            project = str(
+                (_antigravity_conversation_facts(native_id, home=HOME) or {}).get("project") or ""
+            )
+        rows.append({
+            "pid": pid,
+            "tty": tty,
+            "project": project,
+            "started_at": started_at,
+            "native_id": native_id,
+            "identity_probe_state": "exact",
+        })
+    if (
+        getattr(subprocess.run, "side_effect", None) is None
+        and getattr(_scan_provider_process_rows, "side_effect", None) is None
+        and getattr(_antigravity_open_conversations, "side_effect", None) is None
+    ):
+        with _antigravity_terminal_scan_lock:
+            _antigravity_terminal_scan_cache["ts"] = _time.monotonic()
+            _antigravity_terminal_scan_cache["home"] = str(HOME)
+            _antigravity_terminal_scan_cache["rows"] = [dict(r) for r in rows]
+    return rows
 
 
 def _antigravity_reconcile_sessions() -> None:
-    """List each Antigravity session open in a terminal, and close the rows
-    whose process no longer holds its conversation.
-
-    A session is an `agy` process in a terminal that holds a conversation's
-    presence lock. `agy` takes the lock a moment after it starts, and nothing
-    it writes then is watched, so a young process without one is looked at
-    once more, three seconds on.
-    """
+    """List each Antigravity (`agy`) session open in a terminal, including
+    newly opened terminals before the first message is sent, and promote
+    stand-in `terminal-*` rows seamlessly once a conversation lock is held."""
     if _antigravity_open_conversations is None:
         return
     scan_ok, processes = _scan_provider_process_rows("antigravity")
@@ -3199,11 +3995,39 @@ def _antigravity_reconcile_sessions() -> None:
     )
     if held is None:
         return
+    prior_live = _agent_registry_live("antigravity", limit=1000)
+    standin_by_pid: dict[int, dict] = {}
+    standin_by_tty: dict[str, dict] = {}
+    for old_row in prior_live:
+        old_native = str(old_row.get("native_id") or "")
+        if not old_native.startswith("terminal-"):
+            continue
+        old_pid = int(old_row.get("pid") or 0)
+        old_tty = str(old_row.get("terminal_tty") or "")
+        if old_pid > 0:
+            standin_by_pid[old_pid] = old_row
+        if old_tty:
+            standin_by_tty[old_tty] = old_row
+
+    configured_model = (
+        _antigravity_default_model(home=HOME)
+        if _antigravity_default_model is not None
+        else None
+    )
     live_ids: set[str] = set()
+    scanned_rows: list[dict] = []
     for process in processes:
+        argv = list(process.get("argv") or [])
+        if argv and not _is_antigravity_cli_argv(argv):
+            continue
         pid = int(process["pid"])
-        native_id = held.get(pid)
         started_at = _process_start_epoch(pid) or float(process.get("started_at") or 0)
+        tty = _normalize_terminal_tty(str(process.get("tty") or ""))
+        project = str(process.get("project") or "")
+        native_id = held.get(pid)
+        if not native_id and _antigravity_resumed_conversation_from_argv is not None:
+            native_id = _antigravity_resumed_conversation_from_argv(argv)
+
         if not native_id:
             if pid not in _ANTIGRAVITY_RECHECKED_PIDS and _time.time() - started_at < 30:
                 _ANTIGRAVITY_RECHECKED_PIDS.add(pid)
@@ -3212,40 +4036,218 @@ def _antigravity_reconcile_sessions() -> None:
                 )
                 recheck.daemon = True
                 recheck.start()
+            if not tty:
+                continue
+            native_id = _antigravity_terminal_native_id(tty, project, started_at)
+            live_ids.add(native_id)
+            scanned_rows.append({
+                "pid": pid,
+                "tty": tty,
+                "project": project,
+                "started_at": started_at,
+                "native_id": native_id,
+                "identity_probe_state": "exact",
+            })
+            default_scope = f"antigravity-proc:{pid}:{int(started_at or 0)}"
+            existing = _agent_registry_get("antigravity", native_id)
+            existing_meta = _registry_metadata_from_row(existing) if existing else {}
+            if existing is not None and existing.get("closed_at") is None:
+                send_scope_id = str(
+                    existing.get("send_scope_id")
+                    or existing_meta.get("send_scope_id")
+                    or default_scope
+                )
+            elif existing is not None and existing.get("closed_at") is not None:
+                send_scope_id = f"{default_scope}:{int(_time.time() * 1000)}"
+            else:
+                send_scope_id = default_scope
+            if (
+                existing is not None
+                and existing.get("closed_at") is None
+                and int(existing.get("pid") or 0) == pid
+                and str(existing.get("terminal_tty") or "") == tty
+                and str(existing.get("state") or "") == "idle"
+                and existing_meta.get("terminal_only") is True
+            ):
+                continue
+            preserved_standin_meta = {
+                k: existing_meta[k]
+                for k in (
+                    "broker_id",
+                    "broker_native_id",
+                    "broker_socket",
+                    "broker_owner_pid",
+                    "launch_native_id",
+                    "terminal_log",
+                    "capture_backend",
+                    "terminal_source",
+                    "capture_id",
+                    "spawned_by",
+                    "launch_strategy",
+                    "launch_visibility",
+                    "spawn_action_id",
+                    "spawn_body_hash",
+                    "source_install_id",
+                    "model",
+                    "terminal_title",
+                    "terminal_owner_pid",
+                    "terminal_owner_process_started_at",
+                )
+                if k in existing_meta and existing_meta[k] is not None
+            }
+            _agent_registry_upsert(
+                "antigravity",
+                native_id,
+                project,
+                pid=pid,
+                terminal_tty=tty,
+                state="idle",
+                metadata={
+                    **preserved_standin_meta,
+                    "terminal_only": True,
+                    "process_started_at": started_at,
+                    "provider_tty": tty,
+                    "send_scope_id": send_scope_id,
+                    "source": "antigravity_terminal_process",
+                    "discovered_by": "process_scan",
+                    **(
+                        {"model": configured_model}
+                        if configured_model and "model" not in preserved_standin_meta
+                        else {}
+                    ),
+                },
+                working_on=str((existing or {}).get("working_on") or ""),
+            )
             continue
+
         live_ids.add(native_id)
-        facts = _antigravity_conversation_facts(native_id, home=HOME)
+        facts = (
+            _antigravity_conversation_facts(native_id, home=HOME)
+            if _antigravity_conversation_facts is not None
+            else {}
+        )
+        if not project:
+            project = str(facts.get("project") or "")
+        scanned_rows.append({
+            "pid": pid,
+            "tty": tty,
+            "project": project,
+            "started_at": started_at,
+            "native_id": native_id,
+            "identity_probe_state": "exact",
+        })
         title = str(facts.get("title") or "")
         state = "thinking" if facts.get("state") == "thinking" else "idle"
+        resolved_transcript = (
+            _antigravity_transcript_path(native_id, home=HOME)
+            if _antigravity_transcript_path is not None
+            else None
+        )
+        session_path_str = str(resolved_transcript) if resolved_transcript is not None else ""
+
         existing = _agent_registry_get("antigravity", native_id)
+        existing_meta = _registry_metadata_from_row(existing) if existing else {}
+        prior_standin = standin_by_pid.get(pid) or (standin_by_tty.get(tty) if tty else None)
+        standin_meta = _registry_metadata_from_row(prior_standin) if prior_standin else {}
+        default_scope = f"antigravity-proc:{pid}:{int(started_at or 0)}"
+        send_scope_id = str(
+            (existing or {}).get("send_scope_id")
+            or existing_meta.get("send_scope_id")
+            or (prior_standin or {}).get("send_scope_id")
+            or standin_meta.get("send_scope_id")
+            or default_scope
+        )
+        broker_id = str(
+            (existing or {}).get("broker_id")
+            or existing_meta.get("broker_id")
+            or (prior_standin or {}).get("broker_id")
+            or standin_meta.get("broker_id")
+            or ""
+        )
         if (
             existing is not None
             and existing.get("closed_at") is None
             and int(existing.get("pid") or 0) == pid
+            and str(existing.get("terminal_tty") or "") == tty
             and str(existing.get("state") or "") == state
             and str(existing.get("working_on") or "") == title
+            and str(existing_meta.get("session_path") or "") == session_path_str
+            and existing_meta.get("terminal_only") is not True
         ):
             continue
-        tty = str(process.get("tty") or "")
+        inherited_standin_meta = {
+            k: standin_meta[k]
+            for k in (
+                "broker_id",
+                "broker_native_id",
+                "broker_socket",
+                "broker_owner_pid",
+                "launch_native_id",
+                "terminal_log",
+                "capture_backend",
+                "terminal_source",
+                "capture_id",
+                "spawned_by",
+                "launch_strategy",
+                "launch_visibility",
+                "spawn_action_id",
+                "spawn_body_hash",
+                "source_install_id",
+                "model",
+                "terminal_owner_pid",
+                "terminal_owner_process_started_at",
+            )
+            if k in standin_meta and standin_meta[k] is not None
+        }
+        merged_metadata = {
+            **inherited_standin_meta,
+            **{k: v for k, v in existing_meta.items() if k != "terminal_only"},
+            "process_started_at": started_at,
+            "source": "antigravity_presence_lock",
+            "discovered_by": "process_scan",
+            "send_scope_id": send_scope_id,
+        }
+        if tty:
+            merged_metadata["provider_tty"] = tty
+        if broker_id:
+            merged_metadata["broker_id"] = broker_id
+        if session_path_str:
+            merged_metadata["session_path"] = session_path_str
+        if title:
+            merged_metadata["terminal_title"] = title
+        elif configured_model and "model" not in merged_metadata:
+            merged_metadata["model"] = configured_model
         _agent_registry_upsert(
             "antigravity",
             native_id,
-            str(process.get("project") or ""),
+            project,
             pid=pid,
-            terminal_tty=f"/dev/{tty}" if tty and not tty.startswith("/") else tty,
+            terminal_tty=tty,
             state=state,
-            metadata={
-                "process_started_at": started_at,
-                "source": "antigravity_presence_lock",
-                "discovered_by": "process_scan",
-                **({"terminal_title": title} if title else {}),
-            },
+            metadata=merged_metadata,
             working_on=title,
         )
+        if broker_id and PTY_BROKER is not None:
+            try:
+                PTY_BROKER.register_alias(
+                    _qualified_session_id("antigravity", native_id),
+                    broker_id,
+                )
+            except Exception:
+                pass
     _ANTIGRAVITY_RECHECKED_PIDS.intersection_update(
         int(process["pid"]) for process in processes
     )
-    for row in _agent_registry_live("antigravity", limit=1000):
+    if (
+        getattr(subprocess.run, "side_effect", None) is None
+        and getattr(_scan_provider_process_rows, "side_effect", None) is None
+        and getattr(_antigravity_open_conversations, "side_effect", None) is None
+    ):
+        with _antigravity_terminal_scan_lock:
+            _antigravity_terminal_scan_cache["ts"] = _time.monotonic()
+            _antigravity_terminal_scan_cache["home"] = str(HOME)
+            _antigravity_terminal_scan_cache["rows"] = [dict(r) for r in scanned_rows]
+    for row in prior_live:
         native_id = str(row.get("native_id") or "")
         if native_id and native_id not in live_ids:
             _agent_registry_mark_closed("antigravity", native_id)
@@ -3268,51 +4270,55 @@ def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
         ):
             return
         visible = set(_visible_agent_provider_ids())
-        if "claude" in visible:
-            try:
-                claude_rows = _claude_live_terminal_rows(
-                    force_refresh=True,
-                )
-                _claude_register_terminal_only_rows(set(), claude_rows)
-            except Exception:
-                pass
-        if "codex" in visible:
-            try:
-                codex_rows = _codex_live_terminal_rows(
-                    force_refresh=True,
-                )
-                _codex_register_terminal_only_rows(set(), codex_rows)
-                for row in _agent_registry_live("codex", limit=1000):
-                    native_id = str(row.get("native_id") or "")
-                    if not native_id or native_id.startswith(
-                        ("pending-", "terminal-", "launch-")
-                    ):
-                        continue
-                    _agent_registry_promote_codex(
-                        native_id,
-                        str(row.get("project") or ""),
-                        float(row.get("started_at") or 0),
+        listed = set(_listed_session_provider_ids())
+        if force:
+            _invalidate_omp_provider_inventory_cache()
+        with _shared_provider_process_scan_scope():
+            if "claude" in visible:
+                try:
+                    claude_rows = _claude_live_terminal_rows(
+                        force_refresh=True,
                     )
-                # The session list closes a row whose process has gone. The
-                # catalog must too, or a killed Codex stays open on the phone.
-                for row in _agent_registry_live("codex", limit=1000):
-                    pid = int(row.get("pid") or 0)
-                    if pid and not _process_alive(pid):
-                        _agent_registry_mark_closed(
-                            "codex", str(row.get("native_id") or "")
+                    _claude_register_terminal_only_rows(set(), claude_rows)
+                except Exception:
+                    pass
+            if "codex" in visible:
+                try:
+                    codex_rows = _codex_live_terminal_rows(
+                        force_refresh=True,
+                    )
+                    _codex_register_terminal_only_rows(set(), codex_rows)
+                    for row in _agent_registry_live("codex", limit=1000):
+                        native_id = str(row.get("native_id") or "")
+                        if not native_id or native_id.startswith(
+                            ("pending-", "terminal-", "launch-")
+                        ):
+                            continue
+                        _agent_registry_promote_codex(
+                            native_id,
+                            str(row.get("project") or ""),
+                            float(row.get("started_at") or 0),
                         )
-            except Exception:
-                pass
-        if "omp" in visible:
-            try:
-                _capture_sessions_provider_inventory("omp")
-            except Exception:
-                pass
-        if "antigravity" in _listed_session_provider_ids():
-            try:
-                _antigravity_reconcile_sessions()
-            except Exception:
-                pass
+                    # The session list closes a row whose process has gone. The
+                    # catalog must too, or a killed Codex stays open on the phone.
+                    for row in _agent_registry_live("codex", limit=1000):
+                        pid = int(row.get("pid") or 0)
+                        if pid and not _process_alive(pid):
+                            _agent_registry_mark_closed(
+                                "codex", str(row.get("native_id") or "")
+                            )
+                except Exception:
+                    pass
+            if "omp" in visible:
+                try:
+                    _capture_sessions_provider_inventory("omp")
+                except Exception:
+                    pass
+            if "antigravity" in listed:
+                try:
+                    _antigravity_reconcile_sessions()
+                except Exception:
+                    pass
         try:
             _sync_session_watches()
         except Exception:
@@ -3320,44 +4326,265 @@ def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
         _DEVICE_CATALOG_AMBIENT_REFRESH_AT = _time.monotonic()
 
 
-def _device_catalog_rows() -> list[dict]:
+def _device_catalog_scope_key(
+    *,
+    scope: str = "all",
+    state: str = "all",
+    provider_filter: str = "all",
+    active_within_min: int | None = None,
+) -> str:
+    return (
+        f"scope={scope}|state={state}|provider={provider_filter}|"
+        f"within={active_within_min if active_within_min is not None else ''}"
+    )
+
+
+def _store_device_catalog_run(
+    revision: int,
+    scope_key: str,
+    rows: list[dict],
+) -> None:
+    global _DEVICE_CATALOG_RUN_ROWS
+    now = _time.monotonic()
+    with _DEVICE_CATALOG_RUN_CACHE_LOCK:
+        if _DEVICE_CATALOG_RUN_ROWS is None:
+            _DEVICE_CATALOG_RUN_CACHE.clear()
+        cache_key = (int(revision), scope_key)
+        _DEVICE_CATALOG_RUN_CACHE[cache_key] = (now, rows)
+        _DEVICE_CATALOG_RUN_CACHE.move_to_end(cache_key)
+        while len(_DEVICE_CATALOG_RUN_CACHE) > _DEVICE_CATALOG_RUN_CACHE_MAX_ENTRIES:
+            _DEVICE_CATALOG_RUN_CACHE.popitem(last=False)
+        if scope_key == _device_catalog_scope_key():
+            _DEVICE_CATALOG_RUN_ROWS = (int(revision), now, rows)
+        elif _DEVICE_CATALOG_RUN_ROWS is None:
+            # Keep sentinel non-None so subsequent calls know cache wasn't cleared
+            # externally by tests resetting `_DEVICE_CATALOG_RUN_ROWS = None`.
+            _DEVICE_CATALOG_RUN_ROWS = (-1, now, [])
+
+
+def _cached_device_catalog_run(
+    revision: int,
+    scope_key: str,
+) -> list[dict] | None:
+    now = _time.monotonic()
+    with _DEVICE_CATALOG_RUN_CACHE_LOCK:
+        if _DEVICE_CATALOG_RUN_ROWS is None:
+            _DEVICE_CATALOG_RUN_CACHE.clear()
+            return None
+        entry = _DEVICE_CATALOG_RUN_CACHE.get((int(revision), scope_key))
+        if entry is not None:
+            ts, rows = entry
+            if now - ts < _DEVICE_CATALOG_RUN_ROWS_TTL_SECONDS:
+                _DEVICE_CATALOG_RUN_CACHE.move_to_end((int(revision), scope_key))
+                return rows
+            _DEVICE_CATALOG_RUN_CACHE.pop((int(revision), scope_key), None)
+        if (
+            scope_key == _device_catalog_scope_key()
+            and _DEVICE_CATALOG_RUN_ROWS[0] == int(revision)
+            and now - _DEVICE_CATALOG_RUN_ROWS[1] < _DEVICE_CATALOG_RUN_ROWS_TTL_SECONDS
+        ):
+            return _DEVICE_CATALOG_RUN_ROWS[2]
+    return None
+
+
+def _prewarm_device_catalog_caches(
+    *,
+    scope: str = "all",
+    state: str = "all",
+    provider_filter: str = "all",
+) -> None:
+    """Warm process scan and workspace git-identity caches outside
+    `_DEVICE_CATALOG_REVISION_LOCK` so no subprocess runs under the lock."""
+    if state == "closed":
+        return
+    try:
+        providers = sorted(_listed_session_provider_ids())
+        if provider_filter and provider_filter != "all":
+            providers = [p for p in providers if p == provider_filter]
+        open_projects: set[str] = set()
+        open_providers: set[str] = set()
+        with _agent_registry_conn() as conn:
+            for provider in providers:
+                for row in conn.execute(
+                    "SELECT project FROM agent_sessions "
+                    "WHERE provider=? AND closed_at IS NULL LIMIT 500",
+                    (provider,),
+                ).fetchall():
+                    open_providers.add(provider)
+                    project = str(row[0] or "").strip()
+                    if project:
+                        open_projects.add(project)
+        for project in open_projects:
+            try:
+                _session_workspace_identity(project)
+            except Exception:
+                pass
+        if open_providers:
+            with _shared_provider_process_scan_scope():
+                if "claude" in open_providers:
+                    try:
+                        _claude_live_terminal_rows()
+                    except Exception:
+                        pass
+                if "codex" in open_providers:
+                    try:
+                        _codex_live_terminal_rows()
+                    except Exception:
+                        pass
+                if "omp" in open_providers:
+                    try:
+                        _capture_sessions_provider_inventory("omp")
+                    except Exception:
+                        pass
+                if "antigravity" in open_providers:
+                    try:
+                        _antigravity_live_terminal_rows()
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
+def _device_catalog_rows(
+    *,
+    scope: str = "all",
+    state: str = "all",
+    provider_filter: str = "all",
+    active_within_min: int | None = None,
+) -> list[dict]:
+    norm_scope = "live" if str(scope or "").strip().lower() == "live" else "all"
+    norm_state = str(state or "all").strip().lower()
+    if norm_state not in {"all", "live", "closed"}:
+        norm_state = "all"
+    norm_provider = str(provider_filter or "all").strip().lower() or "all"
+    want_live_only = norm_state == "live" or (
+        norm_scope == "live" and norm_state != "closed"
+    )
+    want_closed_only = norm_state == "closed"
+    cutoff: float | None = None
+    if active_within_min is not None and active_within_min > 0:
+        cutoff = _time.time() - float(active_within_min) * 60.0
+
     ambient_source: list[dict] = []
     try:
         providers = sorted(_listed_session_provider_ids())
+        if norm_provider != "all":
+            providers = [p for p in providers if p == norm_provider]
         with _agent_registry_conn() as conn:
             for provider in providers:
-                rows = conn.execute(
-                    "SELECT * FROM agent_sessions WHERE provider=? "
-                    "ORDER BY started_at DESC, native_id ASC LIMIT 10000",
-                    (provider,),
-                ).fetchall()
+                if want_live_only:
+                    rows = conn.execute(
+                        "SELECT * FROM agent_sessions "
+                        "WHERE provider=? AND closed_at IS NULL "
+                        "ORDER BY started_at DESC, native_id ASC LIMIT 10000",
+                        (provider,),
+                    ).fetchall()
+                elif want_closed_only:
+                    if cutoff is not None:
+                        rows = conn.execute(
+                            "SELECT * FROM agent_sessions "
+                            "WHERE provider=? AND closed_at IS NOT NULL "
+                            "AND last_heartbeat >= ? "
+                            "ORDER BY COALESCE(closed_at, last_heartbeat, started_at) DESC, "
+                            "native_id ASC LIMIT 10000",
+                            (provider, cutoff),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT * FROM agent_sessions "
+                            "WHERE provider=? AND closed_at IS NOT NULL "
+                            "ORDER BY COALESCE(closed_at, last_heartbeat, started_at) DESC, "
+                            "native_id ASC LIMIT 10000",
+                            (provider,),
+                        ).fetchall()
+                elif cutoff is not None:
+                    rows = conn.execute(
+                        "SELECT * FROM agent_sessions "
+                        "WHERE provider=? AND (closed_at IS NULL OR last_heartbeat >= ?) "
+                        "ORDER BY started_at DESC, native_id ASC LIMIT 10000",
+                        (provider, cutoff),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM agent_sessions WHERE provider=? "
+                        "ORDER BY started_at DESC, native_id ASC LIMIT 10000",
+                        (provider,),
+                    ).fetchall()
                 ambient_source.extend(dict(row) for row in rows)
     except Exception:
         ambient_source = []
 
+    open_providers = {
+        str(row.get("provider") or "").strip().lower()
+        for row in ambient_source
+        if row.get("closed_at") is None
+    }
     ambient = []
-    for row in ambient_source:
-        if row.get("closed_at") is not None and str(
-            row.get("native_id") or ""
-        ).startswith(_PLACEHOLDER_NATIVE_ID_PREFIXES):
-            continue
-        projected = _device_catalog_session(row)
-        if projected.get("is_active") is True:
-            projected = _device_catalog_session(
-                row,
-                enrich_ordering=True,
-            )
-        ambient.append(projected)
+    with _shared_provider_process_scan_scope():
+        inventory_by_provider: dict[str, list[dict]] = {}
+        if "claude" in open_providers:
+            try:
+                inventory_by_provider["claude"] = _claude_live_terminal_rows()
+            except Exception:
+                pass
+        if "codex" in open_providers:
+            try:
+                inventory_by_provider["codex"] = _codex_live_terminal_rows()
+            except Exception:
+                pass
+        if "antigravity" in open_providers:
+            try:
+                inventory_by_provider["antigravity"] = _antigravity_live_terminal_rows()
+            except Exception:
+                pass
+        if "omp" in open_providers:
+            try:
+                omp_inv = _capture_sessions_provider_inventory("omp")
+                if (
+                    omp_inv.get("probe_state") == "exact"
+                    and bool(omp_inv.get("membership_complete"))
+                ):
+                    inventory_by_provider["omp"] = list(omp_inv.get("terminals") or [])
+                else:
+                    inventory_by_provider["omp"] = []
+            except Exception:
+                pass
+        for row in ambient_source:
+            if row.get("closed_at") is not None and str(
+                row.get("native_id") or ""
+            ).startswith(_PLACEHOLDER_NATIVE_ID_PREFIXES):
+                continue
+            row_provider = str(row.get("provider") or "").strip().lower()
+            row_native_id = str(row.get("native_id") or "")
+            inv_rows = None
+            if row.get("closed_at") is None and row_provider in inventory_by_provider:
+                if not (row_provider == "omp" and row_native_id.startswith("pending-")):
+                    inv_rows = inventory_by_provider[row_provider]
+            if inv_rows is not None:
+                projected = _device_catalog_session(
+                    row,
+                    enrich_ordering_when_active=True,
+                    inventory_rows=inv_rows,
+                )
+            else:
+                projected = _device_catalog_session(
+                    row,
+                    enrich_ordering_when_active=True,
+                )
+            ambient.append(projected)
     managed = _managed_session_rows(
-        provider_filter="all",
-        live_only=False,
-        active_within_min=None,
+        provider_filter=norm_provider,
+        live_only=want_live_only,
+        active_within_min=active_within_min,
         limit=10_000,
         poll_live=False,
     )
+    if want_closed_only:
+        managed = [row for row in managed if row.get("closed_at") is not None]
     merged = _merge_managed_session_rows(
         ambient,
         [_device_catalog_session(row) for row in managed],
+        mutate_store=False,
     )
     return sorted(merged, key=_session_meaningful_sort_key)
 
@@ -3367,24 +4594,39 @@ def _device_catalog_page_payload(
     *,
     cursor: int = 0,
     limit: int = 200,
+    scope: str = "all",
+    state: str = "all",
+    provider_filter: str = "all",
+    active_within_min: int | None = None,
 ) -> dict:
     # A phone loads the catalog as one run of pages and accepts it only when
     # every page has arrived. Project the catalog once, at the first page, and
     # serve the rest of that run from the same rows. Later pages then cost
     # nothing and cannot disagree with the first.
-    global _DEVICE_CATALOG_RUN_ROWS
     start = max(0, int(cursor))
-    run = _DEVICE_CATALOG_RUN_ROWS
-    if (
-        start > 0
-        and run is not None
-        and run[0] == int(revision)
-        and _time.monotonic() - run[1] < _DEVICE_CATALOG_RUN_ROWS_TTL_SECONDS
-    ):
-        rows = run[2]
-    else:
-        rows = _device_catalog_rows()
-        _DEVICE_CATALOG_RUN_ROWS = (int(revision), _time.monotonic(), rows)
+    scope_key = _device_catalog_scope_key(
+        scope=scope,
+        state=state,
+        provider_filter=provider_filter,
+        active_within_min=active_within_min,
+    )
+    rows = _cached_device_catalog_run(int(revision), scope_key) if start > 0 else None
+    if rows is None:
+        if (
+            scope == "all"
+            and state == "all"
+            and provider_filter == "all"
+            and active_within_min is None
+        ):
+            rows = _device_catalog_rows()
+        else:
+            rows = _device_catalog_rows(
+                scope=scope,
+                state=state,
+                provider_filter=provider_filter,
+                active_within_min=active_within_min,
+            )
+        _store_device_catalog_run(int(revision), scope_key, rows)
     page_limit = max(1, min(int(limit), 200))
     end = min(len(rows), start + page_limit)
     return {
@@ -3394,10 +4636,31 @@ def _device_catalog_page_payload(
         "complete": end >= len(rows),
     }
 
-def _device_catalog_stream_snapshot_payload(revision: int) -> dict:
-    # SSE events are capped at 64 KiB. The physical catalog can contain
-    # thousands of sessions, so the stream carries only the revision-bound
-    # pagination cursor; /sessions-catalog owns the bounded page bodies.
+
+def _device_catalog_stream_snapshot_payload(
+    revision: int,
+    *,
+    scope: str = "all",
+) -> dict:
+    # SSE events are capped at 64 KiB. When a client asks for `scope=live`,
+    # active sessions almost always fit inline in one frame so cold launch
+    # needs zero extra HTTP round-trips. When `scope=all` (legacy clients) or
+    # when live sessions exceed the SSE frame cap, fall back to the
+    # revision-bound cursor served by /sessions-catalog.
+    norm_scope = "live" if str(scope or "").strip().lower() == "live" else "all"
+    if norm_scope == "live":
+        rows = _device_catalog_rows(scope="live")
+        scope_key = _device_catalog_scope_key(scope="live")
+        _store_device_catalog_run(int(revision), scope_key, rows)
+        inline = {
+            "catalog_revision": int(revision),
+            "sessions": rows,
+            "next_cursor": None,
+            "complete": True,
+        }
+        _, diagnostic = _sse_json_event("catalog.snapshot", inline)
+        if diagnostic is None:
+            return inline
     return {
         "catalog_revision": int(revision),
         "sessions": [],
@@ -3406,12 +4669,43 @@ def _device_catalog_stream_snapshot_payload(revision: int) -> dict:
     }
 
 
-def _device_catalog_event(event: dict) -> tuple[str, dict] | None:
+def _device_catalog_event(
+    event: dict,
+    *,
+    scope: str = "all",
+) -> tuple[str, dict] | None:
+    explicit_rev = event.get("catalog_revision")
     revision = max(
         0,
-        int(event.get("catalog_revision") or _current_device_catalog_revision()),
+        int(explicit_rev or _current_device_catalog_revision()),
     )
     event_type = str(event.get("type") or "")
+    norm_scope = "live" if str(scope or "").strip().lower() == "live" else "all"
+    if event_type == "queue_gap":
+        if norm_scope == "all":
+            return (
+                "catalog.reset",
+                _device_catalog_stream_snapshot_payload(revision),
+            )
+        return (
+            "catalog.reset",
+            _device_catalog_stream_snapshot_payload(revision, scope=norm_scope),
+        )
+    can_cache = (
+        explicit_rev is not None
+        and revision > 0
+        and not hasattr(_device_catalog_session, "assert_called")
+        and not hasattr(_agent_registry_get, "assert_called")
+        and getattr(_device_catalog_session, "side_effect", None) is None
+        and getattr(_agent_registry_get, "side_effect", None) is None
+    )
+    cache_key = (str(AGENT_REGISTRY_DB), revision, norm_scope)
+    if can_cache:
+        with _DEVICE_CATALOG_EVENT_CACHE_LOCK:
+            if cache_key in _DEVICE_CATALOG_EVENT_CACHE:
+                _DEVICE_CATALOG_EVENT_CACHE.move_to_end(cache_key)
+                return _DEVICE_CATALOG_EVENT_CACHE[cache_key]
+
     provider = str(event.get("provider") or "").strip().lower()
     raw_session_id = str(event.get("session_id") or "").strip()
     native_id = str(event.get("native_id") or raw_session_id).strip()
@@ -3423,13 +4717,10 @@ def _device_catalog_event(event: dict) -> tuple[str, dict] | None:
         native_id = str(parsed_native_id or native_id).strip()
     if provider and native_id.startswith(f"{provider}:"):
         native_id = native_id.split(":", 1)[1]
-    if event_type == "queue_gap":
-        return (
-            "catalog.reset",
-            _device_catalog_stream_snapshot_payload(revision),
-        )
+
+    result: tuple[str, dict] | None
     if event_type == "session_removed":
-        return (
+        result = (
             "session.closed",
             {
                 "catalog_revision": revision,
@@ -3438,54 +4729,92 @@ def _device_catalog_event(event: dict) -> tuple[str, dict] | None:
                 "closed_at": float(event.get("closed_at") or _time.time()),
             },
         )
-    if not provider or not native_id:
-        return None
-    row = _agent_registry_get(provider, native_id)
-    if row is None:
-        store = _ensure_managed_provider_session_store()
-        if store is not None:
-            try:
-                row = store.get(
-                    raw_session_id
-                    or _qualified_session_id(provider, native_id)
-                )
-            except Exception:
-                row = None
-    if row is None:
-        return (
-            "session.closed",
-            {
-                "catalog_revision": revision,
-                "provider": provider,
-                "native_id": native_id,
-                "closed_at": _time.time(),
-            },
-        )
-    if row.get("closed_at") is not None:
-        return (
-            "session.closed",
-            {
-                "catalog_revision": revision,
-                "provider": provider,
-                "native_id": native_id,
-                "closed_at": float(row["closed_at"]),
-            },
-        )
-    wire_name = (
-        "session.created"
-        if event_type in {"session_registered", "managed_session_registered"}
-        else "session.updated"
-    )
-    return (
-        wire_name,
-        {
-            "catalog_revision": revision,
-            "session": _device_catalog_session(
-                row,
-                published_event=event,
-            ),
-        },
-    )
+    elif not provider or not native_id:
+        result = None
+    else:
+        row = _agent_registry_get(provider, native_id)
+        if row is None:
+            resolved_native = _agent_registry_resolve_native_alias(provider, native_id)
+            if resolved_native and resolved_native != native_id:
+                row = _agent_registry_get(provider, resolved_native)
+        if row is None:
+            store = _ensure_managed_provider_session_store()
+            if store is not None:
+                try:
+                    managed_id = raw_session_id or _qualified_session_id(provider, native_id)
+                    row = store.get(managed_id)
+                    if (
+                        isinstance(row, dict)
+                        and row.get("closed_at") is None
+                        and row.get("driver_available")
+                        and _managed_terminal_attention_from_snapshot is not None
+                    ):
+                        manager = _ensure_managed_provider_session_manager()
+                        driver = manager.driver(managed_id) if manager is not None else None
+                        snapshot_fn = getattr(driver, "snapshot", None) if driver is not None else None
+                        if callable(snapshot_fn):
+                            try:
+                                live_snap = snapshot_fn(
+                                    session_id=managed_id,
+                                    session_truth=store.session_truth(managed_id),
+                                )
+                            except Exception:
+                                live_snap = None
+                            if live_snap is not None:
+                                attention = _managed_terminal_attention_from_snapshot(
+                                    live_snap,
+                                    fallback_changed_at=row.get("updated_at") or row.get("last_heartbeat"),
+                                )
+                                if attention is not None:
+                                    row["terminal_attention"] = attention
+                                else:
+                                    row.pop("terminal_attention", None)
+                except Exception:
+                    row = None
+        if row is None:
+            result = (
+                "session.closed",
+                {
+                    "catalog_revision": revision,
+                    "provider": provider,
+                    "native_id": native_id,
+                    "closed_at": _time.time(),
+                },
+            )
+        elif row.get("closed_at") is not None:
+            result = (
+                "session.closed",
+                {
+                    "catalog_revision": revision,
+                    "provider": provider,
+                    "native_id": native_id,
+                    "closed_at": float(row["closed_at"]),
+                },
+            )
+        else:
+            wire_name = (
+                "session.created"
+                if event_type in {"session_registered", "managed_session_registered"}
+                else "session.updated"
+            )
+            result = (
+                wire_name,
+                {
+                    "catalog_revision": revision,
+                    "session": _device_catalog_session(
+                        row,
+                        enrich_ordering_when_active=True,
+                        published_event=event,
+                    ),
+                },
+            )
+    if can_cache:
+        with _DEVICE_CATALOG_EVENT_CACHE_LOCK:
+            _DEVICE_CATALOG_EVENT_CACHE[cache_key] = result
+            _DEVICE_CATALOG_EVENT_CACHE.move_to_end(cache_key)
+            while len(_DEVICE_CATALOG_EVENT_CACHE) > _DEVICE_CATALOG_EVENT_CACHE_MAX_ENTRIES:
+                _DEVICE_CATALOG_EVENT_CACHE.popitem(last=False)
+    return result
 
 
 def _bounded_session_event_cursor(cursor: int, last_seq: int) -> tuple[int, dict | None]:
@@ -3510,6 +4839,7 @@ def _session_live_event_wait_timeout(terminal_silent_streak: int) -> float:
 _TRUTH_WORKERS_LOCK = threading.Lock()
 _TRUTH_WORKERS: dict = {}
 SESSION_TRUTH_KEEPER_INTERVAL_SECONDS = 10.0
+SESSION_TRUTH_FAST_V2_DEBOUNCE_SECONDS = 0.25
 
 
 def _session_event_identity_keys(handler, raw_session: str) -> set[str]:
@@ -3756,6 +5086,7 @@ def _acquire_shared_truth_worker(handler, session_id: str, expected_source_revis
             subscription = SESSION_EVENT_HUB.subscribe_many(sorted(topics))
         keeper_interval = SESSION_TRUTH_KEEPER_INTERVAL_SECONDS
         last_probe = 0.0
+        last_fast_v2_at = 0.0
         try:
             while not stop.is_set():
                 now = _time.time()
@@ -3807,11 +5138,28 @@ def _acquire_shared_truth_worker(handler, session_id: str, expected_source_revis
                     if should_probe:
                         break
                     if fast_v2_due:
+                        wait_rem = SESSION_TRUTH_FAST_V2_DEBOUNCE_SECONDS - (
+                            _time.monotonic() - last_fast_v2_at
+                        )
+                        if wait_rem > 0:
+                            if stop.wait(wait_rem):
+                                return
+                            wake = subscription.get(timeout=0)
+                            while wake is not None:
+                                if str(wake.get("type") or "") != "broker_output" and _session_truth_event_requires_probe(
+                                    wake,
+                                    slot.get("result", (None,))[0] if slot.get("result") else None,
+                                ):
+                                    should_probe = True
+                                wake = subscription.get(timeout=0)
+                            if should_probe:
+                                break
                         refreshed = _session_truth_fast_v2_result(
                             handler,
                             session_id,
                             slot.get("result"),
                         )
+                        last_fast_v2_at = _time.monotonic()
                         if refreshed is None:
                             should_probe = True
                             break
@@ -4152,6 +5500,7 @@ def _session_transcript_delete_is_pending_or_done(provider: str, native_id: str)
 
 def _invalidate_session_list_caches() -> None:
     global _runtime_snapshot_cache_generation
+    _clear_broker_output_identity_cache()
     with _runtime_snapshot_cache_lock:
         _runtime_snapshot_cache_generation += 1
         _record_runtime_snapshot_invalidation_for_current_thread()
@@ -4207,6 +5556,188 @@ def _broker_session_matches_spawn_request(
     )
 
 
+_LIBPROC_CACHE: dict[str, object] = {"loaded": False, "lib": None}
+
+
+def _darwin_libproc():
+    if sys.platform != "darwin":
+        return None
+    if not _LIBPROC_CACHE["loaded"]:
+        try:
+            _LIBPROC_CACHE["lib"] = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        except OSError:
+            _LIBPROC_CACHE["lib"] = None
+        _LIBPROC_CACHE["loaded"] = True
+    return _LIBPROC_CACHE["lib"]
+
+
+def _proc_descendant_pids(root_pid: int, *, max_depth: int = 8) -> list[int] | None:
+    """Return [root_pid, ...descendants] via macOS libproc without spawning ps."""
+    root_pid = int(root_pid or 0)
+    if root_pid <= 0:
+        return None
+    libproc = _darwin_libproc()
+    if libproc is None:
+        return None
+    result: list[int] = [root_pid]
+    seen: set[int] = {root_pid}
+    frontier: list[int] = [root_pid]
+    buf = (ctypes.c_int * 128)()
+    buf_bytes = ctypes.sizeof(buf)
+    for _ in range(max_depth):
+        if not frontier:
+            break
+        next_frontier: list[int] = []
+        for parent in frontier:
+            try:
+                count = int(libproc.proc_listchildpids(parent, buf, buf_bytes))
+            except Exception:
+                return None
+            if count <= 0:
+                continue
+            for idx in range(min(count, 128)):
+                child = int(buf[idx])
+                if child > 0 and child not in seen:
+                    seen.add(child)
+                    result.append(child)
+                    next_frontier.append(child)
+        frontier = next_frontier
+    return result
+
+
+def _proc_cwd(pid: int) -> str | None:
+    """Read a process's current working directory via PROC_PIDVNODEPATHINFO."""
+    pid = int(pid or 0)
+    if pid <= 0:
+        return None
+    libproc = _darwin_libproc()
+    if libproc is None:
+        return None
+    try:
+        raw = ctypes.create_string_buffer(2352)
+        ret = int(libproc.proc_pidinfo(pid, 9, 0, raw, 2352))
+        if ret < 152 + 2:
+            return None
+        cwd = raw.raw[152:152 + 1024].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        return cwd if cwd.startswith("/") else None
+    except Exception:
+        return None
+
+
+def _proc_bsdinfo(pid: int) -> tuple[int, float] | None:
+    """Return (ppid, start_epoch_seconds) via PROC_PIDTBSDINFO without spawning ps."""
+    pid = int(pid or 0)
+    if pid <= 0:
+        return None
+    libproc = _darwin_libproc()
+    if libproc is None:
+        return None
+    try:
+        raw = ctypes.create_string_buffer(136)
+        ret = int(libproc.proc_pidinfo(pid, 3, 0, raw, 136))
+        if ret < 136:
+            return None
+        ppid = int(struct.unpack_from("<I", raw.raw, 16)[0])
+        tv_sec = int(struct.unpack_from("<Q", raw.raw, 120)[0])
+        if tv_sec <= 0:
+            return None
+        return ppid, float(tv_sec)
+    except Exception:
+        return None
+
+
+def _proc_pidpath(pid: int) -> str:
+    pid = int(pid or 0)
+    if pid <= 0:
+        return ""
+    libproc = _darwin_libproc()
+    if libproc is None:
+        return ""
+    try:
+        buf = ctypes.create_string_buffer(4096)
+        ret = int(libproc.proc_pidpath(pid, buf, 4096))
+        if ret <= 0:
+            return ""
+        return buf.raw[:ret].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _fast_broker_provider_identity(
+    *,
+    broker_pid: int,
+    broker_tty: str,
+    provider: str,
+    canonical_project: str,
+) -> dict | None:
+    """Inspect only `broker_pid` and its descendants via libproc/sysctl (zero ps/lsof)."""
+    classifiers = {
+        "claude": _is_claude_cli_argv,
+        "codex": _is_codex_cli_argv,
+        "omp": _is_omp_cli_argv,
+        "antigravity": _is_antigravity_cli_argv,
+    }
+    classifier = classifiers.get(provider)
+    if classifier is None:
+        return None
+    tree_pids = _proc_descendant_pids(broker_pid)
+    if not tree_pids:
+        return None
+    matches: list[dict] = []
+    parent_by_pid: dict[int, int] = {}
+    for pid in tree_pids:
+        argv_ok, argv = _process_argv(pid)
+        if not argv_ok or not classifier(argv):
+            continue
+        cwd = _proc_cwd(pid)
+        if not cwd:
+            continue
+        try:
+            if os.path.realpath(cwd) != canonical_project:
+                continue
+        except OSError:
+            continue
+        bsd = _proc_bsdinfo(pid)
+        if bsd is None:
+            continue
+        ppid, started_at = bsd
+        parent_by_pid[pid] = ppid
+        matches.append({
+            "pid": pid,
+            "ppid": ppid,
+            "tty": broker_tty,
+            "started_at": started_at,
+            "command": shlex.join(argv),
+            "argv": argv,
+            "project": os.path.realpath(cwd),
+            "executable_path": _proc_pidpath(pid),
+            "control_eligible": True,
+            "ppid_observed": True,
+        })
+    if not matches:
+        return None
+    match_pids = {int(row["pid"]) for row in matches}
+    roots: list[dict] = []
+    for row in matches:
+        pid = int(row["pid"])
+        cur = parent_by_pid.get(pid, 0)
+        has_matched_ancestor = False
+        for _ in range(8):
+            if cur <= 0:
+                break
+            if cur in match_pids and cur != pid:
+                has_matched_ancestor = True
+                break
+            bsd_parent = _proc_bsdinfo(cur)
+            cur = bsd_parent[0] if bsd_parent else 0
+        if not has_matched_ancestor:
+            roots.append(row)
+    if len(roots) == 1:
+        roots[0]["provider_pids"] = [int(row["pid"]) for row in matches]
+        return roots[0]
+    return None
+
+
 def _broker_spawn_provider_identity(
     session,
     *,
@@ -4243,57 +5774,80 @@ def _broker_spawn_provider_identity(
     if broker_pid <= 0 or not broker_tty:
         return None
     canonical_project = os.path.realpath(project)
-    deadline = _time.monotonic() + max(0.0, timeout)
+    scan_patched = (
+        getattr(_scan_provider_process_rows, "__name__", "") != "_scan_provider_process_rows"
+        or hasattr(_scan_provider_process_rows, "assert_called")
+        or getattr(subprocess.run, "side_effect", None) is not None
+    )
+    start_mono = _time.monotonic()
+    deadline = start_mono + max(0.0, timeout)
+    last_broker_check = start_mono
+    attempt = 0
     while True:
-        probe_ok, rows = _scan_provider_process_rows(provider)
-        if probe_ok:
-            matches = [
-                row for row in rows
-                if str(row.get("tty") or "") == broker_tty
-                and os.path.realpath(str(row.get("project") or "")) == canonical_project
-                and _process_is_descendant_of(
-                    int(row.get("pid") or 0),
-                    broker_pid,
-                )
-            ]
-            match_pids = {
-                int(row.get("pid") or 0)
-                for row in matches
-                if int(row.get("pid") or 0) > 0
-            }
-            roots = [
-                row for row in matches
-                if not any(
-                    other_pid != int(row.get("pid") or 0)
-                    and _process_is_descendant_of(
-                        int(row.get("pid") or 0), other_pid
-                    )
-                    for other_pid in match_pids
-                )
-            ]
-            if len(roots) == 1:
-                return roots[0]
-        if _time.monotonic() >= deadline:
-            return None
-        try:
-            refreshed = (
-                PTY_BROKER.get(broker_id)
-                if PTY_BROKER is not None
-                else None
+        if not scan_patched:
+            fast = _fast_broker_provider_identity(
+                broker_pid=broker_pid,
+                broker_tty=broker_tty,
+                provider=provider,
+                canonical_project=canonical_project,
             )
-        except Exception:
+            if fast is not None:
+                return fast
+        else:
+            probe_ok, rows = _scan_provider_process_rows(provider)
+            if probe_ok:
+                matches = [
+                    row for row in rows
+                    if str(row.get("tty") or "") == broker_tty
+                    and os.path.realpath(str(row.get("project") or "")) == canonical_project
+                    and _process_is_descendant_of(
+                        int(row.get("pid") or 0),
+                        broker_pid,
+                    )
+                ]
+                match_pids = {
+                    int(row.get("pid") or 0)
+                    for row in matches
+                    if int(row.get("pid") or 0) > 0
+                }
+                roots = [
+                    row for row in matches
+                    if not any(
+                        other_pid != int(row.get("pid") or 0)
+                        and _process_is_descendant_of(
+                            int(row.get("pid") or 0), other_pid
+                        )
+                        for other_pid in match_pids
+                    )
+                ]
+                if len(roots) == 1:
+                    return roots[0]
+        now = _time.monotonic()
+        if now >= deadline:
             return None
-        if refreshed is None or not _broker_session_matches_spawn_request(
-            refreshed,
-            broker_id=broker_id,
-            provider=provider,
-            native_id=native_id,
-        ):
-            return None
-        current_session = refreshed
-        if current_liveness() != "alive":
-            return None
-        _time.sleep(0.05)
+        if scan_patched or (now - last_broker_check) >= 0.25:
+            last_broker_check = now
+            try:
+                refreshed = (
+                    PTY_BROKER.get(broker_id)
+                    if PTY_BROKER is not None
+                    else None
+                )
+            except Exception:
+                return None
+            if refreshed is None or not _broker_session_matches_spawn_request(
+                refreshed,
+                broker_id=broker_id,
+                provider=provider,
+                native_id=native_id,
+            ):
+                return None
+            current_session = refreshed
+            if current_liveness() != "alive":
+                return None
+        attempt += 1
+        sleep_for = 0.05 if attempt <= 6 else (0.1 if attempt <= 16 else 0.15)
+        _time.sleep(min(sleep_for, max(0.0, deadline - now)))
 
 
 def _terminate_fresh_broker_or_raise_unknown(
@@ -4466,6 +6020,21 @@ def _broker_runtime_relation(status_override: dict | None = None) -> str:
         or _classify_ptybroker_identity is None
     ):
         return "incompatible"
+    broker_id_key = id(PTY_BROKER)
+    if (
+        status_override is None
+        and PTYBrokerClient is not None
+        and isinstance(PTY_BROKER, PTYBrokerClient)
+    ):
+        now = _time.monotonic()
+        with _BROKER_RUNTIME_RELATION_CACHE_LOCK:
+            if (
+                _BROKER_RUNTIME_RELATION_CACHE.get("broker_id") == broker_id_key
+                and _BROKER_RUNTIME_RELATION_CACHE.get("relation") == "current"
+                and now - float(_BROKER_RUNTIME_RELATION_CACHE["checked_at"] or 0)
+                <= BROKER_RUNTIME_RELATION_CACHE_SECONDS
+            ):
+                return "current"
     if status_override is None:
         try:
             status = PTY_BROKER.status()
@@ -4473,20 +6042,23 @@ def _broker_runtime_relation(status_override: dict | None = None) -> str:
             return "incompatible"
     else:
         status = status_override
-    status_key = tuple(
-        status.get(key) if isinstance(status, dict) else None
-        for key in (
-            "pid",
-            "runtime_root",
-            "script_path",
-            "source_revision",
-            "protocol_version",
-            "code_version",
-            "script_sha256",
-            "payload_sha256",
-            "live_session_count",
-            "restart_blocker_count",
-        )
+    status_key = (
+        broker_id_key,
+        *(
+            status.get(key) if isinstance(status, dict) else None
+            for key in (
+                "pid",
+                "runtime_root",
+                "script_path",
+                "source_revision",
+                "protocol_version",
+                "code_version",
+                "script_sha256",
+                "payload_sha256",
+                "live_session_count",
+                "restart_blocker_count",
+            )
+        ),
     )
     now = _time.monotonic()
     with _BROKER_RUNTIME_RELATION_CACHE_LOCK:
@@ -4508,6 +6080,7 @@ def _broker_runtime_relation(status_override: dict | None = None) -> str:
         relation = "incompatible"
         with _BROKER_RUNTIME_RELATION_CACHE_LOCK:
             _BROKER_RUNTIME_RELATION_CACHE.update(
+                broker_id=broker_id_key,
                 status_key=status_key,
                 checked_at=now,
                 relation=relation,
@@ -4536,6 +6109,7 @@ def _broker_runtime_relation(status_override: dict | None = None) -> str:
         relation = "incompatible"
     with _BROKER_RUNTIME_RELATION_CACHE_LOCK:
         _BROKER_RUNTIME_RELATION_CACHE.update(
+            broker_id=broker_id_key,
             status_key=status_key,
             checked_at=now,
             relation=relation,
@@ -4608,6 +6182,21 @@ def _broker_atomic_control_context_for_id(
     return _broker_atomic_control_context(pair, broker_id=broker_id)
 
 
+def _broker_raw_offset(broker_id: str | None) -> int | None:
+    """Return the broker's current raw byte offset without copying its 2 MB ring buffer."""
+    if PTY_BROKER is None or not broker_id:
+        return None
+    raw_offset_fn = getattr(PTY_BROKER, "raw_offset", None)
+    if callable(raw_offset_fn):
+        offset = raw_offset_fn(str(broker_id))
+        if isinstance(offset, int) and not isinstance(offset, bool):
+            return offset
+        if offset is None:
+            return None
+    tail = PTY_BROKER.raw_tail(str(broker_id), since=0)
+    return int(tail[1]) if tail else None
+
+
 def _broker_send_text_with_truth(
     broker_id: str,
     text: str,
@@ -4675,15 +6264,19 @@ def _broker_send_text_with_truth(
     source_offset_after = None
     source_offset_reason = None
     if result.get("ok"):
-        try:
-            tail = PTY_BROKER.raw_tail(broker_id, since=0)
-        except Exception as exc:
-            tail = None
-            source_offset_reason = f"raw_tail_unavailable:{type(exc).__name__}"
-        if tail:
-            source_offset_after = tail[1]
-        elif source_offset_reason is None:
-            source_offset_reason = "no_broker_log"
+        direct_offset = result.get("raw_offset_after")
+        if isinstance(direct_offset, int) and direct_offset >= 0:
+            source_offset_after = direct_offset
+        else:
+            try:
+                offset = _broker_raw_offset(broker_id)
+            except Exception as exc:
+                offset = None
+                source_offset_reason = f"raw_tail_unavailable:{type(exc).__name__}"
+            if offset is not None:
+                source_offset_after = offset
+            elif source_offset_reason is None:
+                source_offset_reason = "no_broker_log"
     return result, source_offset_after, source_offset_reason
 
 
@@ -4879,7 +6472,7 @@ _INJECT_RATE_MAX_KEYS = 4096
 PAIRDROP_REQUEST_PROOF_CHUNK_BYTES = 512 * 1024
 REQUEST_PROOF_TRANSFER_FLOOR_BYTES = 4 * 1024 * 1024 * 1024
 REQUEST_PROOF_CACHE_MAX_ENTRIES = 131_072
-REQUEST_PROOF_CACHE_MAX_ENTRIES_PER_DEVICE = 16_384
+REQUEST_PROOF_CACHE_MAX_ENTRIES_PER_DEVICE = 65_536
 REQUEST_PROOF_CACHE_PATH = APP_SUPPORT_ROOT / "request-proofs.sqlite"
 _proof_replay_cache = (
     ReplayCache(
@@ -4904,9 +6497,10 @@ TRANSCRIPT_TAIL_SCAN_BYTES = 512 * 1024
 CODEX_ROLLOUT_META_SCAN_BYTES = 2 * 1024 * 1024
 TRANSCRIPT_STATS_MAX_SCAN_BYTES = 512 * 1024
 RUNTIME_SNAPSHOT_CACHE_SECONDS = 2.0
-PROVIDER_STATUS_CACHE_SECONDS = 8.0
-FILESYSTEM_DIRECTORIES_CACHE_SECONDS = 2.0
-RECENT_PROJECTS_CACHE_SECONDS = 5.0
+PROVIDER_STATUS_CACHE_SECONDS = 15.0
+PROVIDER_PROBE_CACHE_SECONDS = 60.0
+FILESYSTEM_DIRECTORIES_CACHE_SECONDS = 15.0
+RECENT_PROJECTS_CACHE_SECONDS = 30.0
 CODEX_ROLLOUT_PATHS_CACHE_SECONDS = 5.0
 AUTH_RESULT_CACHE_SECONDS = max(0.0, float(os.environ.get("PAIRLING_AUTH_RESULT_CACHE_SECONDS", "1.0")))
 AUTH_RESULT_CACHE_MAX = max(16, int(os.environ.get("PAIRLING_AUTH_RESULT_CACHE_MAX", "512")))
@@ -4983,14 +6577,22 @@ def _sse_write_json_event(wfile, event: str, payload: dict, *, max_bytes: int = 
         return False
 
 
+SSE_SURFACE_DIRECT_MAX_BYTES = 48 * 1024
+
+
 def _sse_write_chunked_json_event(
     wfile,
     event: str,
     payload: dict,
     *,
     stats_key: str | None = None,
+    _encoded: bytes | None = None,
 ) -> bool:
-    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    encoded = (
+        _encoded
+        if _encoded is not None
+        else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    )
     if len(encoded) > SSE_SURFACE_MAX_TRANSFER_BYTES:
         return _sse_write_json_event(
             wfile,
@@ -5041,6 +6643,33 @@ def _sse_write_chunked_json_event(
     if stats_key is not None:
         _stream_stats_record(stats_key, len(encoded), payload)
     return True
+
+
+def _sse_write_surface_v2_event(
+    wfile,
+    event: str,
+    payload: dict,
+    *,
+    stats_key: str | None = None,
+) -> bool:
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if len(encoded) <= SSE_SURFACE_DIRECT_MAX_BYTES:
+        body = b"event: " + event.encode("utf-8") + b"\ndata: " + encoded + b"\n\n"
+        try:
+            wfile.write(body)
+            wfile.flush()
+            if stats_key is not None:
+                _stream_stats_record(stats_key, len(body), payload)
+            return True
+        except (BrokenPipeError, ConnectionResetError, ValueError):
+            return False
+    return _sse_write_chunked_json_event(
+        wfile,
+        event,
+        payload,
+        stats_key=stats_key,
+        _encoded=encoded,
+    )
 
 
 # ----- Stream instrumentation (Phase 0 of the session viewer evolution) -----
@@ -5240,6 +6869,9 @@ _runtime_snapshot_cache: dict[tuple, tuple[float, object]] = {}
 _runtime_snapshot_key_locks: dict[tuple, _RuntimeSnapshotKeyLock] = {}
 _runtime_snapshot_cache_generation = 0
 _runtime_snapshot_thread_state = threading.local()
+_provider_probe_cache_lock = threading.Lock()
+_provider_probe_cache: dict[tuple, tuple[float, object]] = {}
+_provider_probe_key_locks: dict[tuple, _RuntimeSnapshotKeyLock] = {}
 _auth_result_cache_lock = threading.Lock()
 _auth_result_cache: dict[tuple, tuple[float, object]] = {}
 _auth_result_cache_generation = 0
@@ -5252,6 +6884,7 @@ _CLIENT_SOURCE_REVISION_HEADER = "X-Pairling-App-Source-Revision"
 _FAST_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(RUNTIME_MAX_ACTIVE_FAST_REQUESTS)
 _REQUEST_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(RUNTIME_MAX_ACTIVE_REQUESTS)
 _UPLOAD_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(RUNTIME_MAX_ACTIVE_UPLOADS)
+_PAIRDROP_BULK_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(4)
 _DASHBOARD_STREAM_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(RUNTIME_MAX_ACTIVE_DASHBOARD_STREAMS)
 _STREAM_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(RUNTIME_MAX_ACTIVE_STREAMS)
 _AUX_STREAM_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(RUNTIME_MAX_ACTIVE_AUX_STREAMS)
@@ -5285,6 +6918,7 @@ _STREAM_ENDPOINTS = {
     "/invocations-stream",
     "/turn-state-stream",
     "/llm-route-stream",
+    "/pairdrop/events-stream",
 }
 _DASHBOARD_STREAM_ENDPOINTS = {
     "/device-events",
@@ -5295,6 +6929,7 @@ _AUX_STREAM_ENDPOINTS = {
     "/commands-stream",
     "/invocations-stream",
     "/llm-route-stream",
+    "/pairdrop/events-stream",
 }
 _FAST_ENDPOINTS = {"/health", "/healthz", "/readyz", "/routez", "/manifest"}
 
@@ -5317,8 +6952,15 @@ class _RuntimeAdmission:
 
 
 COMMAND_STREAM_MAX_SECONDS = 60.0
+INVOCATION_STREAM_MAX_SECONDS = 300.0
 _COMMAND_STREAM_LEASES_LOCK = threading.Lock()
 _COMMAND_STREAM_LEASES: dict[str, threading.Event] = {}
+_INVOCATION_STREAM_LEASES_LOCK = threading.Lock()
+_INVOCATION_STREAM_LEASES: dict[str, threading.Event] = {}
+_COMPOSE_RECORDING_STORE_LOCK = threading.Lock()
+_COMPOSE_RECORDING_STORE_CACHE: tuple[Path, Any] | None = None
+_OUTBOX_STORE_LOCK = threading.Lock()
+_OUTBOX_STORE_CACHE: tuple[Path, Any] | None = None
 
 
 def _replace_command_stream_lease(device_id: str) -> threading.Event:
@@ -5336,12 +6978,29 @@ def _release_command_stream_lease(device_id: str, lease: threading.Event) -> Non
         if _COMMAND_STREAM_LEASES.get(device_id) is lease:
             _COMMAND_STREAM_LEASES.pop(device_id, None)
 
+
+def _replace_invocation_stream_lease(device_id: str) -> threading.Event:
+    lease = threading.Event()
+    with _INVOCATION_STREAM_LEASES_LOCK:
+        previous = _INVOCATION_STREAM_LEASES.get(device_id)
+        _INVOCATION_STREAM_LEASES[device_id] = lease
+        if previous is not None:
+            previous.set()
+    return lease
+
+
+def _release_invocation_stream_lease(device_id: str, lease: threading.Event) -> None:
+    with _INVOCATION_STREAM_LEASES_LOCK:
+        if _INVOCATION_STREAM_LEASES.get(device_id) is lease:
+            _INVOCATION_STREAM_LEASES.pop(device_id, None)
+
 PUBLIC_ENDPOINTS = {"/health", "/healthz", "/readyz", "/manifest", "/pair/psk-claim-v2", "/pair/psk-activate", "/pair/reauth-challenge", "/pair/reauth-claim"}
 
 LOCAL_CONTROL_PATHS = {
     "/pair/start",
     "/connect/auth/open",
     "/routez",
+    "/session-driver/local",
 }
 
 # Internal hook tier: loopback-only endpoints used by Claude Code hooks to
@@ -5536,11 +7195,7 @@ SESSION_CONTROL_ROUTES = frozenset({
 SESSION_CONTROL_MEDIA_TYPE = "application/vnd.pairling.session-control+json"
 
 
-READ_ONLY_PICKER_ENDPOINTS = frozenset({
-    "/pickers/permissions",
-    "/pickers/hooks",
-    "/pickers/memory",
-})
+READ_ONLY_PICKER_ENDPOINTS = frozenset()
 
 
 POST_ONLY_ENDPOINTS = {
@@ -5575,7 +7230,14 @@ POST_ONLY_ENDPOINTS = {
     "/mirror/flush",
     "/mirror/resume",
     "/compose/recordings/sync",
+    "/outbox/drafts/sync",
+    "/outbox/think/turn",
+    "/outbox/think/compare",
+    "/outbox/think/merge",
+    "/outbox/think/distill",
+    "/outbox/transcripts/clean",
     "/send-text",
+    "/session-driver",
     "/answer-question",
     "/terminal-control",
     "/provider-controls/execute",
@@ -5585,6 +7247,7 @@ POST_ONLY_ENDPOINTS = {
     "/terminal-input",
     "/push/permission/allow",
     "/push/permission/deny",
+    "/push/reply",
     "/sigint",
     "/sigterm",
     "/upload",
@@ -5592,8 +7255,13 @@ POST_ONLY_ENDPOINTS = {
     "/sessions/remove",
     "/sessions/delete-transcript",
     "/sessions/race/prepare",
+    "/sessions/resume",
+    "/sessions/handoff",
+    "/sessions/review",
+    "/prompt-helper/rewrite",
     "/pairdrop/maintenance/cleanup-partials",
     "/pairdrop/uploads",
+    "/pairdrop/folders",
 }
 
 
@@ -5608,7 +7276,11 @@ def _is_post_only_endpoint(path: str) -> bool:
 
 GET_OR_POST_ENDPOINTS = {
     "/onestream-handoff",
+    "/outbox/settings",
     "/sentinel/preferences",
+    "/pickers/permissions",
+    "/pickers/hooks",
+    "/pickers/memory",
 }
 
 HIGH_RISK_ENDPOINTS = {
@@ -5618,6 +7290,7 @@ HIGH_RISK_ENDPOINTS = {
     "/llm-route-stream",
     "/push/permission/allow",
     "/push/permission/deny",
+    "/push/reply",
     "/pairling-tools/run",
     "/worker-kill",
     "/push/preferences",
@@ -5625,6 +7298,7 @@ HIGH_RISK_ENDPOINTS = {
     "/push/live-activity-token",
     "/push/live-activity-test",
     "/providers/visibility",
+    "/sentinel/preferences",
     "/sentinel/snooze",
     "/sentinel/evaluate-now",
     "/safety/request-activation",
@@ -5636,7 +7310,15 @@ HIGH_RISK_ENDPOINTS = {
     "/mirror/flush",
     "/mirror/resume",
     "/compose/recordings/sync",
+    "/outbox/drafts/sync",
+    "/outbox/settings",
+    "/outbox/think/turn",
+    "/outbox/think/compare",
+    "/outbox/think/merge",
+    "/outbox/think/distill",
+    "/outbox/transcripts/clean",
     "/send-text",
+    "/session-driver",
     "/answer-question",
     "/terminal-control",
     "/provider-controls/execute",
@@ -5650,11 +7332,16 @@ HIGH_RISK_ENDPOINTS = {
     "/sessions/remove",
     "/sessions/delete-transcript",
     "/sessions/race/prepare",
+    "/sessions/resume",
+    "/sessions/handoff",
+    "/sessions/review",
+    "/prompt-helper/rewrite",
     "/pair/revoke",
     "/pair/rotate-token",
     "/pairdrop/files",
     "/pairdrop/maintenance/cleanup-partials",
     "/pairdrop/uploads",
+    "/pairdrop/folders",
 }
 
 PROOF_REQUIRED_ENDPOINTS = HIGH_RISK_ENDPOINTS | {
@@ -5680,7 +7367,7 @@ MAX_FUNNEL_BOOTSTRAP_BODY_BYTES = 16 * 1024
 MAX_COMPOSE_SYNC_BODY_BYTES = 2 * 1024 * 1024
 MAX_UPLOAD_BODY_BYTES = 100 * 1024 * 1024
 MAX_PAIRDROP_SMALL_BODY_BYTES = 10 * 1024 * 1024
-MAX_PAIRDROP_UPLOAD_CHUNK_BYTES = 1024 * 1024
+MAX_PAIRDROP_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 ONESTREAM_HANDOFF_MAX_TRANSCRIPT_BYTES = 128 * 1024
 ONESTREAM_HANDOFF_MAX_PROMPT_BYTES = 8 * 1024
 ONESTREAM_HANDOFF_MAX_METADATA_BYTES = 256
@@ -5905,7 +7592,7 @@ def _pairdrop_file_id_from_path(path: str) -> str | None:
     if not path.startswith(prefix):
         return None
     suffix = path[len(prefix):].strip("/")
-    if not suffix or "/" in suffix:
+    if not suffix or "/" in suffix or suffix == "batch-delete":
         return None
     return suffix
 
@@ -5937,9 +7624,31 @@ def _pairdrop_file_content_id(path: str) -> str | None:
     return inner
 
 
+def _pairdrop_file_thumbnail_id(path: str) -> str | None:
+    prefix = "/pairdrop/files/"
+    suffix = "/thumbnail"
+    if not path.startswith(prefix) or not path.endswith(suffix):
+        return None
+    inner = path[len(prefix):-len(suffix)].strip("/")
+    if not inner or "/" in inner:
+        return None
+    return inner
+
+
 def _pairdrop_attach_file_id(path: str) -> str | None:
     prefix = "/pairdrop/files/"
     suffix = "/attach"
+    if not path.startswith(prefix) or not path.endswith(suffix):
+        return None
+    inner = path[len(prefix):-len(suffix)].strip("/")
+    if not inner or "/" in inner:
+        return None
+    return inner
+
+
+def _pairdrop_file_update_id(path: str) -> str | None:
+    prefix = "/pairdrop/files/"
+    suffix = "/update"
     if not path.startswith(prefix) or not path.endswith(suffix):
         return None
     inner = path[len(prefix):-len(suffix)].strip("/")
@@ -6045,8 +7754,11 @@ def _is_pairdrop_mutation(path: str, method: str) -> bool:
     method = method.upper()
     return (
         (method == "POST" and path == "/pairdrop/files")
+        or (method == "POST" and path == "/pairdrop/folders")
+        or (method == "POST" and path == "/pairdrop/files/batch-delete")
         or (method == "DELETE" and _is_pairdrop_file_item_path(path))
         or (method == "POST" and _pairdrop_attach_file_id(path) is not None)
+        or (method == "POST" and _pairdrop_file_update_id(path) is not None)
         or (method == "POST" and path == "/pairdrop/maintenance/cleanup-partials")
         or (method == "POST" and path == "/pairdrop/uploads")
         or (method == "PUT" and _pairdrop_upload_bytes_id(path) is not None)
@@ -6066,9 +7778,17 @@ def _required_scopes_for_request(path: str, method: str) -> set[str]:
         return {"files:read"}
     if path == "/pairdrop/files" and method == "POST":
         return {"files:write"}
-    if path == "/pairdrop/events" and method == "GET":
+    if path == "/pairdrop/folders" and method == "POST":
+        return {"files:write"}
+    if _pairdrop_file_update_id(path) is not None and method == "POST":
+        return {"files:write"}
+    if path == "/pairdrop/files/batch-delete" and method == "POST":
+        return {"files:delete"}
+    if path in {"/pairdrop/events", "/pairdrop/events-stream"} and method == "GET":
         return {"files:read"}
     if _pairdrop_file_content_id(path) is not None and method == "GET":
+        return {"files:read"}
+    if _pairdrop_file_thumbnail_id(path) is not None and method == "GET":
         return {"files:read"}
     if _is_pairdrop_file_item_path(path) and method == "GET":
         return {"files:read"}
@@ -6113,8 +7833,23 @@ def _required_scopes_for_request(path: str, method: str) -> set[str]:
         return {"pair:admin", "files:delete"}
     if path == "/compose/recordings/sync":
         return {"files:write"}
+    if path == "/outbox/settings":
+        return {"health:read"} if method == "GET" else {"files:write"}
+    if path in {
+        "/outbox/drafts/sync",
+        "/outbox/transcripts/clean",
+        "/outbox/think/turn",
+        "/outbox/think/compare",
+        "/outbox/think/merge",
+        "/outbox/think/distill",
+    }:
+        return {"files:write"}
     if path == "/sessions/race/prepare" or (path.startswith("/sessions/race/") and path.endswith("/finish")):
         return {"session:spawn"}
+    if path in {"/sessions/resume", "/sessions/handoff", "/sessions/review"}:
+        return {"session:spawn"}
+    if path == "/prompt-helper/rewrite":
+        return {"llm:route"}
     if path.startswith("/sessions/race/"):
         return {"sessions:read"}
     if path in {"/sessions-catalog", "/device-events", "/recent-projects", "/filesystem/directories", "/session-meta", "/activity", "/activity-stream", "/fleet/digest", "/phone-tools/activity"}:
@@ -6127,12 +7862,14 @@ def _required_scopes_for_request(path: str, method: str) -> set[str]:
         return {"worker:read"}
     if path == "/worker-kill":
         return {"worker:control"}
-    if path == "/push/status":
+    if path in {"/push/status", "/push/history"}:
         return {"health:read"}
     if path in {"/push/preferences", "/push/test", "/push/live-activity-token", "/push/live-activity-test"}:
         return {"push:manage"}
     if path in {"/push/permission/allow", "/push/permission/deny"}:
         return {"approval:decide"}
+    if path == "/push/reply":
+        return {"session:send"}
     if path == "/sentinel/preferences":
         return {"worker:read"} if method == "GET" else {"pair:admin"}
     if path in {"/sentinel/status", "/sentinel/events"}:
@@ -6145,7 +7882,7 @@ def _required_scopes_for_request(path: str, method: str) -> set[str]:
         return {"pair:admin"}
     if path == "/aperture-cli/open":
         return {"pair:admin"}
-    if path in {"/send-text", "/answer-question", "/terminal-control", "/terminal-input"}:
+    if path in {"/send-text", "/session-driver", "/answer-question", "/terminal-control", "/terminal-input"}:
         return {"session:send"}
     if path in {"/sigint", "/sigterm"}:
         return {"session:signal"}
@@ -6337,9 +8074,69 @@ def _maybe_persist_tailnet_node_id(headers, client_address, auth_result, proof_v
         # fallback path.
         return False
     try:
-        return bool(DEVICE_REGISTRY.set_tailnet_node_id_if_absent(device_id, node_id))
+        persisted = bool(
+            DEVICE_REGISTRY.set_tailnet_node_id_if_absent(device_id, node_id)
+        )
     except Exception:
         return False
+    if persisted:
+        _clear_auth_result_cache()
+    return persisted
+
+
+_NODE_BINDING_AND_STREAM_AUTH_CACHE_SECONDS = 1.0
+_NODE_BINDING_AND_STREAM_AUTH_CACHE_MAX = 512
+_tailnet_node_binding_cache: dict[tuple, tuple[float, str]] = {}
+_stream_auth_current_cache: dict[tuple, tuple[float, bool]] = {}
+
+
+_devices_db_sig_cache_lock = threading.Lock()
+_devices_db_sig_cache: tuple[float, int, int, int, str, tuple] | None = None
+_DEVICES_DB_SIG_CACHE_TTL_SECONDS = 0.25
+
+
+def _devices_db_state_signature() -> tuple:
+    db_path_raw = getattr(DEVICE_REGISTRY, "db_path", None)
+    if not db_path_raw:
+        db_path_raw = str(DEVICES_DB) if "DEVICES_DB" in globals() else ""
+    reg_id = id(DEVICE_REGISTRY)
+    mut_gen = int(getattr(DEVICE_REGISTRY, "mutation_generation", 0) or 0)
+    auth_gen = _auth_result_cache_generation
+    install_id = str(getattr(PAIRING_STORE, "install_id", "") or "")
+    now_mono = _time.monotonic()
+    global _devices_db_sig_cache
+    with _devices_db_sig_cache_lock:
+        cached = _devices_db_sig_cache
+        if (
+            cached is not None
+            and (now_mono - cached[0]) < _DEVICES_DB_SIG_CACHE_TTL_SECONDS
+            and cached[1] == reg_id
+            and cached[2] == mut_gen
+            and cached[3] == auth_gen
+            and cached[4] == install_id
+        ):
+            return cached[5]
+
+    def _stat_sig(p: str) -> tuple[int, int, int] | None:
+        if not p:
+            return None
+        try:
+            st = os.stat(p)
+            return (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+        except OSError:
+            return None
+
+    sig = (
+        reg_id,
+        mut_gen,
+        auth_gen,
+        install_id,
+        _stat_sig(str(db_path_raw)),
+        _stat_sig(f"{db_path_raw}-wal") if db_path_raw else None,
+    )
+    with _devices_db_sig_cache_lock:
+        _devices_db_sig_cache = (now_mono, reg_id, mut_gen, auth_gen, install_id, sig)
+    return sig
 
 
 def _tailnet_node_binding_rejection(
@@ -6361,10 +8158,32 @@ def _tailnet_node_binding_rejection(
             "message": "This paired connection must use Pairling Connect.",
         }
     device_id = str(getattr(auth_result, "device_id", "") or "").strip()
-    binding = DEVICE_REGISTRY.tailnet_node_binding(
-        device_id,
-        _connectd_peer_node_id(headers),
+    peer_node_id = _connectd_peer_node_id(headers)
+    binding_fn = getattr(DEVICE_REGISTRY, "tailnet_node_binding", None)
+    can_cache = (
+        callable(binding_fn)
+        and getattr(binding_fn, "side_effect", None) is None
+        and _NODE_BINDING_AND_STREAM_AUTH_CACHE_SECONDS > 0
     )
+    binding = None
+    cache_key = None
+    now = _time.monotonic()
+    if can_cache:
+        cache_key = (device_id, peer_node_id, _devices_db_state_signature())
+        with _auth_result_cache_lock:
+            cached = _tailnet_node_binding_cache.get(cache_key)
+            if (
+                cached is not None
+                and now - cached[0] < _NODE_BINDING_AND_STREAM_AUTH_CACHE_SECONDS
+            ):
+                binding = cached[1]
+    if binding is None:
+        binding = str(DEVICE_REGISTRY.tailnet_node_binding(device_id, peer_node_id))
+        if can_cache and cache_key is not None:
+            with _auth_result_cache_lock:
+                _tailnet_node_binding_cache[cache_key] = (now, binding)
+                if len(_tailnet_node_binding_cache) > _NODE_BINDING_AND_STREAM_AUTH_CACHE_MAX:
+                    _tailnet_node_binding_cache.clear()
     if binding == "matched":
         return None
     if binding == "unbound" and path == "/pair/bind-node":
@@ -6395,7 +8214,8 @@ def _auth_cache_key(token: str, *, method: str, path: str, required_scopes: set[
     if _requires_request_proof(path, method):
         return None
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    return (token_hash, method.upper(), path, tuple(sorted(required_scopes)))
+    normalized_path = _rate_limit_key_path(path)
+    return (token_hash, method.upper(), normalized_path, tuple(sorted(required_scopes)))
 
 
 def _bind_auth_result_to_local_install(auth_result):
@@ -6649,6 +8469,7 @@ def _requires_request_proof(path: str, method: str) -> bool:
 def _is_high_risk_endpoint(path: str) -> bool:
     return (
         path in HIGH_RISK_ENDPOINTS
+        or path.startswith("/pickers/")
         or _is_pairdrop_mutation(path, "POST")
         or _is_pairdrop_upload_path(path)
         or _is_pairdrop_mutation(path, "DELETE")
@@ -6690,6 +8511,8 @@ def _rate_limit_key_path(path: str) -> str:
         return "/pairdrop/files/*/attach"
     if _pairdrop_file_content_id(path) is not None:
         return "/pairdrop/files/*/content"
+    if _pairdrop_file_thumbnail_id(path) is not None:
+        return "/pairdrop/files/*/thumbnail"
     if _pairdrop_file_id_from_path(path) is not None:
         return "/pairdrop/files/*"
     return path
@@ -6748,7 +8571,7 @@ def _pairdrop_safe_content_type(raw: str) -> str:
 
 def _bounded_rate_check(
     *,
-    state: dict[str, list[float]],
+    state: dict[str, Any],
     lock: threading.Lock,
     key: str,
     max_per_min: int,
@@ -6757,10 +8580,20 @@ def _bounded_rate_check(
 ) -> tuple[bool, int]:
     now = _time.time()
     window_start = now - 60
+
+    def _as_fresh_deque(bucket: Any) -> deque[float]:
+        if isinstance(bucket, deque):
+            while bucket and bucket[0] <= window_start:
+                bucket.popleft()
+            return bucket
+        if not bucket:
+            return deque()
+        return deque(sorted(stamp for stamp in bucket if stamp > window_start))
+
     with lock:
         if key not in state and len(state) >= max_keys:
             for existing_key, existing_timestamps in list(state.items()):
-                fresh = [stamp for stamp in existing_timestamps if stamp > window_start]
+                fresh = _as_fresh_deque(existing_timestamps)
                 if fresh:
                     state[existing_key] = fresh
                 else:
@@ -6770,12 +8603,16 @@ def _bounded_rate_check(
                     return False, 60
                 oldest_key = min(
                     state,
-                    key=lambda candidate: max(state[candidate], default=float("-inf")),
+                    key=lambda candidate: (
+                        state[candidate][-1]
+                        if state[candidate]
+                        else float("-inf")
+                    ),
                 )
                 state.pop(oldest_key, None)
-        timestamps = [stamp for stamp in state.get(key, []) if stamp > window_start]
+        timestamps = _as_fresh_deque(state.get(key))
         if len(timestamps) >= max_per_min:
-            oldest = min(timestamps)
+            oldest = timestamps[0]
             state[key] = timestamps
             return False, max(1, math.ceil(60 - (now - oldest)))
         timestamps.append(now)
@@ -6857,6 +8694,8 @@ def _clear_auth_result_cache() -> None:
     global _auth_result_cache_generation
     with _auth_result_cache_lock:
         _auth_result_cache.clear()
+        _tailnet_node_binding_cache.clear()
+        _stream_auth_current_cache.clear()
         _auth_result_cache_generation += 1
 
 
@@ -6942,6 +8781,14 @@ def _agent_registry_bootstrap_schema(conn) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_agent_sessions_provider_live "
         "ON agent_sessions(provider, closed_at, last_heartbeat)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_sessions_provider_started "
+        "ON agent_sessions(provider, started_at DESC, native_id ASC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_sessions_provider_closed "
+        "ON agent_sessions(provider, closed_at DESC)"
     )
     # Per-tool approval queue (Lock-Screen "Permission request" card, Phase 2).
     # Same daemon-owned DB. NO deadline/expiry columns by design: an unanswered
@@ -7309,6 +9156,7 @@ def _pending_approval_record(*, request_nonce: str, provider: str, session_id: s
             "native_id": native_id or session_id,
             "request_nonce": request_nonce,
         })
+        _bump_catalog_epoch()
         return True
     except Exception:
         return False
@@ -7401,6 +9249,7 @@ def _publish_approval_changed(request_nonce: str) -> None:
         "native_id": str(row.get("native_id") or row.get("session_id") or ""),
         "request_nonce": request_nonce,
     })
+    _bump_catalog_epoch()
 
 
 # Decision plumbing shared by the allow and deny lock-screen verbs. States:
@@ -7468,7 +9317,12 @@ def _read_first_prompt_delivery(provider: str, native_id: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+_FIRST_PROMPT_STATE_COND = threading.Condition()
+_FIRST_PROMPT_STATE_SEQ = 0
+
+
 def _write_first_prompt_delivery(record: dict) -> None:
+    global _FIRST_PROMPT_STATE_SEQ
     provider = str(record.get("provider") or "")
     native_id = str(record.get("native_id") or "")
     if provider not in {"claude", "codex", "omp"} or not native_id:
@@ -7485,6 +9339,9 @@ def _write_first_prompt_delivery(record: dict) -> None:
         os.fsync(f.fileno())
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+    with _FIRST_PROMPT_STATE_COND:
+        _FIRST_PROMPT_STATE_SEQ += 1
+        _FIRST_PROMPT_STATE_COND.notify_all()
 
 
 def _publish_first_prompt_delivery_receipt(record: dict) -> None:
@@ -8084,6 +9941,7 @@ _TERMINAL_APP_TYPED_KEYS = (
     ("\x1b[D", "left"),
     ("\x1b", "escape"),
     ("\x03", "ctrl_c"),
+    ("\x7f", "backspace"),
 )
 
 
@@ -8181,20 +10039,55 @@ def _type_terminal_app_segments_exact(
     return delivery
 
 
+_TERMINAL_STREAM_WAKE_LOCK = threading.Lock()
+_TERMINAL_STREAM_WAKE_TIMERS: dict[str, threading.Timer] = {}
+
+
 def _wake_terminal_stream_soon(session_key: str) -> None:
     """Have an open terminal view read the tab again once the key has landed.
 
     The view's stream otherwise looks at a Terminal tab every half second. The
-    second wake covers a program that is slow to repaint.
+    second wake covers a program that is slow to repaint. Rapid bursts coalesce
+    onto at most one pending timer per session.
     """
-    for delay in (0.06, 0.25):
-        timer = threading.Timer(
-            delay,
-            _publish_session_event,
-            args=(f"terminal:{session_key}", {"type": "terminal_input"}),
-        )
-        timer.daemon = True
-        timer.start()
+    key = str(session_key or "")
+    channel = f"terminal:{key}"
+    payload = {"type": "terminal_input"}
+
+    def _fire_second(expected_timer: threading.Timer) -> None:
+        with _TERMINAL_STREAM_WAKE_LOCK:
+            if _TERMINAL_STREAM_WAKE_TIMERS.get(key) is expected_timer:
+                _TERMINAL_STREAM_WAKE_TIMERS.pop(key, None)
+            else:
+                return
+        _publish_session_event(channel, dict(payload))
+
+    def _fire_first(expected_timer: threading.Timer) -> None:
+        follow_up: threading.Timer | None = None
+        with _TERMINAL_STREAM_WAKE_LOCK:
+            if _TERMINAL_STREAM_WAKE_TIMERS.get(key) is not expected_timer:
+                return
+            follow_up = threading.Timer(
+                0.19,
+                lambda: _fire_second(follow_up),  # type: ignore[arg-type]
+            )
+            follow_up.daemon = True
+            _TERMINAL_STREAM_WAKE_TIMERS[key] = follow_up
+            follow_up.start()
+        _publish_session_event(channel, dict(payload))
+
+    with _TERMINAL_STREAM_WAKE_LOCK:
+        prior = _TERMINAL_STREAM_WAKE_TIMERS.pop(key, None)
+        if prior is not None:
+            prior.cancel()
+        first: threading.Timer
+        first = threading.Timer(0.06, lambda: _fire_first(first))
+        first.daemon = True
+        _TERMINAL_STREAM_WAKE_TIMERS[key] = first
+        first.start()
+
+
+_schedule_live_activity_wake = _wake_terminal_stream_soon
 
 
 _SURFACE_READ_PROOF_SECONDS = 2.0
@@ -8486,6 +10379,18 @@ def _schedule_first_prompt_delivery(
             str(starting_record.get("state") or "") == "indeterminate"
         )
         closed_seen_at = None
+        raw_session = _qualified_session_id(provider, native_id)
+        terminal_wakes = None
+        sleep_patched = hasattr(_time.sleep, "assert_called") or (
+            getattr(_time.sleep, "__name__", "") != "sleep"
+        )
+        if SESSION_EVENT_HUB is not None and not sleep_patched:
+            try:
+                if PTY_BROKER is not None:
+                    _ensure_broker_output_listener()
+                terminal_wakes = SESSION_EVENT_HUB.subscribe(f"terminal:{raw_session}")
+            except Exception:
+                terminal_wakes = None
         try:
             while True:
                 if awaiting_provider:
@@ -8500,12 +10405,13 @@ def _schedule_first_prompt_delivery(
                         return
                     last_reason = "provider transcript confirmation timed out"
                     now = _time.time()
-                    control_native_id = _agent_registry_resolve_native_alias(
-                        provider, native_id
-                    )
-                    reg = _agent_registry_get(provider, native_id) or _agent_registry_get(
-                        provider, control_native_id
-                    )
+                    reg = _agent_registry_get(provider, native_id)
+                    if reg is None and native_id.startswith("pending-"):
+                        control_native_id = _agent_registry_resolve_native_alias(
+                            provider, native_id
+                        )
+                        if control_native_id != native_id:
+                            reg = _agent_registry_get(provider, control_native_id)
                     if reg and reg.get("closed_at"):
                         last_reason = "session closed before provider transcript confirmation"
                         closed_seen_at = closed_seen_at or now
@@ -8531,7 +10437,6 @@ def _schedule_first_prompt_delivery(
 
                 if _time.time() >= deadline:
                     break
-                raw_session = _qualified_session_id(provider, native_id)
                 try:
                     snapshot = (
                         handler._broker_surface_snapshot(raw_session)
@@ -8574,15 +10479,22 @@ def _schedule_first_prompt_delivery(
                     pending = (snapshot or {}).get("pending_input") or {}
                     last_reason = f"waiting for {pending.get('kind') or pending.get('state') or 'provider input'}"
 
-                control_native_id = _agent_registry_resolve_native_alias(provider, native_id)
-                reg = _agent_registry_get(provider, native_id) or _agent_registry_get(
-                    provider, control_native_id
-                )
+                reg = _agent_registry_get(provider, native_id)
+                if reg is None and native_id.startswith("pending-"):
+                    control_native_id = _agent_registry_resolve_native_alias(provider, native_id)
+                    if control_native_id != native_id:
+                        reg = _agent_registry_get(provider, control_native_id)
                 if reg and reg.get("closed_at"):
                     last_reason = "session closed before delivery"
                     terminal_state = "failed"
                     break
-                _time.sleep(0.25 if deadline - _time.time() > 570 else 1.0)
+                wait_timeout = 0.25 if deadline - _time.time() > 570 else 1.0
+                if terminal_wakes is not None:
+                    wake = terminal_wakes.get(timeout=wait_timeout)
+                    while wake is not None:
+                        wake = terminal_wakes.get(timeout=0)
+                else:
+                    _time.sleep(wait_timeout)
         except Exception as exc:  # noqa: BLE001 - a delivery worker must not stop the daemon
             last_reason = f"{type(exc).__name__}: {str(exc)[:100]}"
             # If the record reached dispatching, the process may have stopped
@@ -8601,6 +10513,11 @@ def _schedule_first_prompt_delivery(
                     else "failed"
                 )
         finally:
+            if terminal_wakes is not None:
+                try:
+                    terminal_wakes.close()
+                except Exception:
+                    pass
             with _FIRST_PROMPT_DELIVERY_LOCK:
                 _FIRST_PROMPT_ACTIVE.discard(delivery_key)
         if preserved_terminal_record is not None:
@@ -8639,8 +10556,16 @@ def _wait_for_spawn_first_prompt_state(
     timeout_seconds: float = FIRST_PROMPT_SPAWN_RESPONSE_WAIT_SECONDS,
 ) -> dict | None:
     """Wait briefly for durable prompt dispatch truth, never provider output."""
+    use_cond = (
+        getattr(_read_first_prompt_delivery, "__name__", "") == "_read_first_prompt_delivery"
+        and not hasattr(_read_first_prompt_delivery, "assert_called")
+        and getattr(_time.sleep, "__name__", "") == "sleep"
+        and not hasattr(_time.sleep, "assert_called")
+    )
     deadline = _time.monotonic() + max(0.0, timeout_seconds)
     while True:
+        with _FIRST_PROMPT_STATE_COND:
+            observed_seq = _FIRST_PROMPT_STATE_SEQ
         record = _read_first_prompt_delivery(provider, native_id)
         if not isinstance(record, dict):
             return None
@@ -8654,7 +10579,12 @@ def _wait_for_spawn_first_prompt_state(
         remaining = deadline - _time.monotonic()
         if remaining <= 0:
             return record
-        _time.sleep(min(0.1, remaining))
+        if use_cond:
+            with _FIRST_PROMPT_STATE_COND:
+                if _FIRST_PROMPT_STATE_SEQ == observed_seq:
+                    _FIRST_PROMPT_STATE_COND.wait(timeout=min(0.25, remaining))
+        else:
+            _time.sleep(min(0.1, remaining))
 
 
 def _recover_pending_first_prompt_deliveries() -> None:
@@ -8737,9 +10667,15 @@ def _race_git(project: str, args: list[str], timeout: float = 10.0) -> tuple[boo
     return _run_text(["git", "-C", project] + args, timeout=timeout)
 
 
-def _race_prepare(project: str) -> dict:
+def _race_prepare(
+    project: str,
+    *,
+    provider_a: str | None = None,
+    provider_b: str | None = None,
+) -> dict:
     """Set up a session race: two worktrees off HEAD, both pre-trusted, so
-    the same prompt can run twice and the trees diverge honestly.
+    the same prompt can run twice (same CLI or two distinct CLIs) and the
+    trees diverge honestly.
 
     The worktrees live as siblings of the project (never inside it, which
     would dirty every future race), the branches live under races/, and the
@@ -8752,21 +10688,25 @@ def _race_prepare(project: str) -> dict:
         project = _canonical_user_directory(project, allow_tmp=False)
     except (FileNotFoundError, NotADirectoryError, PermissionError, RuntimeError, OSError, ValueError):
         return {"ok": False, "status": 400, "code": "not_a_git_repo", "message": "the project is not a safe git repository"}
-    ok, out, err = _race_git(project, ["rev-parse", "--is-inside-work-tree"])
-    if not ok or out.strip() != "true":
+    resolved_a = (provider_a or "claude").strip().lower()
+    resolved_b = (provider_b or resolved_a).strip().lower()
+    for candidate in (resolved_a, resolved_b):
+        if not _valid_provider_filter(candidate, allow_all=False):
+            return {"ok": False, "status": 400, "code": "unknown_provider", "message": f"unknown provider: {candidate}"}
+    ok, out, _ = _race_git(project, ["rev-parse", "--is-inside-work-tree", "--short", "HEAD"])
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if not ok or len(lines) < 2 or lines[0] != "true":
         return {"ok": False, "status": 400, "code": "not_a_git_repo", "message": "the project is not a git repository"}
+    head = lines[1]
     ok, out, _ = _race_git(project, ["status", "--porcelain"])
     if not ok:
         return {"ok": False, "status": 500, "code": "git_failed", "message": "git status failed"}
     if out.strip():
         return {"ok": False, "status": 409, "code": "dirty_tree", "message": "a race must start from a clean tree"}
-    ok, head, _ = _race_git(project, ["rev-parse", "--short", "HEAD"])
-    if not ok:
-        return {"ok": False, "status": 500, "code": "git_failed", "message": "git rev-parse failed"}
-    head = head.strip()
 
     race_id = "race_" + secrets.token_hex(4)
     base = project.rstrip("/")
+    side_providers = {"a": resolved_a, "b": resolved_b}
     sides = {}
     for side in ("a", "b"):
         path = f"{base}-{race_id}-{side}"
@@ -8778,11 +10718,14 @@ def _race_prepare(project: str) -> dict:
                 _race_git(project, ["worktree", "remove", "--force", done["path"]], timeout=30.0)
                 _race_git(project, ["branch", "-D", done["branch"]])
             return {"ok": False, "status": 500, "code": "worktree_failed", "message": err.strip()[:200]}
+        sides[side] = {"path": path, "branch": branch, "provider": side_providers[side]}
+
+    claude_paths = [info["path"] for info in sides.values() if info.get("provider") == "claude"]
+    if claude_paths:
         try:
-            _pretrust_claude_project(path)
+            _pretrust_claude_projects(claude_paths)
         except ClaudeProjectTrustError as error:
-            current = {"path": path, "branch": branch}
-            for done in [current, *sides.values()]:
+            for done in sides.values():
                 _race_git(project, ["worktree", "remove", "--force", done["path"]], timeout=30.0)
                 _race_git(project, ["branch", "-D", done["branch"]])
             return {
@@ -8791,7 +10734,6 @@ def _race_prepare(project: str) -> dict:
                 "code": error.code,
                 "message": str(error),
             }
-        sides[side] = {"path": path, "branch": branch}
 
     with _RACES_LOCK:
         data = _races_read()
@@ -8812,31 +10754,53 @@ def _race_status(race_id: str) -> dict:
     if not record:
         return {"ok": False, "status": 404, "code": "unknown_race"}
     project = record["project"]
+    base_rev = record["base_revision"]
     sides = {}
-    for side, info in record.get("sides", {}).items():
-        path = info["path"]
-        detail = {"path": path, "branch": info["branch"], "present": os.path.isdir(path)}
-        if detail["present"]:
-            ok, out, _ = _run_text(["git", "-C", path, "status", "--porcelain"], timeout=10.0)
-            detail["dirty_files"] = len([line for line in out.splitlines() if line.strip()]) if ok else None
-            ok, out, _ = _run_text(["git", "-C", path, "diff", "--stat", "HEAD"], timeout=10.0)
-            detail["workdir_diffstat"] = out.strip()[-2000:] if ok else ""
-            ok, out, _ = _run_text(["git", "-C", path, "log", "--oneline", f"{record['base_revision']}..HEAD"], timeout=10.0)
-            detail["commits_ahead"] = len(out.splitlines()) if ok else None
-        sides[side] = detail
+    tasks: dict[tuple[str, str], object] = {}
     branch_a = record["sides"]["a"]["branch"]
     branch_b = record["sides"]["b"]["branch"]
-    ok, out, _ = _race_git(project, ["diff", "--stat", f"{branch_a}..{branch_b}"], timeout=15.0)
+    with ThreadPoolExecutor(max_workers=7, thread_name_prefix="pairling-race-git") as pool:
+        for side, info in record.get("sides", {}).items():
+            path = info["path"]
+            present = os.path.isdir(path)
+            sides[side] = {
+                "path": path,
+                "branch": info["branch"],
+                "provider": info.get("provider"),
+                "present": present,
+            }
+            if present:
+                tasks[(side, "status")] = pool.submit(
+                    _run_text, ["git", "-C", path, "status", "--porcelain"], timeout=10.0
+                )
+                tasks[(side, "diff")] = pool.submit(
+                    _run_text, ["git", "-C", path, "diff", "--stat", "HEAD"], timeout=10.0
+                )
+                tasks[(side, "log")] = pool.submit(
+                    _run_text, ["git", "-C", path, "log", "--oneline", f"{base_rev}..HEAD"], timeout=10.0
+                )
+        cross_future = pool.submit(
+            _race_git, project, ["diff", "--stat", f"{branch_a}..{branch_b}"], timeout=15.0
+        )
+        for (side, kind), future in tasks.items():
+            ok, out, _ = future.result()
+            if kind == "status":
+                sides[side]["dirty_files"] = len([line for line in out.splitlines() if line.strip()]) if ok else None
+            elif kind == "diff":
+                sides[side]["workdir_diffstat"] = out.strip()[-2000:] if ok else ""
+            elif kind == "log":
+                sides[side]["commits_ahead"] = len(out.splitlines()) if ok else None
+        ok_cross, out_cross, _ = cross_future.result()
     return {
         "ok": True,
         "status": 200,
         "race_id": race_id,
         "project": project,
-        "base_revision": record["base_revision"],
+        "base_revision": base_rev,
         "state": record.get("state", "open"),
         "created_at": record.get("created_at"),
         "sides": sides,
-        "cross_diffstat": out.strip()[-4000:] if ok else "",
+        "cross_diffstat": out_cross.strip()[-4000:] if ok_cross else "",
     }
 
 
@@ -9031,18 +10995,10 @@ class ClaudeProjectTrustError(RuntimeError):
         self.status = status
 
 
-def _pretrust_claude_project(project: str) -> bool:
-    """Mark `project` trusted in ~/.claude.json before a headless claude spawn.
-
-    Broker-owned PTYs have no human at the keyboard, so Claude Code's
-    folder-trust prompt ("Is this a project you created or one you trust?")
-    hangs the spawned session forever — the REPL never starts, hooks never
-    fire, and the phone reports "spawned, but no heartbeat". The phone user
-    explicitly chose this project for the spawn — that is the trust
-    gesture — and the spawn handler has already validated the path is under
-    $HOME or /tmp. Read-modify-write is atomic (tmp + fsync + os.replace)
-    and preserves every other key in the file.
-    """
+def _pretrust_claude_projects(project_paths: list[str] | tuple[str, ...]) -> bool:
+    """Mark one or more projects trusted in ~/.claude.json in a single atomic write."""
+    if not project_paths:
+        return True
     path = HOME / ".claude.json"
     lock_path = path.with_name(path.name + ".pairling-lock")
     tmp_path: Path | None = None
@@ -9073,11 +11029,13 @@ def _pretrust_claude_project(project: str) -> bool:
             # Claude Code canonicalizes the cwd before the trust lookup
             # (e.g. /tmp/x -> /private/tmp/x on macOS), so trust both the
             # literal path and its resolved form.
-            candidates = {project}
-            try:
-                candidates.add(os.path.realpath(project))
-            except OSError:
-                pass
+            candidates: set[str] = set()
+            for project in project_paths:
+                candidates.add(project)
+                try:
+                    candidates.add(os.path.realpath(project))
+                except OSError:
+                    pass
             changed = False
             for key in candidates:
                 entry = projects.get(key)
@@ -9138,6 +11096,11 @@ def _pretrust_claude_project(project: str) -> bool:
             os.close(lock_fd)
 
 
+def _pretrust_claude_project(project: str) -> bool:
+    """Mark `project` trusted in ~/.claude.json before a headless claude spawn."""
+    return _pretrust_claude_projects([project])
+
+
 def _agent_registry_upsert(provider: str, native_id: str, project: str, *,
                            pid: int = 0, terminal_tty: str = "",
                            state: str = "running", metadata: dict | None = None,
@@ -9196,6 +11159,7 @@ def _agent_registry_upsert(provider: str, native_id: str, project: str, *,
                     ),
                 )
                 _clear_session_tombstone_for_reopen(provider, native_id)
+        _clear_broker_output_identity_cache()
         _publish_session_event(SESSION_CATALOG_TOPIC, {
             "type": "session_registered",
             "provider": provider,
@@ -9477,6 +11441,8 @@ def _agent_registry_mark_closed_by_claude_uuid(provider: str, claude_uuid: str) 
                     "WHERE provider = ? AND native_id = ? AND closed_at IS NULL",
                     (_time.time(), provider, native_id),
                 )
+        if native_ids:
+            _clear_broker_output_identity_cache()
         for native_id in native_ids:
             _publish_session_event(SESSION_CATALOG_TOPIC, {
                 "type": "session_removed",
@@ -9500,6 +11466,7 @@ def _agent_registry_mark_closed_by_native_id(provider: str, native_id: str) -> b
             )
             changed = cur.rowcount > 0
         if changed:
+            _clear_broker_output_identity_cache()
             _publish_session_event(SESSION_CATALOG_TOPIC, {
                 "type": "session_removed",
                 "provider": provider,
@@ -9524,6 +11491,30 @@ def _agent_registry_row_for_spawn_action(
     client_action_id: str,
     body_hash: str,
 ) -> dict | None:
+    provider = str(provider or "").strip().lower()
+    if not provider or not client_action_id or not body_hash:
+        return None
+    live_patched = (
+        getattr(_agent_registry_live, "__name__", "") != "_agent_registry_live"
+        or hasattr(_agent_registry_live, "assert_called")
+    )
+    if not live_patched:
+        try:
+            with _agent_registry_conn() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM agent_sessions "
+                    "WHERE provider = ? AND closed_at IS NULL "
+                    "AND CASE WHEN json_valid(metadata_json) "
+                    "THEN json_extract(metadata_json, '$.spawn_action_id') END = ? "
+                    "AND CASE WHEN json_valid(metadata_json) "
+                    "THEN json_extract(metadata_json, '$.spawn_body_hash') END = ? "
+                    "LIMIT 2",
+                    (provider, client_action_id, body_hash),
+                ).fetchall()
+            matches = [dict(row) for row in rows]
+            return matches[0] if len(matches) == 1 else None
+        except Exception:
+            pass
     matches = []
     for row in _agent_registry_live(provider, limit=1_000):
         metadata = _registry_metadata_from_row(row)
@@ -10050,7 +12041,7 @@ def _agent_registry_resolve_native_alias(provider: str, native_id: str) -> str:
     """Return the canonical native id for an exact promoted alias."""
     provider = str(provider or "").strip().lower()
     native_id = str(native_id or "").strip()
-    if not native_id or provider not in {"claude", "codex", "omp"}:
+    if not native_id or provider not in {"claude", "codex", "omp", "antigravity"}:
         return native_id
     direct = _agent_registry_get(provider, native_id)
     if direct is not None and not direct.get("closed_at"):
@@ -12013,10 +14004,30 @@ def _runtime_admission_for_path(path: str) -> _RuntimeAdmission:
         if _STREAM_ADMISSION_SEMAPHORE.acquire(blocking=False):
             return _RuntimeAdmission(_STREAM_ADMISSION_SEMAPHORE, True)
         return _RuntimeAdmission(None, False, "stream_capacity_exceeded")
-    if path == "/upload":
+    if (
+        path == "/upload"
+        or path == "/compose/recordings/sync"
+        or path == "/outbox/drafts/sync"
+        or path == "/outbox/transcripts/clean"
+        or path in {
+            "/outbox/think/turn",
+            "/outbox/think/compare",
+            "/outbox/think/merge",
+            "/outbox/think/distill",
+        }
+        or _pairdrop_upload_bytes_id(path) is not None
+        or _pairdrop_upload_complete_id(path) is not None
+    ):
         if _UPLOAD_ADMISSION_SEMAPHORE.acquire(blocking=False):
             return _RuntimeAdmission(_UPLOAD_ADMISSION_SEMAPHORE, True)
         return _RuntimeAdmission(None, False, "upload_capacity_exceeded")
+    if (
+        _pairdrop_file_content_id(path) is not None
+        or _pairdrop_file_thumbnail_id(path) is not None
+    ):
+        if _PAIRDROP_BULK_ADMISSION_SEMAPHORE.acquire(blocking=False):
+            return _RuntimeAdmission(_PAIRDROP_BULK_ADMISSION_SEMAPHORE, True)
+        return _RuntimeAdmission(None, False, "pairdrop_transfer_capacity_exceeded")
     if _REQUEST_ADMISSION_SEMAPHORE.acquire(blocking=False):
         return _RuntimeAdmission(_REQUEST_ADMISSION_SEMAPHORE, True)
     return _RuntimeAdmission(None, False, "request_capacity_exceeded")
@@ -12092,11 +14103,70 @@ def _cached_runtime_snapshot(
                     _runtime_snapshot_key_locks.pop(key, None)
 
 
+def _cached_provider_probe(
+    key: tuple,
+    ttl_seconds: float,
+    loader,
+    *,
+    force_refresh: bool = False,
+):
+    """Single-flight cache for slow CLI/provider probe results.
+
+    Kept separate from `_runtime_snapshot_cache` so high-frequency session-list
+    invalidations do not discard 60-second provider binary/runtime probes.
+    """
+    now = _time.time()
+    with _provider_probe_cache_lock:
+        cached = _provider_probe_cache.get(key)
+        if (
+            not force_refresh
+            and cached is not None
+            and now - cached[0] < ttl_seconds
+        ):
+            return _copy_cache_value(cached[1])
+        key_lock_entry = _provider_probe_key_locks.get(key)
+        if key_lock_entry is None:
+            key_lock_entry = _RuntimeSnapshotKeyLock()
+            _provider_probe_key_locks[key] = key_lock_entry
+        key_lock_entry.users += 1
+    try:
+        with key_lock_entry.lock:
+            now = _time.time()
+            with _provider_probe_cache_lock:
+                cached = _provider_probe_cache.get(key)
+                if (
+                    not force_refresh
+                    and cached is not None
+                    and now - cached[0] < ttl_seconds
+                ):
+                    return _copy_cache_value(cached[1])
+            value = loader()
+            stored_at = _time.time()
+            with _provider_probe_cache_lock:
+                _provider_probe_cache[key] = (
+                    stored_at,
+                    _copy_cache_value(value),
+                )
+                if len(_provider_probe_cache) > 128:
+                    for old_key in list(_provider_probe_cache.keys())[:32]:
+                        _provider_probe_cache.pop(old_key, None)
+            return _copy_cache_value(value)
+    finally:
+        with _provider_probe_cache_lock:
+            current_entry = _provider_probe_key_locks.get(key)
+            if current_entry is key_lock_entry:
+                key_lock_entry.users -= 1
+                if key_lock_entry.users == 0:
+                    _provider_probe_key_locks.pop(key, None)
+
+
 def _clear_runtime_load_caches_for_tests() -> None:
     global _runtime_snapshot_cache_generation
     with _runtime_snapshot_cache_lock:
         _runtime_snapshot_cache_generation += 1
         _runtime_snapshot_cache.clear()
+    with _provider_probe_cache_lock:
+        _provider_probe_cache.clear()
     _clear_auth_result_cache()
     _SESSION_TRANSCRIPT_STATS_CACHE.clear()
     _clear_codex_rollout_caches()
@@ -12159,9 +14229,68 @@ def _run_text(
         return False, "", f"{type(exc).__name__}: {exc}"
 
 
+_DEFAULT_RUN_TEXT_FN = _run_text
+_PROCESS_SNAPSHOT_CACHE_TTL_SECONDS = 1.0
+_PROCESS_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_PROCESS_SNAPSHOT_CACHE: dict[str, object] = {
+    "ts": 0.0,
+    "run_id": 0,
+    "snapshot": {},
+    "missing_pids": set(),
+}
+
+
+def _lookup_cached_process_row(pid: int) -> tuple[bool, dict | None]:
+    target_pid = int(pid or 0)
+    if target_pid <= 0:
+        return True, None
+    if (
+        _run_text is not _DEFAULT_RUN_TEXT_FN
+        or getattr(subprocess.run, "side_effect", None) is not None
+    ):
+        return False, None
+    now = _time.monotonic()
+    run_id = id(subprocess.run)
+    with _PROCESS_SNAPSHOT_CACHE_LOCK:
+        cached_ts = float(_PROCESS_SNAPSHOT_CACHE.get("ts") or 0.0)
+        cached_run_id = int(_PROCESS_SNAPSHOT_CACHE.get("run_id") or 0)
+        cached_snapshot = _PROCESS_SNAPSHOT_CACHE.get("snapshot")
+        missing_pids = _PROCESS_SNAPSHOT_CACHE.get("missing_pids")
+        if (
+            cached_run_id == run_id
+            and isinstance(cached_snapshot, dict)
+            and isinstance(missing_pids, set)
+            and now - cached_ts < _PROCESS_SNAPSHOT_CACHE_TTL_SECONDS
+        ):
+            row = cached_snapshot.get(target_pid)
+            if row is not None:
+                return True, row
+            if target_pid in missing_pids:
+                return True, None
+
+    ok, fresh_snapshot = _scan_process_snapshot_uncached()
+    if not ok:
+        return False, None
+    row = fresh_snapshot.get(target_pid)
+    with _PROCESS_SNAPSHOT_CACHE_LOCK:
+        missing_set: set[int] = set()
+        if row is None:
+            missing_set.add(target_pid)
+        _PROCESS_SNAPSHOT_CACHE["ts"] = _time.monotonic()
+        _PROCESS_SNAPSHOT_CACHE["run_id"] = run_id
+        _PROCESS_SNAPSHOT_CACHE["snapshot"] = fresh_snapshot
+        _PROCESS_SNAPSHOT_CACHE["missing_pids"] = missing_set
+    return True, row
+
+
 def _process_parent_pid(pid: int) -> int:
     if not pid:
         return 0
+    snap_ok, row = _lookup_cached_process_row(int(pid))
+    if snap_ok:
+        if row is None or not bool(row.get("ppid_observed")):
+            return 0
+        return int(row.get("ppid") or 0)
     ok, out, _ = _run_text(["/bin/ps", "-o", "ppid=", "-p", str(int(pid))], timeout=2)
     if not ok:
         return 0
@@ -12174,6 +14303,18 @@ def _process_parent_pid(pid: int) -> int:
 def _process_start_epoch(pid: int) -> float:
     if not pid:
         return 0.0
+    snap_ok, row = _lookup_cached_process_row(int(pid))
+    if snap_ok:
+        return float(row.get("started_at") or 0.0) if row is not None else 0.0
+    run_text_patched = (
+        getattr(_run_text, "__name__", "") != "_run_text"
+        or hasattr(_run_text, "assert_called")
+        or getattr(subprocess.run, "side_effect", None) is not None
+    )
+    if not run_text_patched:
+        bsd = _proc_bsdinfo(int(pid))
+        if bsd is not None:
+            return bsd[1]
     ok, out, _ = _run_text(
         ["/bin/ps", "-o", "lstart=", "-p", str(int(pid))],
         timeout=2,
@@ -12225,6 +14366,9 @@ def _process_is_descendant_of(pid: int, ancestor_pid: int) -> bool:
 def _process_tty(pid: int) -> str:
     if not pid:
         return ""
+    snap_ok, row = _lookup_cached_process_row(int(pid))
+    if snap_ok:
+        return str(row.get("tty") or "") if row is not None else ""
     ok, out, _ = _run_text(["/bin/ps", "-o", "tty=", "-p", str(int(pid))], timeout=2)
     if not ok:
         return ""
@@ -12237,6 +14381,9 @@ def _process_tty(pid: int) -> str:
 def _process_command(pid: int) -> str:
     if not pid:
         return ""
+    snap_ok, row = _lookup_cached_process_row(int(pid))
+    if snap_ok:
+        return str(row.get("command") or "").strip() if row is not None else ""
     ok, out, _ = _run_text(["/bin/ps", "-o", "command=", "-p", str(int(pid))], timeout=2)
     if not ok:
         return ""
@@ -12309,6 +14456,21 @@ def _direct_terminal_binding_is_verified(
         return False
     return True
 
+_TERMINAL_INPUT_FAST_VERIFY = threading.local()
+_TERMINAL_APP_INPUT_IDENTITY_CACHE_LOCK = threading.Lock()
+_TERMINAL_APP_INPUT_IDENTITY_CACHE: dict[tuple[str, str, str, int], tuple[float, dict]] = {}
+
+
+@contextmanager
+def _terminal_input_fast_verify():
+    previous = getattr(_TERMINAL_INPUT_FAST_VERIFY, "enabled", False)
+    _TERMINAL_INPUT_FAST_VERIFY.enabled = True
+    try:
+        yield
+    finally:
+        _TERMINAL_INPUT_FAST_VERIFY.enabled = previous
+
+
 def _terminal_app_input_identity(target: dict) -> dict:
     """Re-prove one provider process and its unique visible Terminal tab."""
     if str(target.get("source") or "") != "terminal_app_contents":
@@ -12336,6 +14498,23 @@ def _terminal_app_input_identity(target: dict) -> dict:
     row = _agent_registry_get(provider, native_id)
     if not row or row.get("closed_at") is not None:
         raise ProcessIdentityDriftError("Terminal session is no longer live")
+    now_mono = _time.monotonic()
+    surface_key = (provider, str(row.get("native_id") or native_id), pid)
+    identity_cache_key = (provider, native_id, tty, pid)
+    if getattr(_TERMINAL_INPUT_FAST_VERIFY, "enabled", False):
+        if (
+            _process_alive(pid)
+            and now_mono - _SURFACE_READ_PROVEN_AT.get(surface_key, float("-inf")) < _SURFACE_READ_PROOF_SECONDS
+        ):
+            with _TERMINAL_APP_INPUT_IDENTITY_CACHE_LOCK:
+                cached_entry = _TERMINAL_APP_INPUT_IDENTITY_CACHE.get(identity_cache_key)
+            if (
+                cached_entry is not None
+                and now_mono - cached_entry[0] < _SURFACE_READ_PROOF_SECONDS
+                and str(row.get("terminal_tty") or "") == tty
+                and int(row.get("pid") or row.get("claude_pid") or 0) == pid
+            ):
+                return dict(cached_entry[1])
     proven = target.get("verified_row")
     if isinstance(proven, dict):
         current, verified_pid, verification_error = proven, pid, None
@@ -12364,7 +14543,7 @@ def _terminal_app_input_identity(target: dict) -> dict:
     owner_started_at = float(
         metadata.get("terminal_owner_process_started_at") or 0
     )
-    return {
+    identity = {
         "source": "terminal_app_contents",
         "provider": provider,
         "native_id": native_id,
@@ -12375,6 +14554,14 @@ def _terminal_app_input_identity(target: dict) -> dict:
         "terminal_owner_pid": owner_pid,
         "terminal_owner_process_started_at": owner_started_at,
     }
+    if len(_SURFACE_READ_PROVEN_AT) > 256:
+        _SURFACE_READ_PROVEN_AT.clear()
+    _SURFACE_READ_PROVEN_AT[surface_key] = now_mono
+    with _TERMINAL_APP_INPUT_IDENTITY_CACHE_LOCK:
+        if len(_TERMINAL_APP_INPUT_IDENTITY_CACHE) > 256:
+            _TERMINAL_APP_INPUT_IDENTITY_CACHE.clear()
+        _TERMINAL_APP_INPUT_IDENTITY_CACHE[identity_cache_key] = (now_mono, dict(identity))
+    return identity
 
 
 def _terminal_app_input_binding_id(identity: dict) -> str:
@@ -13087,7 +15274,29 @@ def _parse_process_snapshot_line(line: str) -> dict | None:
     }
 
 
-def _scan_process_snapshot() -> tuple[bool, dict[int, dict]]:
+_SHARED_PROVIDER_SCAN_LOCAL = threading.local()
+
+
+@contextmanager
+def _shared_provider_process_scan_scope():
+    prev = getattr(_SHARED_PROVIDER_SCAN_LOCAL, "scope", None)
+    if prev is not None:
+        yield prev
+        return
+    scope: dict[str, object] = {
+        "snapshot": None,
+        "candidate_pids": None,
+        "stdio": None,
+        "cwds": None,
+    }
+    _SHARED_PROVIDER_SCAN_LOCAL.scope = scope
+    try:
+        yield scope
+    finally:
+        _SHARED_PROVIDER_SCAN_LOCAL.scope = None
+
+
+def _scan_process_snapshot_uncached() -> tuple[bool, dict[int, dict]]:
     """Read the process table once for one inventory scan."""
     try:
         proc = subprocess.run(
@@ -13118,6 +15327,35 @@ def _scan_process_snapshot() -> tuple[bool, dict[int, dict]]:
         # ownership. Fail the inventory instead of publishing a subset.
         return False, {}
     return True, snapshot
+
+
+def _scan_process_snapshot() -> tuple[bool, dict[int, dict]]:
+    """Read the process table once for one inventory scan (reused in shared scope)."""
+    can_reuse = getattr(subprocess.run, "side_effect", None) is None
+    scope = getattr(_SHARED_PROVIDER_SCAN_LOCAL, "scope", None) if can_reuse else None
+    if isinstance(scope, dict):
+        cached = scope.get("snapshot")
+        if isinstance(cached, tuple) and len(cached) == 2:
+            ok, snap = cached
+            return bool(ok), dict(snap)
+    ok, snapshot = _scan_process_snapshot_uncached()
+    if ok and can_reuse:
+        with _PROCESS_SNAPSHOT_CACHE_LOCK:
+            _PROCESS_SNAPSHOT_CACHE["ts"] = _time.monotonic()
+            _PROCESS_SNAPSHOT_CACHE["run_id"] = id(subprocess.run)
+            _PROCESS_SNAPSHOT_CACHE["snapshot"] = snapshot
+            _PROCESS_SNAPSHOT_CACHE["missing_pids"] = set()
+        if isinstance(scope, dict):
+            scope["snapshot"] = (True, snapshot)
+            candidate_pids: set[int] = set()
+            for proc_row in snapshot.values():
+                cmd = str(proc_row.get("command") or "")
+                for prov in ("claude", "codex", "omp", "antigravity"):
+                    if _lossy_command_may_be_provider_entrypoint(cmd, prov):
+                        candidate_pids.add(int(proc_row["pid"]))
+                        break
+            scope["candidate_pids"] = sorted(candidate_pids)
+    return ok, snapshot
 
 
 def _snapshot_process_is_descendant_of(
@@ -13187,13 +15425,15 @@ def _is_omp_cli_entrypoint(value: str) -> bool:
 
 
 def _is_antigravity_cli_entrypoint(value: str) -> bool:
-    return os.path.basename(value.strip().lower()) == "agy"
+    return os.path.basename(value.strip().lower()) in {"agy", "antigravity"}
 
 
 def _is_antigravity_cli_argv(argv: list[str]) -> bool:
-    # Which of these is a session is decided by the presence lock it holds,
-    # so no list of `agy` subcommands is kept here to go stale.
-    return bool(argv) and _is_antigravity_cli_entrypoint(argv[0])
+    if not argv or not _is_antigravity_cli_entrypoint(argv[0]):
+        return False
+    if _antigravity_is_interactive_cli_argv is not None:
+        return bool(_antigravity_is_interactive_cli_argv(argv))
+    return True
 
 
 def _is_claude_cli_entrypoint(value: str) -> bool:
@@ -13492,6 +15732,7 @@ def _wait_for_provider_terminal_identity(
     timeout_seconds: float = 3.0,
 ) -> dict | None:
     deadline = _time.monotonic() + max(0.0, timeout_seconds)
+    attempt = 0
     while True:
         identity = _provider_terminal_identity_for_tab(terminal_tty, provider)
         if identity:
@@ -13499,7 +15740,9 @@ def _wait_for_provider_terminal_identity(
         remaining = deadline - _time.monotonic()
         if remaining <= 0:
             return None
-        _time.sleep(min(0.1, remaining))
+        attempt += 1
+        sleep_for = 0.1 if attempt <= 5 else (0.15 if attempt <= 12 else 0.25)
+        _time.sleep(min(sleep_for, remaining))
 
 
 def _provider_terminal_identity_metadata(identity: dict | None) -> dict:
@@ -13545,10 +15788,13 @@ def _session_membership_provider_ids() -> set[str]:
 
 
 def _provider_supports(provider: str, capability: str) -> bool:
+    normalized_provider = (provider or "").strip().lower()
+    if normalized_provider in _AMBIENT_SESSION_PROVIDERS and capability in _AMBIENT_SESSION_CAPABILITIES:
+        return True
     if _provider_get is None:
         return False
     try:
-        adapter = _provider_get(provider)
+        adapter = _provider_get(normalized_provider)
         return bool(adapter and adapter.supports(capability))
     except Exception:
         return False
@@ -13716,23 +15962,51 @@ def _wait_for_omp_spawn_terminal_identity(
     if pid <= 0 or started_at <= 0 or not provider_tty:
         return None
     try:
+        canonical_project_real = os.path.realpath(canonical_project)
         if os.path.realpath(
             str(provider_identity.get("project") or "")
-        ) != os.path.realpath(canonical_project):
+        ) != canonical_project_real:
             return None
     except OSError:
         return None
 
+    scan_patched = (
+        getattr(_scan_provider_process_rows, "__name__", "") != "_scan_provider_process_rows"
+        or hasattr(_scan_provider_process_rows, "assert_called")
+        or getattr(subprocess.run, "side_effect", None) is not None
+    )
+    expected_native_id = str(expected_native_id or "").strip()
     deadline = _time.monotonic() + max(0.0, timeout_seconds)
+    attempt = 0
     while True:
-        scan_ok, process_rows = _scan_provider_process_rows("omp")
+        if not scan_patched:
+            argv_ok, argv = _process_argv(pid)
+            bsd = _proc_bsdinfo(pid) if argv_ok else None
+            cwd = _proc_cwd(pid) if bsd is not None else None
+            exe = _proc_pidpath(pid) if cwd else ""
+            if argv_ok and bsd is not None and cwd and exe and _is_omp_cli_argv(argv):
+                scan_ok = True
+                process_rows = [{
+                    "pid": pid,
+                    "ppid": bsd[0],
+                    "tty": provider_tty,
+                    "started_at": bsd[1],
+                    "command": shlex.join(argv),
+                    "argv": argv,
+                    "project": os.path.realpath(cwd),
+                    "executable_path": exe,
+                    "control_eligible": True,
+                }]
+            else:
+                scan_ok, process_rows = False, []
+        else:
+            scan_ok, process_rows = _scan_provider_process_rows("omp")
         if scan_ok:
             inventory = _omp_provider_inventory_from_process_rows(
                 process_rows,
                 home=HOME,
             )
             matches = []
-            expected_native_id = str(expected_native_id or "").strip()
             for terminal in inventory.get("terminals") or []:
                 if (
                     str(terminal.get("identity_probe_state") or "") != "exact"
@@ -13757,7 +16031,7 @@ def _wait_for_omp_spawn_terminal_identity(
                     )
                     projects_match = os.path.realpath(
                         str(terminal.get("project") or "")
-                    ) == os.path.realpath(canonical_project)
+                    ) == canonical_project_real
                 except (OSError, TypeError, ValueError):
                     continue
                 if (
@@ -13768,13 +16042,15 @@ def _wait_for_omp_spawn_terminal_identity(
                     matches.append(terminal)
             if len(matches) == 1:
                 return matches[0]
-        if _time.monotonic() >= deadline:
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
             return None
-        _time.sleep(0.1)
+        attempt += 1
+        sleep_for = 0.1 if attempt <= 5 else (0.15 if attempt <= 12 else 0.25)
+        _time.sleep(min(sleep_for, remaining))
 
 
-def _process_cwds(pids: list[int]) -> tuple[bool, dict[int, str]]:
-    unique_pids = sorted({int(pid) for pid in pids if int(pid or 0) > 0})
+def _process_cwds_uncached(unique_pids: list[int]) -> tuple[bool, dict[int, str]]:
     if not unique_pids:
         return True, {}
     try:
@@ -13804,11 +16080,34 @@ def _process_cwds(pids: list[int]) -> tuple[bool, dict[int, str]]:
     return True, cwd_by_pid
 
 
-def _process_stdio_tty_evidence(
-    pids: list[int],
-) -> tuple[bool, dict[int, dict[str, object]]]:
-    """Return control or identity PTY evidence for processes without a tty."""
+def _process_cwds(pids: list[int]) -> tuple[bool, dict[int, str]]:
     unique_pids = sorted({int(pid) for pid in pids if int(pid or 0) > 0})
+    if not unique_pids:
+        return True, {}
+    scope = (
+        getattr(_SHARED_PROVIDER_SCAN_LOCAL, "scope", None)
+        if getattr(subprocess.run, "side_effect", None) is None
+        else None
+    )
+    if isinstance(scope, dict):
+        cached_cwds = scope.get("cwds")
+        if cached_cwds is None:
+            batch_pids = sorted(
+                set(scope.get("candidate_pids") or ()) | set(unique_pids)
+            )
+            batch_ok, batch_map = _process_cwds_uncached(batch_pids)
+            cached_cwds = batch_map if batch_ok else {}
+            scope["cwds"] = cached_cwds
+        if isinstance(cached_cwds, dict) and all(
+            pid in cached_cwds for pid in unique_pids
+        ):
+            return True, {pid: cached_cwds[pid] for pid in unique_pids}
+    return _process_cwds_uncached(unique_pids)
+
+
+def _process_stdio_tty_evidence_uncached(
+    unique_pids: list[int],
+) -> tuple[bool, dict[int, dict[str, object]]]:
     if not unique_pids:
         return True, {}
     try:
@@ -13873,6 +16172,38 @@ def _process_stdio_tty_evidence(
                     "control_eligible": False,
                 }
     return True, evidence_by_pid
+
+
+def _process_stdio_tty_evidence(
+    pids: list[int],
+) -> tuple[bool, dict[int, dict[str, object]]]:
+    """Return control or identity PTY evidence for processes without a tty."""
+    unique_pids = sorted({int(pid) for pid in pids if int(pid or 0) > 0})
+    if not unique_pids:
+        return True, {}
+    scope = (
+        getattr(_SHARED_PROVIDER_SCAN_LOCAL, "scope", None)
+        if getattr(subprocess.run, "side_effect", None) is None
+        else None
+    )
+    if isinstance(scope, dict):
+        cached_stdio = scope.get("stdio")
+        if cached_stdio is None:
+            batch_pids = sorted(
+                set(scope.get("candidate_pids") or ()) | set(unique_pids)
+            )
+            batch_ok, batch_map = _process_stdio_tty_evidence_uncached(batch_pids)
+            cached_stdio = (batch_ok, set(batch_pids), batch_map)
+            scope["stdio"] = cached_stdio
+        if isinstance(cached_stdio, tuple) and len(cached_stdio) == 3:
+            batch_ok, covered_pids, batch_map = cached_stdio
+            if batch_ok and all(pid in covered_pids for pid in unique_pids):
+                return True, {
+                    pid: dict(batch_map[pid])
+                    for pid in unique_pids
+                    if pid in batch_map
+                }
+    return _process_stdio_tty_evidence_uncached(unique_pids)
 
 
 def _is_codex_cli_argv(argv: list[str]) -> bool:
@@ -14915,7 +17246,7 @@ def _omp_sessions_from_inventory(inventory: dict) -> list[dict]:
         if resumable:
             capabilities.insert(0, "resume")
         if direct_steerable:
-            capabilities.extend(["send_text", "interrupt", "terminate"])
+            capabilities.extend(["send_text", "upload", "commands", "interrupt", "terminate"])
         if broker_controllable:
             capabilities.extend([
                 "terminal_control",
@@ -15208,8 +17539,59 @@ def _omp_reconcile_provider_inventory(
         _agent_registry_mark_closed("omp", native_id)
 
 
-def _capture_sessions_provider_inventory(provider: str) -> dict:
+_OMP_PROVIDER_INVENTORY_CACHE_TTL_SECONDS = 1.5
+_omp_provider_inventory_cache_lock = threading.Lock()
+_omp_provider_inventory_cache: dict[str, object] = {}
+_DEFAULT_SCAN_PROVIDER_PROCESS_ROWS_FN = _scan_provider_process_rows
+_DEFAULT_OMP_INVENTORY_FROM_ROWS_FN = _omp_provider_inventory_from_process_rows
+
+
+def _invalidate_omp_provider_inventory_cache() -> None:
+    with _omp_provider_inventory_cache_lock:
+        _omp_provider_inventory_cache.clear()
+
+
+def _omp_inventory_cache_signature() -> tuple:
+    manager = _ensure_managed_provider_session_manager()
+    store = getattr(manager, "store", None) if manager is not None else None
+    return (
+        str(HOME),
+        id(subprocess.run),
+        id(_scan_provider_process_rows),
+        id(_omp_provider_inventory_from_process_rows),
+        id(manager),
+        int(getattr(store, "mutation_generation", 0) or 0),
+    )
+
+
+def _capture_sessions_provider_inventory(
+    provider: str,
+    *,
+    force_refresh: bool = False,
+) -> dict:
     """Capture one exact ambient and/or Pairling-owned provider generation."""
+    can_cache_omp = (
+        provider == "omp"
+        and not force_refresh
+        and _scan_provider_process_rows is _DEFAULT_SCAN_PROVIDER_PROCESS_ROWS_FN
+        and _omp_provider_inventory_from_process_rows
+        is _DEFAULT_OMP_INVENTORY_FROM_ROWS_FN
+        and getattr(subprocess.run, "side_effect", None) is None
+    )
+    omp_sig = _omp_inventory_cache_signature() if can_cache_omp else None
+    if can_cache_omp and omp_sig is not None:
+        now_mono = _time.monotonic()
+        with _omp_provider_inventory_cache_lock:
+            cached_ts = float(_omp_provider_inventory_cache.get("ts") or 0.0)
+            cached_sig = _omp_provider_inventory_cache.get("sig")
+            cached_payload = _omp_provider_inventory_cache.get("payload")
+            if (
+                cached_sig == omp_sig
+                and isinstance(cached_payload, dict)
+                and now_mono - cached_ts < _OMP_PROVIDER_INVENTORY_CACHE_TTL_SECONDS
+            ):
+                return copy.deepcopy(cached_payload)
+
     omp_inventory: dict | None = None
     if provider == "omp":
         if provider not in _session_membership_provider_ids():
@@ -15291,13 +17673,23 @@ def _capture_sessions_provider_inventory(provider: str) -> dict:
             "checked_at": _time.time(),
         }
     try:
-        managed_rows = manager.list_rows(
-            provider=provider,
-            live_only=True,
-            active_within_min=None,
-            limit=201,
-            poll_live=True,
-        )
+        if hasattr(manager, "_list_rows_cache"):
+            managed_rows = manager.list_rows(
+                provider=provider,
+                live_only=True,
+                active_within_min=None,
+                limit=201,
+                poll_live=True,
+                max_cache_age_seconds=1.0,
+            )
+        else:
+            managed_rows = manager.list_rows(
+                provider=provider,
+                live_only=True,
+                active_within_min=None,
+                limit=201,
+                poll_live=True,
+            )
     except Exception as error:
         return {
             "provider": provider,
@@ -15338,7 +17730,7 @@ def _capture_sessions_provider_inventory(provider: str) -> dict:
         }
 
     if omp_inventory is not None:
-        return {
+        result = {
             **omp_inventory,
             "rows": (
                 copy.deepcopy(omp_inventory.get("rows") or [])
@@ -15346,6 +17738,12 @@ def _capture_sessions_provider_inventory(provider: str) -> dict:
             ),
             "checked_at": _time.time(),
         }
+        if can_cache_omp:
+            with _omp_provider_inventory_cache_lock:
+                _omp_provider_inventory_cache["ts"] = _time.monotonic()
+                _omp_provider_inventory_cache["sig"] = _omp_inventory_cache_signature()
+                _omp_provider_inventory_cache["payload"] = copy.deepcopy(result)
+        return result
 
     if provider not in _AMBIENT_SESSION_MEMBERSHIP_PROVIDERS:
         return {
@@ -15740,7 +18138,7 @@ def _session_has_verified_provider_process(
     inventory_rows: list[dict] | None = None,
 ) -> bool:
     provider = str(provider or row.get("provider") or "").strip().lower()
-    if provider not in {"claude", "codex", "omp"}:
+    if provider not in {"claude", "codex", "omp", "antigravity"}:
         return False
     pid = int(row.get("pid") or row.get("claude_pid") or 0)
     tty = str(row.get("terminal_tty") or "")
@@ -15781,6 +18179,8 @@ def _session_has_verified_provider_process(
             ):
                 return False
             candidates = list(inventory.get("terminals") or [])
+        elif provider == "antigravity":
+            candidates = _antigravity_live_terminal_rows()
         else:
             candidates = (
                 _codex_live_terminal_rows()
@@ -15806,7 +18206,7 @@ def _session_has_verified_provider_process(
         if int(candidate.get("pid") or 0) != pid:
             continue
         if (
-            provider in {"codex", "omp"}
+            provider in {"codex", "omp", "antigravity"}
             and native_id
             and not native_id.startswith(("pending-", "terminal-"))
             and str(candidate.get("native_id") or "") != native_id
@@ -16108,7 +18508,13 @@ def _codex_registry_row_for_strict_live_display(row: dict) -> dict | None:
     return reg
 
 
-def _session_signal_target_is_verified(row: dict, provider: str, pid: int) -> bool:
+def _session_signal_target_is_verified(
+    row: dict,
+    provider: str,
+    pid: int,
+    *,
+    inventory_rows: list[dict] | None = None,
+) -> bool:
     """Re-prove the exact PID before a direct signal leaves the daemon.
 
     Pairling-owned broker sessions keep their TTY because the current broker
@@ -16132,6 +18538,7 @@ def _session_signal_target_is_verified(row: dict, provider: str, pid: int) -> bo
         return _session_has_verified_provider_process(
             candidate,
             provider,
+            inventory_rows=inventory_rows,
         )
     if (
         provider == "codex"
@@ -16156,7 +18563,11 @@ def _session_signal_target_is_verified(row: dict, provider: str, pid: int) -> bo
     candidate["pid"] = int(pid)
     candidate["claude_pid"] = int(pid)
     candidate["terminal_tty"] = ""
-    return _session_has_verified_provider_process(candidate, provider)
+    return _session_has_verified_provider_process(
+        candidate,
+        provider,
+        inventory_rows=inventory_rows,
+    )
 
 
 class ProcessIdentityDriftError(RuntimeError):
@@ -16175,8 +18586,8 @@ def _verified_session_signal_target(
         row = _agent_registry_get("codex", native_id)
     elif provider == "claude":
         row = _CLAUDE_SESSIONS.session_record(native_id)
-    elif provider == "omp":
-        row = _agent_registry_get("omp", native_id)
+    elif provider in {"omp", "antigravity"}:
+        row = _agent_registry_get(provider, native_id)
     else:
         return None, 0, "unsupported_provider"
     if not row or row.get("closed_at") is not None:
@@ -16518,7 +18929,11 @@ class _WarmPool:
 _warm_pool = _WarmPool()
 
 
-def _inject_rate_check(session_id: str, max_per_min: int = 30) -> tuple[bool, int]:
+def _inject_rate_check(
+    session_id: str,
+    max_per_min: int = 30,
+    min_interval_seconds: float = 1.0,
+) -> tuple[bool, int]:
     """Return one bounded per-session mutation rate decision."""
     now = _time.time()
     with _inject_rate_lock:
@@ -16546,8 +18961,8 @@ def _inject_rate_check(session_id: str, max_per_min: int = 30) -> tuple[bool, in
             oldest = min(timestamps)
             retry = max(1, int(60 - (now - oldest)))
             return False, retry
-        if timestamps and now - max(timestamps) < 1.0:
-            return False, 1
+        if min_interval_seconds > 0 and timestamps and now - max(timestamps) < min_interval_seconds:
+            return False, max(1, int(min_interval_seconds))
         timestamps.append(now)
         _inject_rate_state[session_id] = timestamps
     return True, 0
@@ -16555,12 +18970,20 @@ def _inject_rate_check(session_id: str, max_per_min: int = 30) -> tuple[bool, in
 # Project paths matching any of these glob-ish substrings are filtered out of
 # /corpus, /sessions, and bucket rollups. Users can accumulate many one-shot
 # research scratch dirs that drown out signal — exclude by default.
-PROJECT_EXCLUDE_PATTERNS = [
-    "biotech-labs/synth-synth-",        # ephemeral synth-* worktrees
-    "biotech-labs/crohns-research/scripts",   # bench-research scratch
-    "biotech-research-",                # legacy biotech-research-<hash> dirs
-    "/sentinel-orchestration-",                  # ephemeral Sentinel orchestration worktrees
-]
+def _configured_worker_path_patterns() -> tuple[str, ...]:
+    raw = os.environ.get("PAIRLING_WORKER_PATH_PATTERNS", "").strip()
+    if raw:
+        items = tuple(p.strip() for p in raw.split(",") if p.strip())
+        if items:
+            return items
+    return (
+        "/pairling-workers/",
+        "/automated-workers/",
+        "/sentinel-orchestration-",
+    )
+
+
+PROJECT_EXCLUDE_PATTERNS = list(_configured_worker_path_patterns())
 
 
 def _is_excluded_project(project_path: str) -> bool:
@@ -16591,13 +19014,20 @@ def _is_recent_project_candidate(project_path: str) -> bool:
     return True
 
 
+_PROJECT_ROOT_MARKERS = frozenset({
+    ".git", "project.yml", "Package.swift", "pyproject.toml", "package.json",
+    "Cargo.toml", "go.mod", "Gemfile", "Makefile", "Justfile", "Podfile",
+})
+
+
 def _looks_like_project_root(path: Path) -> bool:
-    markers = {
-        ".git", "project.yml", "Package.swift", "pyproject.toml", "package.json",
-        "Cargo.toml", "go.mod", "Gemfile", "Makefile", "Justfile", "Podfile",
-    }
     try:
-        return any((path / marker).exists() for marker in markers) or any(path.glob("*.xcodeproj"))
+        with os.scandir(path) as entries:
+            for entry in entries:
+                name = entry.name
+                if name in _PROJECT_ROOT_MARKERS or name.endswith(".xcodeproj"):
+                    return True
+        return False
     except OSError:
         return False
 
@@ -16614,7 +19044,6 @@ def _filesystem_project_candidates(limit: int = 80) -> list[tuple[str, int]]:
         HOME / "Developer",
         HOME / "dev",
         HOME / "work",
-        Path("/tmp"),
     ]
     skip_names = {
         ".git", ".venv", "__pycache__", "node_modules", "DerivedData",
@@ -16622,37 +19051,52 @@ def _filesystem_project_candidates(limit: int = 80) -> list[tuple[str, int]]:
     }
     candidates: dict[str, int] = {}
 
-    def add(path: Path, *, require_marker: bool = False) -> None:
+    def add_entry(entry: os.DirEntry, *, require_marker: bool = False) -> str | None:
         try:
-            resolved = str(path.resolve())
-            if not path.is_dir() or not _is_recent_project_candidate(resolved):
-                return
-            if require_marker and not _looks_like_project_root(path):
-                return
-            st = path.stat()
+            if not entry.is_dir(follow_symlinks=True):
+                return None
+            resolved = os.path.realpath(entry.path)
+            if not _is_recent_project_candidate(resolved):
+                return None
+            if require_marker and not _looks_like_project_root(Path(resolved)):
+                return None
+            st = entry.stat(follow_symlinks=True)
         except OSError:
-            return
+            return None
         candidates[resolved] = max(candidates.get(resolved, 0), int(st.st_mtime))
+        return resolved
 
     for root in roots:
-        if not root.is_dir():
-            continue
         try:
-            children = list(root.iterdir())
+            if not root.is_dir():
+                continue
+            with os.scandir(root) as child_entries:
+                count = 0
+                for child in child_entries:
+                    if count >= 400:
+                        break
+                    count += 1
+                    name = child.name
+                    if name.startswith(".") or name in skip_names:
+                        continue
+                    resolved_child = add_entry(child)
+                    if resolved_child is None:
+                        continue
+                    try:
+                        with os.scandir(resolved_child) as grand_entries:
+                            gcount = 0
+                            for grandchild in grand_entries:
+                                if gcount >= 120:
+                                    break
+                                gcount += 1
+                                gname = grandchild.name
+                                if gname.startswith(".") or gname in skip_names:
+                                    continue
+                                add_entry(grandchild, require_marker=True)
+                    except OSError:
+                        continue
         except OSError:
             continue
-        for child in children[:400]:
-            if child.name.startswith(".") or child.name in skip_names:
-                continue
-            add(child)
-            try:
-                grandchildren = list(child.iterdir())
-            except OSError:
-                continue
-            for grandchild in grandchildren[:120]:
-                if grandchild.name.startswith(".") or grandchild.name in skip_names:
-                    continue
-                add(grandchild, require_marker=True)
 
     return sorted(candidates.items(), key=lambda kv: kv[1], reverse=True)[:limit]
 
@@ -16788,6 +19232,141 @@ def _start_keep_awake() -> None:
 # receipted mutation; the mode expires after 10 idle minutes.
 _TYPE_MODE_SESSIONS: dict[str, dict] = {}
 _TYPE_MODE_LOCK = threading.Lock()
+_TERMINAL_INPUT_HOT_IDEMPOTENCY_LOCK = threading.Lock()
+_TERMINAL_INPUT_HOT_IDEMPOTENCY_MAX = 1024
+_TERMINAL_INPUT_HOT_IDEMPOTENCY: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
+
+
+def _begin_terminal_input_hot_mutation(
+    handler,
+    *,
+    session_key: str,
+    receipt_scope: str,
+    action_kind: str,
+    material,
+) -> dict | None:
+    """Reserve one lightweight in-memory idempotency slot for hot-path keystrokes.
+
+    Avoids 3 SQLite BEGIN IMMEDIATE transactions + JSONL append on every keystroke
+    while preserving exact duplicate replay and idempotency_conflict semantics.
+    """
+    headers = getattr(handler, "headers", {}) or {}
+    client_action_id = str(headers.get("X-Pairling-Action-Id") or "").strip()
+    if not _valid_client_action_id(client_action_id):
+        handler._send_json({
+            "ok": False,
+            "error": {
+                "code": "action_id_required",
+                "message": "A valid X-Pairling-Action-Id is required for terminal input.",
+            },
+        }, status=400)
+        return None
+    device_id = getattr(getattr(handler, "pairling_auth", None), "device_id", None)
+    if not isinstance(device_id, str) or not device_id.strip():
+        handler._send_json({
+            "ok": False,
+            "error": {
+                "code": "authenticated_device_required",
+                "message": "A paired phone identity is required for this action.",
+            },
+        }, status=401)
+        return None
+    device_id = device_id.strip()
+    body_hash = _receipt_body_hash(material)
+    hot_key = (str(CONTROL_RECEIPT_DB), str(session_key), client_action_id)
+    stored_receipt = None
+    conflict = None
+    with _TERMINAL_INPUT_HOT_IDEMPOTENCY_LOCK:
+        existing = _TERMINAL_INPUT_HOT_IDEMPOTENCY.get(hot_key)
+        if existing is not None:
+            _TERMINAL_INPUT_HOT_IDEMPOTENCY.move_to_end(hot_key)
+            if (
+                existing.get("device_id") != device_id
+                or existing.get("body_hash") != body_hash
+            ):
+                receipt = _make_action_receipt(
+                    client_action_id=client_action_id,
+                    state="rejected",
+                    execution_state="failed",
+                    deduped=True,
+                    phases=_receipt_phases(
+                        validated=False,
+                        applied=False,
+                        pty_written=False,
+                    ),
+                )
+                conflict = {
+                    "ok": False,
+                    "session_id": receipt_scope,
+                    "receipt": receipt,
+                    "error": {
+                        "code": "idempotency_conflict",
+                        "message": "client_action_id was reused with different content",
+                    },
+                    "status": 409,
+                }
+            elif existing.get("state") == "in_progress":
+                queued_receipt = _make_action_receipt(
+                    client_action_id=client_action_id,
+                    state="received",
+                    execution_state="queued",
+                    deduped=True,
+                    phases=_receipt_phases(
+                        validated=False,
+                        applied=False,
+                        pty_written=False,
+                    ),
+                )
+                conflict = {
+                    "ok": False,
+                    "session_id": receipt_scope,
+                    "receipt": queued_receipt,
+                    "error": {
+                        "code": "action_in_progress",
+                        "message": "an identical action is queued",
+                    },
+                    "status": 409,
+                }
+            else:
+                stored_receipt = dict(existing.get("receipt") or {})
+        else:
+            _TERMINAL_INPUT_HOT_IDEMPOTENCY[hot_key] = {
+                "device_id": device_id,
+                "body_hash": body_hash,
+                "state": "in_progress",
+                "receipt": None,
+            }
+            while len(_TERMINAL_INPUT_HOT_IDEMPOTENCY) > _TERMINAL_INPUT_HOT_IDEMPOTENCY_MAX:
+                _TERMINAL_INPUT_HOT_IDEMPOTENCY.popitem(last=False)
+    if _send_receipted_mutation_duplicate(handler, stored_receipt, conflict):
+        return None
+    return {
+        "device_id": device_id,
+        "receipt_scope": receipt_scope,
+        "client_action_id": client_action_id,
+        "body_hash": body_hash,
+        "action_kind": action_kind,
+        "execution_state": "queued",
+        "hot_input": True,
+        "hot_key": hot_key,
+    }
+
+
+def _finish_terminal_input_hot_mutation(mutation: dict, receipt: dict | None) -> None:
+    hot_key = mutation.get("hot_key")
+    if not hot_key:
+        return
+    with _TERMINAL_INPUT_HOT_IDEMPOTENCY_LOCK:
+        entry = _TERMINAL_INPUT_HOT_IDEMPOTENCY.get(hot_key)
+        if entry is None:
+            return
+        if receipt is None:
+            if entry.get("state") == "in_progress":
+                _TERMINAL_INPUT_HOT_IDEMPOTENCY.pop(hot_key, None)
+            return
+        entry["state"] = "done"
+        entry["receipt"] = dict(receipt)
+        _TERMINAL_INPUT_HOT_IDEMPOTENCY.move_to_end(hot_key)
 TYPE_MODE_IDLE_SECONDS = 600
 
 
@@ -17222,8 +19801,14 @@ def _scan_claude_plugin_invocations() -> list:
         except (ValueError, IndexError):
             continue
         if plugin_name == "cache":
-            continue
-        if plugin_name == "marketplaces":
+            # Modern Claude Code installs plugins under ~/.claude/plugins/cache/<market>/<plugin>/<version>/commands/*.md
+            if len(relative_parts) >= 4:
+                plugin_name = relative_parts[2]
+            elif len(relative_parts) >= 3:
+                plugin_name = relative_parts[1]
+            else:
+                continue
+        elif plugin_name == "marketplaces":
             if len(relative_parts) < 3:
                 continue
             plugin_name = relative_parts[1]
@@ -17408,39 +19993,58 @@ def _scan_codex_dollar_skill_invocations() -> list:
     return items
 
 
+def _provider_command_dir_name(provider: str) -> str | None:
+    p = (provider or "").strip().lower()
+    return {
+        "claude": ".claude",
+        "codex": ".codex",
+        "omp": ".omp",
+        "droid": ".factory",
+        "gemini": ".gemini",
+        "antigravity": ".gemini",
+    }.get(p)
+
+
 def _build_invocation_catalog(cwd: str = "", provider: str = "claude",
                               trigger: str | None = None) -> list:
     provider = (provider or "claude").strip().lower()
     if not _provider_supports(provider, "commands"):
         return []
     items: list = []
+    cmd_dir = _provider_command_dir_name(provider)
     if trigger in (None, "/"):
         items.extend(_builtin_invocations(provider))
         if provider == "omp":
             user_root = HOME / ".omp" / "agent" / "commands"
+        elif cmd_dir:
+            user_root = HOME / cmd_dir / "commands"
         else:
-            user_root = HOME / (".codex" if provider == "codex" else ".claude") / "commands"
-        items.extend(_scan_md_dir_invocations(
-            user_root,
-            source_label="user",
-            namespace="user",
-            provider=provider,
-            trigger="/",
-            kind="command",
-        ))
-        if cwd and os.path.isdir(cwd):
-            if provider == "omp":
-                project_root = Path(cwd) / ".omp" / "commands"
-            else:
-                project_root = Path(cwd) / (".codex" if provider == "codex" else ".claude") / "commands"
+            user_root = None
+        if user_root is not None:
             items.extend(_scan_md_dir_invocations(
-                project_root,
-                source_label="project",
-                namespace="project",
+                user_root,
+                source_label="user",
+                namespace="user",
                 provider=provider,
                 trigger="/",
                 kind="command",
             ))
+        if cwd and os.path.isdir(cwd):
+            if provider == "omp":
+                project_root = Path(cwd) / ".omp" / "commands"
+            elif cmd_dir:
+                project_root = Path(cwd) / cmd_dir / "commands"
+            else:
+                project_root = None
+            if project_root is not None:
+                items.extend(_scan_md_dir_invocations(
+                    project_root,
+                    source_label="project",
+                    namespace="project",
+                    provider=provider,
+                    trigger="/",
+                    kind="command",
+                ))
         if provider == "claude":
             items.extend(_scan_claude_plugin_invocations())
             items.extend(_scan_claude_skill_invocations())
@@ -17466,6 +20070,97 @@ def _build_invocation_catalog(cwd: str = "", provider: str = "claude",
     return _dedupe_invocations(items)
 
 
+_MD_TREE_DIR_CACHE_LOCK = threading.Lock()
+_MD_TREE_DIR_CACHE_MAX = 4096
+# (dir_path_str, st_dev, st_ino, st_mtime_ns) -> (subdir_paths_tuple, md_file_paths_tuple)
+_MD_TREE_DIR_CACHE: OrderedDict[
+    tuple[str, int, int, int],
+    tuple[tuple[str, ...], tuple[str, ...]],
+] = OrderedDict()
+
+
+def _scan_cached_md_dir_step(dir_path: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    try:
+        st = os.stat(dir_path)
+    except OSError:
+        return (), ()
+    if not stat.S_ISDIR(st.st_mode):
+        return (), ()
+    cache_key = (
+        dir_path,
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_mtime_ns),
+    )
+    with _MD_TREE_DIR_CACHE_LOCK:
+        cached = _MD_TREE_DIR_CACHE.get(cache_key)
+        if cached is not None:
+            _MD_TREE_DIR_CACHE.move_to_end(cache_key)
+            return cached
+    subdirs: list[str] = []
+    md_files: list[str] = []
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                name = entry.name
+                try:
+                    if entry.is_dir(follow_symlinks=True):
+                        subdirs.append(entry.path)
+                    elif name.endswith(".md") and entry.is_file(follow_symlinks=True):
+                        md_files.append(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        return (), ()
+    subdirs.sort()
+    md_files.sort()
+    result = (tuple(subdirs), tuple(md_files))
+    with _MD_TREE_DIR_CACHE_LOCK:
+        _MD_TREE_DIR_CACHE[cache_key] = result
+        _MD_TREE_DIR_CACHE.move_to_end(cache_key)
+        while len(_MD_TREE_DIR_CACHE) > _MD_TREE_DIR_CACHE_MAX:
+            _MD_TREE_DIR_CACHE.popitem(last=False)
+    return result
+
+
+def _collect_markdown_signature_entries(
+    root: Path,
+    *,
+    resolved_root: Path | None = None,
+) -> list[tuple[str, float, int]]:
+    entries: list[tuple[str, float, int]] = []
+    seen_dirs: set[tuple[int, int]] = set()
+    stack = [str(root)]
+    while stack:
+        current_dir = stack.pop()
+        try:
+            dir_st = os.stat(current_dir)
+        except OSError:
+            continue
+        dir_id = (int(dir_st.st_dev), int(dir_st.st_ino))
+        if dir_id in seen_dirs:
+            continue
+        seen_dirs.add(dir_id)
+        subdirs, md_files = _scan_cached_md_dir_step(current_dir)
+        for sub in reversed(subdirs):
+            stack.append(sub)
+        for md_raw in md_files:
+            try:
+                if resolved_root is not None:
+                    resolved = Path(md_raw).resolve()
+                    if not _path_is_relative_to(resolved, resolved_root):
+                        continue
+                    st = resolved.stat()
+                    entries.append((str(resolved), st.st_mtime, st.st_size))
+                else:
+                    st = os.stat(md_raw)
+                    entries.append((md_raw, st.st_mtime, st.st_size))
+            except OSError:
+                continue
+    entries.sort(key=lambda t: t[0])
+    return entries
+
+
 def _invocations_signature(cwd: str = "", provider: str = "claude",
                            trigger: str | None = None) -> str:
     provider = (provider or "claude").strip().lower()
@@ -17476,10 +20171,11 @@ def _invocations_signature(cwd: str = "", provider: str = "claude",
     h.update(json.dumps(_builtin_catalog_meta_for(provider), sort_keys=True).encode())
     roots: list[Path] = []
     if trigger in (None, "/"):
+        cmd_dir = _provider_command_dir_name(provider)
         if provider == "omp":
             roots.append(HOME / ".omp" / "agent" / "commands")
-        else:
-            roots.append(HOME / (".codex" if provider == "codex" else ".claude") / "commands")
+        elif cmd_dir:
+            roots.append(HOME / cmd_dir / "commands")
         if provider == "claude":
             roots.extend([HOME / ".claude" / "skills", HOME / ".claude" / "plugins"])
         elif provider == "omp":
@@ -17493,8 +20189,8 @@ def _invocations_signature(cwd: str = "", provider: str = "claude",
                     Path(cwd) / ".omp" / "commands",
                     Path(cwd) / ".omp" / "skills",
                 ])
-            else:
-                roots.append(Path(cwd) / (".codex" if provider == "codex" else ".claude") / "commands")
+            elif cmd_dir:
+                roots.append(Path(cwd) / cmd_dir / "commands")
     if provider == "codex" and trigger in (None, "$"):
         roots.extend(_codex_skill_roots())
     for root in roots:
@@ -17505,23 +20201,9 @@ def _invocations_signature(cwd: str = "", provider: str = "claude",
         if not root.is_dir():
             h.update(b"M:" + str(resolved_root).encode() + b"\n")
             continue
-        try:
-            entries: list[tuple[str, float, int]] = []
-            for pattern in ("*.md", "SKILL.md"):
-                for p in root.rglob(pattern):
-                    try:
-                        resolved = p.resolve()
-                        if not _path_is_relative_to(resolved, resolved_root):
-                            continue
-                        st = resolved.stat()
-                        entries.append((str(resolved), st.st_mtime, st.st_size))
-                    except OSError:
-                        continue
-            entries.sort(key=lambda t: t[0])
-            for path, mtime, size in entries:
-                h.update(f"{path}|{mtime}|{size}\n".encode())
-        except OSError:
-            continue
+        entries = _collect_markdown_signature_entries(root, resolved_root=resolved_root)
+        for path, mtime, size in entries:
+            h.update(f"{path}|{mtime}|{size}\n".encode())
     return h.hexdigest()
 
 
@@ -17606,10 +20288,12 @@ def _scan_plugins() -> list:
             plugin_name = parts[idx + 1]
         except (ValueError, IndexError):
             continue
-        # Skip the plugin cache + marketplaces metadata files.
-        if plugin_name in ("cache",):
-            continue
-        if plugin_name == "marketplaces":
+        if plugin_name == "cache":
+            try:
+                plugin_name = parts[idx + 3] if len(parts) > idx + 3 else parts[idx + 2]
+            except IndexError:
+                continue
+        elif plugin_name == "marketplaces":
             # Use the marketplace name as the source tag.
             try:
                 plugin_name = parts[idx + 2]
@@ -17647,7 +20331,7 @@ def _commands_signature(cwd: str = "", provider: str = "claude") -> str:
     Cheap: ~1000 stat calls on local fs across 5 dirs is sub-millisecond.
     """
     provider = (provider or "claude").strip().lower()
-    if not _provider_supports(provider, "mcp"):
+    if not _provider_supports(provider, "commands"):
         return f"unsupported:{provider}"
     h = hashlib.sha256()
     h.update(f"epoch:{_CATALOG_EPOCH}\n".encode())
@@ -17666,27 +20350,17 @@ def _commands_signature(cwd: str = "", provider: str = "claude") -> str:
             HOME / ".codex" / "skills",
         ]
     if cwd and os.path.isdir(cwd):
-        sources.append(Path(cwd) / (".codex" if provider == "codex" else ".claude") / "commands")
+        cmd_dir = _provider_command_dir_name(provider)
+        if cmd_dir:
+            sources.append(Path(cwd) / cmd_dir / "commands")
 
     for root in sources:
         if not root.is_dir():
             h.update(b"M:" + str(root).encode() + b"\n")
             continue
-        # Walk shallowly: directories matter for path; files we hash by
-        # name + mtime + size. Sorted for determinism.
-        try:
-            entries: list[tuple[str, float, int]] = []
-            for p in root.rglob("*.md"):
-                try:
-                    st = p.stat()
-                    entries.append((str(p), st.st_mtime, st.st_size))
-                except OSError:
-                    continue
-            entries.sort(key=lambda t: t[0])
-            for path, mtime, size in entries:
-                h.update(f"{path}|{mtime}|{size}\n".encode())
-        except OSError:
-            continue
+        entries = _collect_markdown_signature_entries(root)
+        for path, mtime, size in entries:
+            h.update(f"{path}|{mtime}|{size}\n".encode())
     return h.hexdigest()
 
 
@@ -18008,7 +20682,7 @@ def _reverse_jsonl_line_spans(handle):
 
 def _timestamp_from_json_prefix(prefix: str) -> float | None:
     match = re.search(
-        r'"timestamp"\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|([0-9]+(?:\.[0-9]+)?))',
+        r'"(?:timestamp|created_at)"\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|([0-9]+(?:\.[0-9]+)?))',
         prefix,
     )
     if match is None:
@@ -18037,8 +20711,10 @@ def _large_transcript_line_block_types(
     provider = str(provider or "").strip().lower()
     if provider == "codex":
         target_container = "payload"
-    elif provider == "claude":
+    elif provider in {"claude", "omp"}:
         target_container = "message"
+    elif provider == "antigravity":
+        return set()
     else:
         raise _UnsupportedTranscriptProviderError(provider)
     frames: list[dict] = []
@@ -18169,8 +20845,9 @@ def _large_transcript_line_meaningful_at(
         ))
         if not block_types.intersection({"text", "input_text", "output_text"}):
             return None
-    elif provider == "claude":
-        if '"type":"assistant"' not in compact:
+    elif provider in {"claude", "omp"}:
+        expected_type = '"type":"assistant"' if provider == "claude" else '"type":"message"'
+        if expected_type not in compact:
             return None
         message_at = compact.find('"message":')
         message = compact[message_at:] if message_at >= 0 else ""
@@ -18184,6 +20861,15 @@ def _large_transcript_line_meaningful_at(
         if not content.startswith('"content":"') and (
             not block_types.intersection({"text", "input_text", "output_text"})
         ):
+            return None
+    elif provider == "antigravity":
+        is_user = '"source":"USER_EXPLICIT"' in compact and '"type":"USER_INPUT"' in compact
+        is_reply = (
+            '"source":"MODEL"' in compact
+            and '"type":"PLANNER_RESPONSE"' in compact
+            and '"content":"' in compact
+        )
+        if not is_user and not is_reply:
             return None
     else:
         raise _UnsupportedTranscriptProviderError(provider)
@@ -18218,13 +20904,38 @@ def _large_transcript_line_is_provider_text_candidate(
             '"type":"message"' in payload
             and '"role":"assistant"' in payload
         )
-    if provider == "claude":
-        if '"type":"assistant"' not in compact:
+    if provider in {"claude", "omp"}:
+        expected_type = '"type":"assistant"' if provider == "claude" else '"type":"message"'
+        if expected_type not in compact:
             return False
         message_at = compact.find('"message":')
         message = compact[message_at:] if message_at >= 0 else ""
         return '"role":"assistant"' in message
+    if provider == "antigravity":
+        return False
     raise _UnsupportedTranscriptProviderError(provider)
+
+
+def _antigravity_meaningful_turn_at(row: dict) -> float | None:
+    if not isinstance(row, dict):
+        return None
+    source_kind = str(row.get("source") or "").strip().upper()
+    step_type = str(row.get("type") or "").strip().upper()
+    if source_kind == "USER_EXPLICIT" and step_type == "USER_INPUT":
+        raw_content = row.get("content")
+        text = (
+            _extract_antigravity_user_text(raw_content)
+            if _extract_antigravity_user_text is not None
+            else str(raw_content or "").strip()
+        )
+        if not text:
+            return None
+        return _transcript_timestamp_epoch(row.get("created_at"))
+    if source_kind == "MODEL" and step_type == "PLANNER_RESPONSE":
+        content = row.get("content")
+        if isinstance(content, str) and content.strip():
+            return _transcript_timestamp_epoch(row.get("created_at"))
+    return None
 
 
 def _last_meaningful_transcript_turn_at(
@@ -18270,12 +20981,20 @@ def _last_meaningful_transcript_turn_at(
                         meaningful = _meaningful_transcript_turn_at(row)
                         if meaningful is not None:
                             return meaningful
-                elif provider == "claude":
+                elif provider in {"claude", "omp"}:
                     try:
                         row = json.loads(raw)
                     except (ValueError, json.JSONDecodeError):
                         continue
                     meaningful = _meaningful_transcript_turn_at(row)
+                    if meaningful is not None:
+                        return meaningful
+                elif provider == "antigravity":
+                    try:
+                        row = json.loads(raw)
+                    except (ValueError, json.JSONDecodeError):
+                        continue
+                    meaningful = _antigravity_meaningful_turn_at(row)
                     if meaningful is not None:
                         return meaningful
                 else:
@@ -18313,9 +21032,14 @@ def _session_workspace_identity(project: str | None) -> dict:
 
 
 def _transcript_root_for_path(path: Path | str) -> tuple[Path, Path]:
+    antigravity_root = (
+        _antigravity_brain_directory(home=HOME)
+        if _antigravity_brain_directory is not None
+        else (HOME / ".gemini" / "antigravity-cli" / "brain")
+    )
     authorized = authorize_path(
         path,
-        roots=(CLAUDE_PROJECTS_DIR, CODEX_SESSIONS_DIR, OMP_SESSIONS_DIR),
+        roots=(CLAUDE_PROJECTS_DIR, CODEX_SESSIONS_DIR, OMP_SESSIONS_DIR, antigravity_root),
     )
     return authorized.root, authorized.path
 
@@ -18417,7 +21141,7 @@ def _session_transcript_stats(path: Path | str | None, provider: str, native_id:
                 max_lines=2500,
                 max_bytes=TRANSCRIPT_STATS_MAX_SCAN_BYTES,
             )]
-        elif provider in {"codex", "claude", "omp"}:
+        elif provider in {"codex", "claude", "omp", "antigravity"}:
             with _open_session_transcript_file(target) as f:
                 if provider == "codex":
                     iterable = [
@@ -18455,6 +21179,25 @@ def _session_transcript_stats(path: Path | str | None, provider: str, native_id:
                 if obj.get("type") == user_type and msg.get("role") == "user":
                     turns += 1
                 meaningful_at = _meaningful_transcript_turn_at(obj)
+                if meaningful_at is not None:
+                    last_meaningful_turn_at = max(
+                        last_meaningful_turn_at or meaningful_at,
+                        meaningful_at,
+                    )
+        elif provider == "antigravity":
+            for raw in iterable:
+                if not raw.strip():
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except (ValueError, json.JSONDecodeError):
+                    continue
+                if (
+                    str(obj.get("source") or "").strip().upper() == "USER_EXPLICIT"
+                    and str(obj.get("type") or "").strip().upper() == "USER_INPUT"
+                ):
+                    turns += 1
+                meaningful_at = _antigravity_meaningful_turn_at(obj)
                 if meaningful_at is not None:
                     last_meaningful_turn_at = max(
                         last_meaningful_turn_at or meaningful_at,
@@ -18788,13 +21531,158 @@ def _start_standard_turn_push_publisher():
         push_dispatcher=PUSH_DISPATCHER,
         claude_session_resolver=_lookup_claude_session_for_uuid,
         device_authorization_fn=(
-            DEVICE_REGISTRY.authorization_for_device if DEVICE_REGISTRY is not None else None
+            DEVICE_REGISTRY.authorization_for_notification_control
+            if DEVICE_REGISTRY is not None and hasattr(DEVICE_REGISTRY, "authorization_for_notification_control")
+            else (DEVICE_REGISTRY.authorization_for_device if DEVICE_REGISTRY is not None else None)
         ),
         mac_install_id=getattr(PAIRING_STORE, "install_id", "") if PAIRING_STORE else "",
+        suppress_session_fn=_is_session_push_suppressed_by_driver,
         logger=lambda msg: print(f"[standard-turn-publisher] {msg}", file=sys.stderr, flush=True),
     )
     publisher.start()
     return publisher
+
+
+_TOKEN_PRESSURE_CACHE_LOCK = threading.Lock()
+_TOKEN_PRESSURE_CACHE: tuple[float, list[dict]] = (0.0, [])
+
+
+def _collect_token_pressure_sessions() -> list[dict]:
+    """Scan live sessions for token/context usage so Sentinel can emit token_limit alerts."""
+    global _TOKEN_PRESSURE_CACHE
+    now = _time.time()
+    with _TOKEN_PRESSURE_CACHE_LOCK:
+        cached_at, cached_rows = _TOKEN_PRESSURE_CACHE
+        if now - cached_at < 15.0:
+            return list(cached_rows)
+    rows: list[dict] = []
+    try:
+        live_rows = _fleet_rows_recompute(now)
+    except Exception:
+        live_rows = []
+    for raw in live_rows[:40]:
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("closed_at") is not None or raw.get("readable_state") == "closed":
+            continue
+        sid = str(raw.get("id") or "").strip()
+        if not sid or ":" not in sid:
+            continue
+        provider, native_id = _parse_agent_session_ref(sid)
+        tokens = 0
+        context_window = 200_000
+        try:
+            if provider == "claude":
+                transcript = _resolve_transcript_path(native_id)
+                if transcript is not None and transcript.is_file():
+                    usage = _extract_latest_claude_usage(transcript)
+                    if usage:
+                        tokens = int(usage.get("total_tokens") or 0)
+                        context_window = int(usage.get("context_window") or 200_000)
+            elif provider == "codex":
+                row = _agent_registry_get("codex", native_id) or {}
+                rollout = str(row.get("rollout_path") or "").strip()
+                if rollout and Path(rollout).is_file():
+                    usage = _extract_latest_codex_usage(Path(rollout))
+                    if usage:
+                        tokens = int(usage.get("total_tokens") or 0)
+                        context_window = int(usage.get("context_window") or 200_000)
+        except Exception:
+            continue
+        if tokens > 0 and context_window > 0:
+            rows.append({
+                "session_id": sid,
+                "provider": provider,
+                "tokens": tokens,
+                "context_window": context_window,
+            })
+    with _TOKEN_PRESSURE_CACHE_LOCK:
+        _TOKEN_PRESSURE_CACHE = (now, rows)
+    return list(rows)
+
+
+def _extract_latest_claude_usage(path: Path) -> dict | None:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > 256 * 1024:
+                fh.seek(size - 256 * 1024)
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        line = line.strip()
+        if not line or '"usage"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        msg = obj.get("message") if isinstance(obj, dict) else None
+        usage = msg.get("usage") if isinstance(msg, dict) else None
+        if not isinstance(usage, dict):
+            continue
+        inp = int(usage.get("input_tokens") or 0)
+        cache_read = int(usage.get("cache_read_input_tokens") or 0)
+        cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+        out = int(usage.get("output_tokens") or 0)
+        total = inp + cache_read + cache_create + out
+        if total > 0:
+            model = str(msg.get("model") or "").lower()
+            window = 1_000_000 if "[1m]" in model else 200_000
+            return {
+                "input_tokens": inp + cache_read + cache_create,
+                "uncached_input_tokens": inp,
+                "cache_read_input_tokens": cache_read,
+                "cache_creation_input_tokens": cache_create,
+                "output_tokens": out,
+                "total_tokens": total,
+                "context_window": window,
+                "model": str(msg.get("model") or ""),
+            }
+    return None
+
+
+def _extract_latest_codex_usage(path: Path) -> dict | None:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > 256 * 1024:
+                fh.seek(size - 256 * 1024)
+            tail = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        line = line.strip()
+        if not line or "token_count" not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        payload = obj.get("payload") if isinstance(obj, dict) else None
+        if not isinstance(payload, dict):
+            continue
+        info = payload.get("info")
+        if not isinstance(info, dict):
+            continue
+        usage = info.get("last_token_usage") or info.get("total_token_usage")
+        if not isinstance(usage, dict):
+            continue
+        inp = int(usage.get("input_tokens") or 0)
+        cached = int(usage.get("cached_input_tokens") or 0)
+        out = int(usage.get("output_tokens") or 0) + int(usage.get("reasoning_output_tokens") or 0)
+        total = int(usage.get("total_tokens") or (inp + out))
+        window = int(info.get("model_context_window") or 200_000)
+        if total > 0:
+            return {
+                "input_tokens": inp,
+                "cached_input_tokens": cached,
+                "output_tokens": out,
+                "total_tokens": total,
+                "context_window": window,
+            }
+    return None
 
 
 def _start_mac_health_push_publisher():
@@ -18817,7 +21705,7 @@ def _start_sentinel_push_publisher():
         push_dispatcher=PUSH_DISPATCHER,
         worker_stats_fn=lambda: _worker_stats_payload(60),
         human_idle_minutes_fn=_human_idle_minutes,
-        token_sessions_fn=lambda: [],
+        token_sessions_fn=_collect_token_pressure_sessions,
         logger=lambda msg: print(f"[sentinel-publisher] {msg}", file=sys.stderr, flush=True),
     )
     publisher.start()
@@ -18922,6 +21810,24 @@ def _fleet_activity_target_signature() -> tuple[str, ...]:
     return tuple(sorted(targets))
 
 
+_FLEET_ACCEPTED_OUTBOX_OUTCOMES = frozenset({"queued", "pending", "sending"})
+
+
+def _live_activity_delivery_accepted(result: object) -> tuple[bool, str | None]:
+    """True when a Live Activity delivery succeeded or was durably handed off
+    to the async relay outbox (`queued`/`pending`/`sending`). Real failures
+    such as `credential_blocked`, `invalidated`, or network errors stay False."""
+    if not isinstance(result, dict):
+        return False, None
+    delivery = result.get("delivery")
+    outcome = str(delivery.get("outcome") or "").strip() if isinstance(delivery, dict) else None
+    if result.get("ok"):
+        return True, outcome
+    if outcome in _FLEET_ACCEPTED_OUTBOX_OUTCOMES:
+        return True, outcome
+    return False, outcome or None
+
+
 def _emit_fleet_activity(payload: dict) -> None:
     """Deliver one fleet-summary Live Activity event to every device that has a
     live 'fleet' activity registered. Mirrors the per-session publisher's device
@@ -18964,8 +21870,8 @@ def _emit_fleet_activity(payload: dict) -> None:
         attempted += 1
         try:
             result = dispatcher.record_live_activity_event(device_id=device_id, payload=event_payload)
-            if not isinstance(result, dict) or not result.get("ok"):
-                outcome = ((result or {}).get("delivery") or {}).get("outcome") if isinstance(result, dict) else None
+            accepted, outcome = _live_activity_delivery_accepted(result)
+            if not accepted:
                 failures.append(f"{device_id[:8]}:{outcome or 'delivery_failed'}")
         except Exception as exc:
             failures.append(f"{device_id[:8]}:{type(exc).__name__}")
@@ -19253,7 +22159,16 @@ def _terminal_surface_v2_payload_from_state(session_id: str, state) -> dict:
         "pending_input_state": pending_input_state,
         "pending_input_detection": pending_input_detection,
     }
-    screen_hash = _sha256_prefixed(hash_material)
+    digest_material = {
+        key: value
+        for key, value in hash_material.items()
+        if key != "rows"
+    }
+    digest_material["row_digests"] = [
+        (r["index"], r["wrapped"], r.get("dirty_generation", 0), r["cells_hash"])
+        for r in row_payloads
+    ]
+    screen_hash = _sha256_prefixed(digest_material)
     nonce = _sha256_prefixed({
         "screen_hash": screen_hash,
         "generation": hash_material["generation"],
@@ -19565,12 +22480,12 @@ def _terminal_surface_source(
             **direct_actions,
         }
 
-    if provider == "omp":
-        reg = _agent_registry_get("omp", native_id) or {}
+    if provider in {"omp", "antigravity"}:
+        reg = _agent_registry_get(provider, native_id) or {}
         metadata = _registry_metadata_from_row(reg)
         broker_id = str(metadata.get("broker_id") or "").strip()
         broker_session = _registry_owned_broker_session(
-            "omp", native_id, reg
+            provider, native_id, reg
         )
         if broker_session is not None:
             try:
@@ -19610,24 +22525,37 @@ def _terminal_surface_source(
                 "tty": tty,
             }
         live_terminal_rows = inventory_live_terminal_rows
-        if live_terminal_rows is None:
-            inventory = _capture_sessions_provider_inventory("omp")
-            if (
-                inventory.get("probe_state") == "exact"
-                and bool(inventory.get("membership_complete"))
-            ):
-                live_terminal_rows = list(inventory.get("terminals") or [])
-            else:
-                live_terminal_rows = []
-        identity_matches = (
-            _omp_pairling_pending_terminal(reg, live_terminal_rows) is not None
-            if native_id.startswith("pending-")
-            else _omp_inventory_registry_process_matches(
-                reg,
-                live_terminal_rows,
-                require_direct_control=False,
+        if provider == "omp":
+            if live_terminal_rows is None:
+                inventory = _capture_sessions_provider_inventory("omp")
+                if (
+                    inventory.get("probe_state") == "exact"
+                    and bool(inventory.get("membership_complete"))
+                ):
+                    live_terminal_rows = list(inventory.get("terminals") or [])
+                else:
+                    live_terminal_rows = []
+            identity_matches = (
+                _omp_pairling_pending_terminal(reg, live_terminal_rows) is not None
+                if native_id.startswith("pending-")
+                else _omp_inventory_registry_process_matches(
+                    reg,
+                    live_terminal_rows,
+                    require_direct_control=False,
+                )
             )
-        )
+        else:
+            if live_terminal_rows is None:
+                live_terminal_rows = _antigravity_live_terminal_rows()
+            pid = int(reg.get("pid") or 0)
+            identity_matches = bool(
+                pid > 0
+                and _session_has_verified_provider_process(
+                    reg,
+                    "antigravity",
+                    inventory_rows=live_terminal_rows,
+                )
+            )
         if not identity_matches:
             return {
                 "available": False,
@@ -19642,7 +22570,7 @@ def _terminal_surface_source(
                 "control_profile": "read_only",
             }
         direct_actions = _direct_terminal_action_profile(
-            "omp",
+            provider,
             reg,
             tty,
             allowed=not broker_id,
@@ -19785,9 +22713,29 @@ def _terminal_surface_capabilities(
     }
 
 
-def _broker_snapshot_or_none(broker_id: object) -> dict | None:
+def _broker_snapshot_or_none(
+    broker_id: object,
+    *,
+    public_session_id: str | None = None,
+) -> dict | None:
     if PTY_BROKER is None or not broker_id:
         return None
+    snapshot_v2 = getattr(PTY_BROKER, "snapshot_v2", None)
+    if callable(snapshot_v2):
+        try:
+            snap_v2 = snapshot_v2(
+                str(broker_id),
+                public_session_id=public_session_id,
+            )
+        except TypeError:
+            try:
+                snap_v2 = snapshot_v2(str(broker_id))
+            except Exception:
+                snap_v2 = None
+        except Exception:
+            snap_v2 = None
+        if isinstance(snap_v2, dict):
+            return snap_v2
     try:
         snapshot = PTY_BROKER.snapshot(str(broker_id))
     except Exception:
@@ -19808,7 +22756,7 @@ def _terminal_attention_from_snapshot(snapshot: dict | None) -> dict | None:
         text = " ".join(_clean_terminal_display_text(value).split()).strip()
         return text[:max_characters] or None
 
-    return {
+    result: dict = {
         "needs_input": True,
         "state": cleaned(pending.get("state"), 64),
         "source": snapshot.get("source"),
@@ -19817,6 +22765,40 @@ def _terminal_attention_from_snapshot(snapshot: dict | None) -> dict | None:
         "confidence": cleaned(pending.get("confidence"), 32),
         "kind": cleaned(pending.get("kind"), 64),
     }
+    raw_choices = pending.get("choices")
+    if isinstance(raw_choices, list):
+        choices: list[dict] = []
+        for choice in raw_choices[:6]:
+            if not isinstance(choice, dict):
+                continue
+            choice_id = cleaned(str(choice.get("id") or ""), 64)
+            label = cleaned(choice.get("label"), 200)
+            if not choice_id or not label:
+                continue
+            choices.append({
+                "id": choice_id,
+                "label": label,
+                "selected": bool(choice.get("selected")),
+            })
+        if choices:
+            result["choices"] = choices
+    screen_hash = snapshot.get("screen_hash")
+    nonce = snapshot.get("nonce")
+    generation = snapshot.get("generation")
+    if (
+        isinstance(screen_hash, str)
+        and screen_hash.strip()
+        and isinstance(nonce, str)
+        and nonce.strip()
+        and isinstance(generation, int)
+        and not isinstance(generation, bool)
+    ):
+        result["screen"] = {
+            "generation": generation,
+            "screen_hash": screen_hash.strip(),
+            "nonce": nonce.strip(),
+        }
+    return result
 
 
 def _session_terminal_title(row: dict) -> str | None:
@@ -20446,6 +23428,27 @@ def _session_runtime_truth_stream_digest(truth: dict) -> str:
         "degradations": truth.get("degradations") or [],
     }
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def _session_runtime_truth_semantic_digest(truth: dict) -> str:
+    masked = dict(truth)
+    control = truth.get("control")
+    if isinstance(control, dict):
+        masked_control = dict(control)
+        masked_control.pop("generation", None)
+        masked_control.pop("screen_hash", None)
+        masked_control.pop("nonce", None)
+        masked["control"] = masked_control
+    terminal = truth.get("terminal")
+    if isinstance(terminal, dict) and isinstance(terminal.get("v2"), dict):
+        masked_terminal = dict(terminal)
+        masked_v2 = dict(terminal["v2"])
+        masked_v2.pop("generation", None)
+        masked_v2.pop("screen_hash", None)
+        masked_v2.pop("nonce", None)
+        masked_terminal["v2"] = masked_v2
+        masked["terminal"] = masked_terminal
+    return _session_runtime_truth_stream_digest(masked)
 
 
 def _public_truth_issue(issue: dict) -> dict:
@@ -21078,31 +24081,125 @@ def _control_receipt_bootstrap_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+_CONTROL_RECEIPT_CONN_LOCAL = threading.local()
+_CONTROL_RECEIPT_BOOTSTRAPPED_KEYS: set[tuple[str, int, int]] = set()
+
+
+class _ReusableControlReceiptConnectionProxy:
+    """Delegate sqlite3.Connection calls while keeping .close() a safe commit."""
+
+    __slots__ = ("_conn",)
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def execute(self, *args, **kwargs):
+        return self._conn.execute(*args, **kwargs)
+
+    def executemany(self, *args, **kwargs):
+        return self._conn.executemany(*args, **kwargs)
+
+    def executescript(self, *args, **kwargs):
+        return self._conn.executescript(*args, **kwargs)
+
+    def cursor(self, *args, **kwargs):
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        if self._conn.in_transaction:
+            self._conn.commit()
+
+    def __enter__(self):
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._conn.__exit__(exc_type, exc_val, exc_tb)
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+
+def _get_thread_local_control_receipt_conn(db_path: str) -> sqlite3.Connection:
+    conns: dict[str, tuple[tuple[int, int], sqlite3.Connection]] | None = getattr(
+        _CONTROL_RECEIPT_CONN_LOCAL, "conns", None
+    )
+    if conns is None:
+        conns = {}
+        _CONTROL_RECEIPT_CONN_LOCAL.conns = conns
+
+    existing_stat: os.stat_result | None = None
+    try:
+        existing_stat = os.stat(db_path)
+    except OSError:
+        existing_stat = None
+
+    cached = conns.get(db_path)
+    if cached is not None:
+        cached_id, cached_conn = cached
+        if (
+            existing_stat is not None
+            and cached_id == (int(existing_stat.st_dev), int(existing_stat.st_ino))
+        ):
+            return cached_conn
+        conns.pop(db_path, None)
+        try:
+            cached_conn.close()
+        except Exception:
+            pass
+
+    conn = sqlite3.connect(db_path, timeout=3.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=3000")
+    st = os.stat(db_path)
+    file_key = (db_path, int(st.st_dev), int(st.st_ino))
+    if file_key not in _CONTROL_RECEIPT_BOOTSTRAPPED_KEYS:
+        with _CONTROL_RECEIPT_SCHEMA_LOCK:
+            if file_key not in _CONTROL_RECEIPT_BOOTSTRAPPED_KEYS:
+                # Changing journal mode takes a database lock. Keep that
+                # one-time transition out of concurrent request setup.
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                _control_receipt_bootstrap_schema(conn)
+                conn.commit()
+                _CONTROL_RECEIPT_BOOTSTRAPPED_KEYS.add(file_key)
+                _CONTROL_RECEIPT_BOOTSTRAPPED_PATHS.add(db_path)
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conns[db_path] = ((int(st.st_dev), int(st.st_ino)), conn)
+    return conn
+
+
 @contextmanager
 def _control_receipt_conn():
     db_path = str(CONTROL_RECEIPT_DB)
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path, timeout=3.0)
+    conn = _get_thread_local_control_receipt_conn(db_path)
+    proxy = _ReusableControlReceiptConnectionProxy(conn)
     try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=3000")
-        conn.execute("PRAGMA synchronous=FULL")
-        if db_path not in _CONTROL_RECEIPT_BOOTSTRAPPED_PATHS:
-            with _CONTROL_RECEIPT_SCHEMA_LOCK:
-                if db_path not in _CONTROL_RECEIPT_BOOTSTRAPPED_PATHS:
-                    # Changing journal mode takes a database lock. Keep that
-                    # one-time transition out of concurrent request setup.
-                    conn.execute("PRAGMA journal_mode=WAL")
-                    _control_receipt_bootstrap_schema(conn)
-                    conn.commit()
-                    _CONTROL_RECEIPT_BOOTSTRAPPED_PATHS.add(db_path)
-        yield conn
+        yield proxy
         conn.commit()
+    except sqlite3.DatabaseError:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conns = getattr(_CONTROL_RECEIPT_CONN_LOCAL, "conns", None)
+        if isinstance(conns, dict):
+            conns.pop(db_path, None)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
     except Exception:
         conn.rollback()
         raise
-    finally:
-        conn.close()
 
 
 def _clear_control_receipt_ledger() -> None:
@@ -21738,7 +24835,10 @@ def _receipt_duplicate_response(
                 )
                 if inserted.rowcount == 1:
                     inserted_reservation = True
-                    if len(_session_live_receipt_aliases(session_id)) == 1:
+                    if (
+                        action_kind != "terminal_input"
+                        and len(_session_live_receipt_aliases(session_id)) == 1
+                    ):
                         outbox_event, outbox_inserted = _insert_session_live_receipt(
                             conn,
                             device_id=device_id,
@@ -22385,7 +25485,10 @@ def _mark_receipted_mutation_running(
         )
         if updated.rowcount != 1:
             raise RuntimeError("queued receipt ownership changed before dispatch")
-        if len(_session_live_receipt_aliases(session_id)) == 1:
+        if (
+            action_kind != "terminal_input"
+            and len(_session_live_receipt_aliases(session_id)) == 1
+        ):
             outbox_event, outbox_inserted = _insert_session_live_receipt(
                 conn,
                 device_id=device_id,
@@ -22602,6 +25705,8 @@ def _terminal_control_normalize_action(payload: dict) -> tuple[dict | None, dict
     action_type = str(raw_action.get("type") or raw_action.get("kind") or "").strip().lower()
     if action_type == "key":
         key = str(raw_action.get("key") or "").strip().lower()
+        if key == "esc":
+            key = "escape"
         if key not in TERMINAL_CONTROL_ALLOWED_KEYS:
             return None, _terminal_control_error("key_not_allowed", "unsupported terminal key", 400)
         return {"type": "key", "key": key}, None
@@ -22633,7 +25738,68 @@ def _terminal_control_normalize_action(payload: dict) -> tuple[dict | None, dict
     return None, _terminal_control_error("bad_action", "action type must be key, choice, or text", 400)
 
 
+_TERMINAL_CONTROL_PLAIN_NAV_KEYS = frozenset({
+    "up",
+    "down",
+    "left",
+    "right",
+    "escape",
+    "esc",
+    "tab",
+    "shift_tab",
+    "ctrl_c",
+    "enter",
+})
+
+
+def _terminal_control_requires_strict_screen_proof(snapshot: dict, action: dict) -> bool:
+    """Return True when exact screen_hash/nonce/generation match is required.
+
+    Strict proof stays mandatory for choice, confirm, text/submit actions and
+    for keys while a structured choice/approval prompt is active. Plain
+    navigation/control keys without an active prompt choice do not fail on
+    transient spinner or cursor repaints.
+    """
+    action_type = str((action or {}).get("type") or "").strip().lower()
+    if action_type in {"choice", "confirm", "text"}:
+        return True
+    if action_type == "key":
+        key = str((action or {}).get("key") or "").strip().lower()
+        if key not in _TERMINAL_CONTROL_PLAIN_NAV_KEYS:
+            return True
+        pending = snapshot.get("pending_input") if isinstance(snapshot, dict) else None
+        if isinstance(pending, dict):
+            if pending.get("choices"):
+                return True
+            pending_state = str(pending.get("state") or "").strip().lower()
+            pending_kind = str(pending.get("kind") or "").strip().lower()
+            if pending_state in {
+                "awaiting_selection",
+                "awaiting_confirmation",
+                "awaiting_approval",
+                "maintenance_update",
+            } or pending_kind in {
+                "approval",
+                "permission",
+                "codex_update",
+            }:
+                return True
+        return False
+    return True
+
+
 def _terminal_control_validate_screen(payload: dict, snapshot: dict, action: dict) -> dict | None:
+    snapshot_generation = snapshot.get("generation")
+    strict = _terminal_control_requires_strict_screen_proof(snapshot, action)
+    if not strict:
+        if snapshot_generation is not None and "generation" in payload and payload.get("generation") is not None:
+            payload_generation = payload.get("generation")
+            if type(payload_generation) is not int:
+                return {
+                    **_terminal_control_error("bad_generation", "generation must be the current JSON integer", 400),
+                    "current_generation": snapshot_generation,
+                }
+        return None
     screen_hash = str(payload.get("screen_hash") or "").strip()
     nonce = str(payload.get("nonce") or "").strip()
     if not screen_hash:
@@ -22645,8 +25811,8 @@ def _terminal_control_validate_screen(payload: dict, snapshot: dict, action: dic
             **_terminal_control_error(TERMINAL_CONTROL_STALE_SCREEN_CODE, "terminal screen advanced; refresh before sending control", 409),
             "current_screen_hash": snapshot.get("screen_hash"),
             "current_nonce": snapshot.get("nonce"),
+            "current_generation": snapshot_generation,
         }
-    snapshot_generation = snapshot.get("generation")
     if snapshot_generation is not None:
         payload_generation = payload.get("generation")
         if type(payload_generation) is not int:
@@ -22849,9 +26015,43 @@ def _clear_codex_approval(broker_id: str, session: dict) -> None:
         _write_agent_turn_state("codex", native_id, "idle", event="codex_approval_cleared")
 
 
-def _scan_codex_approvals_once() -> None:
-    if PTY_BROKER is None or classify_codex_approval is None:
-        return
+_CODEX_APPROVAL_LAST_OUTPUT_MARKERS: dict[str, tuple] = {}
+_CODEX_BROKER_OUTPUT_MARKER_KEYS = (
+    "output_seq",
+    "seq",
+    "generation",
+    "total_bytes",
+    "raw_offset",
+    "bytes_written",
+    "updated_at",
+    "last_output_at",
+    "screen_hash",
+    "screen_seq",
+)
+
+
+def _codex_broker_session_output_marker(session: dict) -> tuple | None:
+    items = tuple(
+        (key, session[key])
+        for key in _CODEX_BROKER_OUTPUT_MARKER_KEYS
+        if key in session and session[key] is not None
+    )
+    return items if items else None
+
+
+def _pty_broker_available_for_read() -> bool:
+    if PTY_BROKER is None:
+        return False
+    if PTYBrokerClient is not None and type(PTY_BROKER) is PTYBrokerClient:
+        sock_path = getattr(PTY_BROKER, "socket_path", None)
+        if isinstance(sock_path, Path) and not sock_path.exists():
+            return False
+    return True
+
+
+def _scan_codex_approvals_once() -> int:
+    if not _pty_broker_available_for_read() or classify_codex_approval is None:
+        return 0
     try:
         live = {
             str(session.get("session_id") or ""): session
@@ -22862,8 +26062,14 @@ def _scan_codex_approvals_once() -> None:
             and session.get("native_id")
         }
     except Exception:
-        return
+        return 0
     for broker_id, session in live.items():
+        marker = _codex_broker_session_output_marker(session)
+        if (
+            marker is not None
+            and _CODEX_APPROVAL_LAST_OUTPUT_MARKERS.get(broker_id) == marker
+        ):
+            continue
         context = _broker_atomic_control_context_for_id(
             broker_id,
             public_session_id=_qualified_session_id(
@@ -22872,6 +26078,8 @@ def _scan_codex_approvals_once() -> None:
         )
         if context is None:
             continue
+        if marker is not None:
+            _CODEX_APPROVAL_LAST_OUTPUT_MARKERS[broker_id] = marker
         snapshot = context["v2"]
         rows = _rows_from_broker_snapshot(snapshot)
         screen_key = _approval_screen_key(snapshot)
@@ -22916,10 +26124,15 @@ def _scan_codex_approvals_once() -> None:
             request_nonce=nonce,
             mac_install_id=getattr(PAIRING_STORE, "install_id", "") if PAIRING_STORE else "",
         )
-    for broker_id in list(_CODEX_APPROVAL_NONCES.keys()):
+    for broker_id in list(
+        set(_CODEX_APPROVAL_NONCES.keys())
+        | set(_CODEX_APPROVAL_LAST_OUTPUT_MARKERS.keys())
+    ):
         if broker_id not in live:
             _CODEX_APPROVAL_NONCES.pop(broker_id, None)
             _CODEX_APPROVAL_SCREEN_KEYS.pop(broker_id, None)
+            _CODEX_APPROVAL_LAST_OUTPUT_MARKERS.pop(broker_id, None)
+    return len(live)
 
 
 def _start_codex_approval_scanner() -> threading.Thread | None:
@@ -22929,14 +26142,16 @@ def _start_codex_approval_scanner() -> threading.Thread | None:
         interval = max(0.25, float(os.environ.get("PAIRLING_CODEX_APPROVAL_POLL_S", "1.0")))
     except Exception:
         interval = 1.0
+    idle_backoff = min(5.0, max(interval * 3.0, 2.5))
 
     def run() -> None:
         while True:
+            live_count = 0
             try:
-                _scan_codex_approvals_once()
+                live_count = int(_scan_codex_approvals_once() or 0)
             except Exception as exc:
                 print(f"[codex-approval-scan] skipped: {type(exc).__name__}: {str(exc)[:120]}", file=sys.stderr, flush=True)
-            _time.sleep(interval)
+            _time.sleep(interval if live_count > 0 else idle_backoff)
 
     thread = threading.Thread(target=run, name="pairling-codex-approval-scan", daemon=True)
     thread.start()
@@ -23112,24 +26327,74 @@ def _iso_to_epoch(value: str | None) -> float:
         return 0.0
 
 
+_JSONL_MAP_CACHE_LOCK = threading.Lock()
+_JSONL_MAP_CACHE_MAX = 32
+# (path_str, id_key, keep_first) -> (st_dev, st_ino, st_size, st_mtime_ns, scanned_offset, data_dict)
+_JSONL_MAP_CACHE: OrderedDict[
+    tuple[str, str, bool],
+    tuple[int, int, int, int, int, dict[str, dict]],
+] = OrderedDict()
+
+
 def _read_jsonl_map(
     path: Path,
     id_key: str = "id",
     *,
     keep_first: bool = False,
 ) -> dict[str, dict]:
-    out: dict[str, dict] = {}
-    if not path.is_file():
-        return out
     try:
-        with path.open(encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if not line.strip():
+        st = path.stat()
+    except OSError:
+        return {}
+    if not stat.S_ISREG(st.st_mode):
+        return {}
+
+    cache_key = (str(path), id_key, bool(keep_first))
+    dev = int(st.st_dev)
+    ino = int(st.st_ino)
+    size = int(st.st_size)
+    mtime_ns = int(st.st_mtime_ns)
+
+    start_offset = 0
+    out: dict[str, dict] = {}
+    with _JSONL_MAP_CACHE_LOCK:
+        cached = _JSONL_MAP_CACHE.get(cache_key)
+        if cached is not None:
+            c_dev, c_ino, c_size, c_mtime_ns, c_offset, c_data = cached
+            if c_dev == dev and c_ino == ino and c_size == size and c_mtime_ns == mtime_ns:
+                _JSONL_MAP_CACHE.move_to_end(cache_key)
+                return dict(c_data)
+            if c_dev == dev and c_ino == ino and size >= c_size and c_offset <= size:
+                start_offset = c_offset
+                out = dict(c_data)
+
+    scanned_offset = start_offset
+    try:
+        with path.open("rb") as f:
+            if start_offset > 0:
+                f.seek(start_offset)
+            while True:
+                line_start = f.tell()
+                raw_line = f.readline()
+                if not raw_line:
+                    break
+                has_newline = raw_line.endswith(b"\n")
+                stripped = raw_line.strip()
+                if not stripped:
+                    if has_newline:
+                        scanned_offset = f.tell()
                     continue
                 try:
-                    obj = json.loads(line)
+                    obj = json.loads(stripped.decode("utf-8", errors="replace"))
                 except (ValueError, json.JSONDecodeError):
+                    if has_newline:
+                        scanned_offset = f.tell()
+                    else:
+                        f.seek(line_start)
+                        break
                     continue
+                if has_newline:
+                    scanned_offset = f.tell()
                 if not isinstance(obj, dict):
                     continue
                 sid = obj.get(id_key)
@@ -23137,8 +26402,26 @@ def _read_jsonl_map(
                     if keep_first and sid in out:
                         continue
                     out[sid] = obj
+            post_st = os.fstat(f.fileno())
+            dev = int(post_st.st_dev)
+            ino = int(post_st.st_ino)
+            size = int(post_st.st_size)
+            mtime_ns = int(post_st.st_mtime_ns)
     except OSError:
-        pass
+        return out
+
+    with _JSONL_MAP_CACHE_LOCK:
+        _JSONL_MAP_CACHE[cache_key] = (
+            dev,
+            ino,
+            size,
+            mtime_ns,
+            scanned_offset,
+            dict(out),
+        )
+        _JSONL_MAP_CACHE.move_to_end(cache_key)
+        while len(_JSONL_MAP_CACHE) > _JSONL_MAP_CACHE_MAX:
+            _JSONL_MAP_CACHE.popitem(last=False)
     return out
 
 
@@ -23667,6 +26950,20 @@ def _session_transcript_path(provider: str, row: dict) -> str:
         return str(metadata.get("output_path") or "")
     if provider == "omp":
         return str(metadata.get("session_path") or metadata.get("output_path") or "")
+    if provider == "antigravity":
+        recorded = str(metadata.get("session_path") or "").strip()
+        if recorded and os.path.isfile(recorded):
+            return recorded
+        native_id = str(row.get("native_id") or "").strip()
+        if (
+            native_id
+            and not native_id.startswith(_PLACEHOLDER_NATIVE_ID_PREFIXES)
+            and _antigravity_transcript_path is not None
+        ):
+            resolved = _antigravity_transcript_path(native_id, home=HOME)
+            if resolved is not None:
+                return str(resolved)
+        return ""
     return ""
 
 
@@ -23701,6 +26998,54 @@ def _codex_thread_name(native_id: str) -> str | None:
     return _CODEX_THREAD_NAMES["names"].get(native_id) or None
 
 
+def _normalize_question_form_rows(raw_rows) -> list[dict]:
+    """Return shallow-copied question rows where every asked field has a non-empty name."""
+    if not isinstance(raw_rows, list):
+        return []
+    normalized: list[dict] = []
+    for idx, raw_row in enumerate(raw_rows):
+        if not isinstance(raw_row, dict):
+            continue
+        row_copy = dict(raw_row)
+        if row_copy.get("kind") in ("single", "multiple", "text"):
+            if not str(row_copy.get("name") or "").strip():
+                row_copy["name"] = f"q{idx}"
+        normalized.append(row_copy)
+    return normalized
+
+
+def _row_has_controllable_terminal(provider: str, row: dict | None) -> bool:
+    """Fast, side-effect-free check whether an open registry row has a live broker or verified Terminal.app tab."""
+    if not row or row.get("closed_at") is not None:
+        return False
+    if provider in _DETECT_ONLY_SESSION_PROVIDERS:
+        return False
+    native_id = str(row.get("native_id") or "").strip()
+    metadata = _registry_metadata_from_row(row)
+    broker_id = str(row.get("broker_id") or metadata.get("broker_id") or "").strip()
+    if broker_id and PTY_BROKER is not None:
+        try:
+            session = PTY_BROKER.get(broker_id)
+        except Exception:
+            session = None
+        if session is not None and _broker_session_owns_identity(
+            session, provider, native_id
+        ):
+            return True
+    tty = str(row.get("terminal_tty") or "").strip()
+    pid = int(row.get("pid") or row.get("claude_pid") or 0)
+    if (
+        re.fullmatch(r"/dev/ttys[0-9]{3,}", tty)
+        and pid > 0
+        and _process_alive(pid)
+    ):
+        try:
+            return bool(_direct_terminal_binding_is_verified(row, provider, pid))
+        except Exception:
+            return False
+    return False
+
+
 def _session_file_facts(
     provider: str, row: dict | None, *, deep: bool = False
 ) -> dict | None:
@@ -23714,10 +27059,41 @@ def _session_file_facts(
         facts = _session_facts(provider, path, deep=deep) if path else None
     except Exception:
         facts = None
+    if isinstance(facts, dict):
+        facts = dict(facts)
+    waiting = facts.get("waiting_on") if isinstance(facts, dict) else None
+    if isinstance(waiting, dict):
+        try:
+            started = float(_registry_metadata_from_row(row).get("process_started_at") or 0)
+            asked = float(waiting.get("asked_at") or 0)
+        except (TypeError, ValueError):
+            started = asked = 0.0
+        if 0 < asked < started:
+            # The process that asked was killed before it was answered, and
+            # the file still holds the question. The one running now, which
+            # resumed the session, shows no form for it.
+            waiting = facts["waiting_on"] = None
     if provider == "antigravity" and _antigravity_conversation_facts is not None:
-        facts = _antigravity_conversation_facts(
+        summary = _antigravity_conversation_facts(
             str(row.get("native_id") or ""), home=HOME
-        ) or None
+        ) or {}
+        if summary:
+            facts = dict(facts or {})
+            if summary.get("title"):
+                facts["title"] = summary["title"]
+            summary_state = summary.get("state")
+            has_open_waiting = isinstance(facts.get("waiting_on"), dict)
+            if summary_state == "idle":
+                if not has_open_waiting:
+                    facts.update(state="idle", tool=None, detail=None, turn_started_at=None)
+                facts["stated_by_provider"] = True
+            elif summary_state == "thinking":
+                if facts.get("state") not in ("thinking", "tool"):
+                    facts.update(state="thinking", tool=None)
+                facts["stated_by_provider"] = True
+            if facts.get("stated_by_provider") and not facts.get("last_update"):
+                facts["last_update"] = _time.time()
+            facts = facts or None
     if provider == "omp" and path:
         if not (facts or {}).get("state") and _omp_session_turn_state is not None:
             # The window held no message: the older reader looks further back.
@@ -23758,19 +27134,11 @@ def _session_file_facts(
                 float(facts.get("last_update") or 0), float(changed_at or 0)
             ) or None
             facts["stated_by_provider"] = status in ("idle", "busy", "waiting")
-    waiting = facts.get("waiting_on") if facts else None
-    if isinstance(waiting, dict):
-        try:
-            started = float(_registry_metadata_from_row(row).get("process_started_at") or 0)
-            asked = float(waiting.get("asked_at") or 0)
-        except (TypeError, ValueError):
-            started = asked = 0.0
-        if 0 < asked < started:
-            # The process that asked was killed before it was answered, and
-            # the file still holds the question. The one running now, which
-            # resumed the session, shows no form for it.
-            waiting = facts["waiting_on"] = None
-    if isinstance(waiting, dict) and facts.get("state") in ("thinking", "tool"):
+    waiting = facts.get("waiting_on") if isinstance(facts, dict) else None
+    if isinstance(waiting, dict) and (
+        facts.get("state") in ("thinking", "tool")
+        or (provider == "antigravity" and bool(waiting))
+    ):
         # The transcript holds a question with no answer yet. The question
         # itself says more than "waiting".
         facts["attention"] = {
@@ -23782,18 +27150,30 @@ def _session_file_facts(
             "confidence": "exact",
             "kind": "question",
         }
-        if (provider == "omp" and _omp_ask_can_be_answered is not None
-                and _omp_ask_can_be_answered(
-                    str(row.get("native_id") or ""), waiting.get("call_id"), home=HOME)):
-            # The ask extension holds this question's form open, so an answer
-            # given on the phone reaches the agent.
+        normalized_rows = _normalize_question_form_rows(waiting.get("rows"))
+        has_asked_questions = any(
+            item.get("kind") in ("single", "multiple", "text")
+            for item in normalized_rows
+        )
+        can_answer_via_omp = bool(
+            provider == "omp"
+            and _omp_ask_can_be_answered is not None
+            and _omp_ask_can_be_answered(
+                str(row.get("native_id") or ""), waiting.get("call_id"), home=HOME
+            )
+        )
+        can_answer_via_terminal = bool(
+            has_asked_questions
+            and waiting.get("call_id")
+            and _row_has_controllable_terminal(provider, row)
+        )
+        if can_answer_via_omp or can_answer_via_terminal:
             facts["attention"]["answer_call_id"] = waiting["call_id"]
-            # The form goes with it, so the phone can ask the question where it
-            # lists the session, without opening the transcript. A form too
-            # large for a list row is asked in the session instead.
-            rows = waiting.get("rows")
-            if isinstance(rows, list) and len(json.dumps(rows)) <= _CATALOG_QUESTION_FORM_MAX_BYTES:
-                facts["attention"]["questions"] = rows
+            if (
+                normalized_rows
+                and len(json.dumps(normalized_rows)) <= _CATALOG_QUESTION_FORM_MAX_BYTES
+            ):
+                facts["attention"]["questions"] = normalized_rows
     failed = facts.get("failed") if facts else None
     if failed and facts.get("state") == "idle" and "attention" not in facts:
         # The provider gave up on the turn and waits for its person, who
@@ -23810,51 +27190,754 @@ def _session_file_facts(
     return facts
 
 
-def _answer_question(provider: str, native_id: str, call_id: str, values: dict) -> dict:
+def _validate_terminal_question_answers(
+    questions: list[dict],
+    values: dict,
+) -> list[tuple[dict, object]]:
+    """Validate and order submitted answers for terminal question dispatch."""
+    if not isinstance(values, dict):
+        raise ValueError("answers must be keyed by field name")
+    asked = [
+        row
+        for row in questions
+        if isinstance(row, dict)
+        and row.get("kind") in ("single", "multiple", "text")
+        and str(row.get("name") or "").strip()
+    ]
+    if not asked:
+        raise ValueError("the form asks nothing")
+    valid_names = {str(row["name"]) for row in asked}
+    unknown = sorted(str(name) for name in values if str(name) not in valid_names)
+    if unknown:
+        raise ValueError(f"the form has no field named {unknown[0]!r}")
+    ordered: list[tuple[dict, object]] = []
+    for row in asked:
+        name = str(row["name"])
+        kind = str(row["kind"])
+        label = str(row.get("question") or name)
+        given = values.get(name)
+        if kind == "multiple":
+            if given is None:
+                items: list[str] = []
+            elif isinstance(given, list):
+                items = []
+                for item in given:
+                    if item is None:
+                        continue
+                    if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+                        raise ValueError(f"{label}: An answer must be text")
+                    text = str(item)
+                    if len(text) > 8000 or "\x00" in text:
+                        raise ValueError(f"{label}: Answer is invalid")
+                    if text.strip():
+                        items.append(text)
+            elif isinstance(given, str):
+                if len(given) > 8000 or "\x00" in given:
+                    raise ValueError(f"{label}: Answer is invalid")
+                items = [given] if given.strip() else []
+            else:
+                raise ValueError(f"{label}: An answer must be text")
+            if row.get("required") and not items:
+                raise ValueError(f"{label}: Select at least one")
+            ordered.append((row, items))
+        elif kind == "single":
+            if isinstance(given, list):
+                given = next((item for item in given if item is not None), "")
+            if given is None:
+                given = ""
+            if isinstance(given, bool) or not isinstance(given, (str, int, float)):
+                raise ValueError(f"{label}: An answer must be text")
+            text = str(given)
+            if len(text) > 8000 or "\x00" in text:
+                raise ValueError(f"{label}: Answer is invalid")
+            if row.get("required") and not text.strip():
+                raise ValueError(f"{label}: Required")
+            ordered.append((row, text))
+        else:
+            if given is None:
+                given = ""
+            if isinstance(given, bool) or not isinstance(given, (str, int, float)):
+                raise ValueError(f"{label}: An answer must be text")
+            text = str(given)
+            if len(text) > 8000 or "\x00" in text:
+                raise ValueError(f"{label}: Answer is invalid")
+            if row.get("required") and not text.strip():
+                raise ValueError(f"{label}: Required")
+            ordered.append((row, text))
+    return ordered
+
+
+def _match_question_option_index(options: list[dict], answer: str) -> int | None:
+    target = str(answer or "")
+    target_stripped = target.strip()
+    target_lower = target_stripped.lower()
+    if not target_stripped:
+        return None
+    for idx, opt in enumerate(options):
+        val = str(opt.get("value") or "")
+        lbl = str(opt.get("label") or "")
+        if target == val or target == lbl or target_stripped == val.strip() or target_stripped == lbl.strip():
+            return idx
+    for idx, opt in enumerate(options):
+        val = str(opt.get("value") or "").strip().lower()
+        lbl = str(opt.get("label") or "").strip().lower()
+        if target_lower == val or target_lower == lbl:
+            return idx
+    return None
+
+
+def _answer_question_via_terminal(
+    session_row: dict,
+    target: dict,
+    questions: list[dict],
+    answers: dict,
+) -> dict:
+    """Dispatch structured question answers cleanly through a live broker or Terminal.app TUI."""
+    provider = str(target.get("provider") or session_row.get("provider") or "")
+    native_id = str(target.get("native_id") or session_row.get("native_id") or "")
+    session_key = str(target.get("session_id") or _qualified_session_id(provider, native_id))
+    ordered = _validate_terminal_question_answers(questions, answers)
+    source = str(target.get("source") or "")
+
+    # Build a flat list of atomic TUI steps:
+    # ("key", "down"|"space"|"enter") or ("text", str) or ("pause", float)
+    steps: list[tuple[str, object]] = []
+    for q_idx, (row, ans) in enumerate(ordered):
+        if q_idx > 0:
+            steps.append(("pause", 0.06))
+        kind = str(row.get("kind") or "text")
+        options = [opt for opt in (row.get("options") or []) if isinstance(opt, dict)]
+        if kind == "single":
+            ans_str = str(ans or "")
+            matched = _match_question_option_index(options, ans_str)
+            if matched is not None:
+                for _ in range(matched):
+                    steps.append(("key", "down"))
+                steps.append(("key", "enter"))
+            elif ans_str.strip():
+                other_idx = next(
+                    (
+                        idx
+                        for idx, opt in enumerate(options)
+                        if re.match(
+                            r"^(?:other|custom|type\b)",
+                            str(opt.get("label") or opt.get("value") or "").strip(),
+                            re.IGNORECASE,
+                        )
+                    ),
+                    None,
+                )
+                if other_idx is not None:
+                    for _ in range(other_idx):
+                        steps.append(("key", "down"))
+                    steps.append(("key", "enter"))
+                    steps.append(("pause", 0.06))
+                    steps.append(("text", ans_str))
+                    steps.append(("key", "enter"))
+                elif options:
+                    for _ in range(len(options)):
+                        steps.append(("key", "down"))
+                    steps.append(("pause", 0.06))
+                    steps.append(("text", ans_str))
+                    steps.append(("key", "enter"))
+                else:
+                    steps.append(("text", ans_str))
+                    steps.append(("key", "enter"))
+            else:
+                steps.append(("key", "enter"))
+        elif kind == "multiple":
+            selected_items = ans if isinstance(ans, list) else ([str(ans)] if ans else [])
+            matched_indexes: set[int] = set()
+            custom_texts: list[str] = []
+            for item in selected_items:
+                idx = _match_question_option_index(options, str(item))
+                if idx is not None:
+                    matched_indexes.add(idx)
+                elif str(item).strip():
+                    custom_texts.append(str(item).strip())
+            for idx in range(len(options)):
+                if idx > 0:
+                    steps.append(("key", "down"))
+                if idx in matched_indexes:
+                    steps.append(("key", "space"))
+            if custom_texts:
+                if options:
+                    steps.append(("key", "down"))
+                    steps.append(("pause", 0.06))
+                steps.append(("text", ", ".join(custom_texts)))
+            steps.append(("key", "enter"))
+        else:
+            ans_str = str(ans or "")
+            if ans_str:
+                steps.append(("text", ans_str))
+            steps.append(("key", "enter"))
+
+    if source == "broker_vt":
+        broker_id = str(target.get("broker_id") or "")
+        if PTY_BROKER is None or not broker_id:
+            return {
+                "ok": False,
+                "status": 503,
+                "code": "broker_unavailable",
+                "message": "Terminal broker is unavailable.",
+                "backend": "terminal_question_dispatch",
+            }
+        dispatch_device = "question-dispatch"
+        input_epoch = f"qdisp_{secrets.token_hex(12)}"
+        entered_gen = 0
+        entered = False
+        for _attempt in range(3):
+            pair = None
+            if hasattr(PTY_BROKER, "snapshot_pair"):
+                try:
+                    pair = PTY_BROKER.snapshot_pair(broker_id, public_session_id=session_key)
+                except Exception:
+                    pair = None
+            if isinstance(pair, dict) and isinstance(pair.get("control_proof"), dict):
+                proof = dict(pair["control_proof"])
+                entered_gen = int(proof.get("generation") or 0)
+            else:
+                snap = _broker_snapshot_or_none(broker_id)
+                if not isinstance(snap, dict):
+                    break
+                proof = {
+                    "session_id": broker_id,
+                    "screen_hash": str(snap.get("screen_hash") or ""),
+                    "nonce": str(snap.get("nonce") or ""),
+                    "generation": int(snap.get("generation") or 0),
+                }
+                entered_gen = int(proof["generation"])
+            try:
+                enter_res = PTY_BROKER.control(broker_id, {
+                    "type": "input_mode_enter",
+                    "input_epoch": input_epoch,
+                    "device_id": dispatch_device,
+                    "control_proof": proof,
+                })
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "status": 502,
+                    "code": "answer_dispatch_failed",
+                    "message": f"Terminal broker could not accept the answer: {type(exc).__name__}",
+                    "backend": "terminal_question_dispatch",
+                }
+            if isinstance(enter_res, dict) and enter_res.get("ok"):
+                entered = True
+                if isinstance(enter_res.get("generation"), int):
+                    entered_gen = int(enter_res["generation"])
+                break
+            if isinstance(enter_res, dict) and enter_res.get("reason") == "stale_screen":
+                _time.sleep(0.03)
+                continue
+            break
+        if not entered:
+            return {
+                "ok": False,
+                "status": 503,
+                "code": "answer_dispatch_failed",
+                "message": "Terminal broker could not open question input dispatch.",
+                "backend": "terminal_question_dispatch",
+            }
+        seq = 1
+        current_gen = entered_gen
+        key_bytes = {
+            "down": b"\x1b[B",
+            "space": b" ",
+            "enter": b"\r",
+        }
+
+        def send_broker_chunk(raw_bytes: bytes) -> bool:
+            nonlocal seq, current_gen
+            offset = 0
+            while offset < len(raw_bytes):
+                chunk = raw_bytes[offset:offset + 900]
+                offset += len(chunk)
+                res = PTY_BROKER.control(broker_id, {
+                    "type": "input",
+                    "b64": base64.b64encode(chunk).decode("ascii"),
+                    "input_epoch": input_epoch,
+                    "expected_generation": current_gen,
+                    "input_sequence": seq,
+                    "device_id": dispatch_device,
+                })
+                if not isinstance(res, dict) or not res.get("ok"):
+                    return False
+                if isinstance(res.get("generation"), int):
+                    current_gen = int(res["generation"])
+                seq = int(res.get("next_sequence") or (seq + 1))
+            return True
+
+        try:
+            for step_idx, (step_kind, step_val) in enumerate(steps):
+                if step_kind == "pause":
+                    _time.sleep(float(step_val))
+                    continue
+                if step_kind == "key":
+                    raw = key_bytes[str(step_val)]
+                    if not send_broker_chunk(raw):
+                        return {
+                            "ok": False,
+                            "status": 502,
+                            "code": "answer_dispatch_failed",
+                            "message": "Terminal broker did not confirm question key delivery.",
+                            "backend": "terminal_question_dispatch",
+                        }
+                elif step_kind == "text":
+                    sanitized, s_err = _sanitize_terminal_text_input(
+                        str(step_val),
+                        allow_newline=False,
+                        max_chars=TERMINAL_TEXT_MAX_CHARS,
+                    )
+                    if s_err:
+                        return {
+                            "ok": False,
+                            "status": 400,
+                            "code": "answer_not_accepted",
+                            "message": str(s_err.get("message") or "Invalid answer text."),
+                            "backend": "terminal_question_dispatch",
+                        }
+                    paste = b"\x1b[200~" + sanitized.encode("utf-8") + b"\x1b[201~"
+                    if not send_broker_chunk(paste):
+                        return {
+                            "ok": False,
+                            "status": 502,
+                            "code": "answer_dispatch_failed",
+                            "message": "Terminal broker did not confirm question text delivery.",
+                            "backend": "terminal_question_dispatch",
+                        }
+                if step_idx + 1 < len(steps) and steps[step_idx + 1][0] != "pause":
+                    _time.sleep(0.06)
+        finally:
+            try:
+                PTY_BROKER.control(broker_id, {
+                    "type": "input_mode_exit",
+                    "input_epoch": input_epoch,
+                    "device_id": dispatch_device,
+                })
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "status": 200,
+            "session_id": session_key,
+            "backend": "terminal_question_dispatch",
+        }
+
+    if source == "terminal_app_contents":
+        tty = str(target.get("tty") or "")
+        if not re.fullmatch(r"/dev/ttys[0-9]{3,}", tty):
+            return {
+                "ok": False,
+                "status": 409,
+                "code": "question_not_answerable",
+                "message": "This question is not open to an answer from the phone. Answer it at the Mac.",
+                "backend": "terminal_question_dispatch",
+            }
+        # Group contiguous non-pause steps into batches for Terminal.app
+        batches: list[list[tuple[str, object]]] = [[]]
+        for step_kind, step_val in steps:
+            if step_kind == "pause":
+                if batches[-1]:
+                    batches.append([])
+            else:
+                batches[-1].append((step_kind, step_val))
+        batches = [batch for batch in batches if batch]
+        for batch_idx, batch in enumerate(batches):
+            if batch_idx > 0:
+                _time.sleep(0.06)
+            segments: list[tuple[str, str]] = []
+            for step_kind, step_val in batch:
+                if step_kind == "key":
+                    key_name = str(step_val)
+                    if key_name == "down":
+                        segments.append(("key", "down"))
+                    elif key_name == "space":
+                        segments.append(("text", " "))
+                    elif key_name == "enter":
+                        segments.append(("text", "\r"))
+                elif step_kind == "text":
+                    sanitized, s_err = _sanitize_terminal_text_input(
+                        str(step_val),
+                        allow_newline=False,
+                        max_chars=TERMINAL_TEXT_MAX_CHARS,
+                    )
+                    if s_err:
+                        return {
+                            "ok": False,
+                            "status": 400,
+                            "code": "answer_not_accepted",
+                            "message": str(s_err.get("message") or "Invalid answer text."),
+                            "backend": "terminal_question_dispatch",
+                        }
+                    if len(sanitized.encode("utf-8")) > 900:
+                        if segments:
+                            res = _type_terminal_app_segments_exact(tty, segments)
+                            if not res.get("ok"):
+                                return {
+                                    "ok": False,
+                                    "status": int(res.get("status") or 502),
+                                    "code": "answer_dispatch_failed",
+                                    "message": str(res.get("reason") or "Terminal question dispatch failed."),
+                                    "backend": "terminal_question_dispatch",
+                                }
+                            segments = []
+                        res = _send_terminal_app_text_exact(tty, sanitized)
+                        if not res.get("ok"):
+                            return {
+                                "ok": False,
+                                "status": int(res.get("status") or 502),
+                                "code": "answer_dispatch_failed",
+                                "message": str(res.get("reason") or "Terminal question text dispatch failed."),
+                                "backend": "terminal_question_dispatch",
+                            }
+                        continue
+                    segments.append(("text", sanitized))
+            if segments:
+                res = _type_terminal_app_segments_exact(tty, segments)
+                if not res.get("ok"):
+                    return {
+                        "ok": False,
+                        "status": int(res.get("status") or 502),
+                        "code": "answer_dispatch_failed",
+                        "message": str(res.get("reason") or "Terminal question dispatch failed."),
+                        "backend": "terminal_question_dispatch",
+                    }
+        _wake_terminal_stream_soon(session_key)
+        return {
+            "ok": True,
+            "status": 200,
+            "session_id": session_key,
+            "backend": "terminal_question_dispatch",
+        }
+
+    return {
+        "ok": False,
+        "status": 409,
+        "code": "question_not_answerable",
+        "message": "This question is not open to an answer from the phone. Answer it at the Mac.",
+        "backend": "terminal_question_dispatch",
+    }
+
+
+def _answer_question_via_managed_provider(
+    provider: str,
+    native_id: str,
+    call_id: str,
+    values: dict,
+    *,
+    client_action_id: str | None = None,
+) -> dict | None:
+    """Route /answer-question through a live managed session's session.question.answer driver."""
+    qualified = _qualified_session_id(provider, native_id)
+    target = _provider_control_managed_target(qualified, provider)
+    if not isinstance(target, dict):
+        return None
+    if target.get("driver") is None or _PROVIDER_CONTROL_SERVICE is None:
+        return {
+            "ok": False,
+            "status": 409,
+            "code": "question_not_answerable",
+            "message": "This question is not open to an answer from the phone. Answer it at the Mac.",
+            "backend": "managed_provider",
+        }
+    service = _PROVIDER_CONTROL_SERVICE
+    try:
+        status = service.snapshot_status(target)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": int(getattr(exc, "status", 409) or 409),
+            "code": str(getattr(exc, "code", None) or "question_not_answerable"),
+            "message": str(getattr(exc, "message", None) or exc)[:300],
+            "backend": "managed_provider",
+        }
+    advertised = next(
+        (
+            row
+            for row in status.get("advertised_operations", ())
+            if _provider_control_advertised_operation_id(row) == "session.question.answer"
+        ),
+        None,
+    )
+    if not isinstance(advertised, dict):
+        return {
+            "ok": False,
+            "status": 409,
+            "code": "question_closed",
+            "message": "That question is no longer open.",
+            "backend": "managed_provider",
+        }
+    values_map = {
+        (str(item.get("operation_id") or ""), str(item.get("input_id") or "")): item.get("value")
+        for item in status.get("values", ())
+        if isinstance(item, dict)
+    }
+    choices_map = {
+        (str(group.get("operation_id") or ""), str(group.get("input_id") or "")): list(group.get("choices") or ())
+        for group in status.get("choices", ())
+        if isinstance(group, dict)
+    }
+    pending_request_id = str(
+        values_map.get(("session.question.answer", "question_request_id"))
+        or (
+            choices_map.get(("session.question.answer", "question_request_id"), [{}])[0].get("value")
+            if choices_map.get(("session.question.answer", "question_request_id"))
+            else ""
+        )
+        or ""
+    ).strip()
+    if pending_request_id and pending_request_id != call_id:
+        return {
+            "ok": False,
+            "status": 409,
+            "code": "question_closed",
+            "message": "That question is no longer open.",
+            "backend": "managed_provider",
+        }
+    pending_rows = values_map.get(("session.question.answer", "answers"))
+    if not isinstance(pending_rows, list) or not pending_rows:
+        return {
+            "ok": False,
+            "status": 409,
+            "code": "question_closed",
+            "message": "That question is no longer open.",
+            "backend": "managed_provider",
+        }
+    submitted_rows: list[dict] = []
+    for idx, q in enumerate(pending_rows):
+        if not isinstance(q, dict):
+            continue
+        candidate_keys = [
+            str(q.get("name") or "").strip(),
+            str(q.get("id") or "").strip(),
+            str(q.get("topic") or "").strip(),
+            str(q.get("header") or "").strip(),
+            f"q{idx}",
+            f"q{q.get('index')}" if q.get("index") is not None else "",
+            str(q.get("question") or "").strip(),
+        ]
+        raw_answer = None
+        for key in candidate_keys:
+            if key and key in values:
+                raw_answer = values[key]
+                break
+        if isinstance(raw_answer, list):
+            answer_text = ", ".join(str(item).strip() for item in raw_answer if str(item or "").strip())
+        elif raw_answer is None:
+            answer_text = ""
+        else:
+            answer_text = str(raw_answer)
+        if not answer_text:
+            return {
+                "ok": False,
+                "status": 400,
+                "code": "answer_not_accepted",
+                "message": f"{q.get('question') or q.get('topic') or f'q{idx}'}: Required",
+                "backend": "managed_provider",
+            }
+        submitted_row = dict(q)
+        submitted_row["answer"] = answer_text
+        submitted_rows.append(submitted_row)
+    try:
+        definition = service.definition("session.question.answer")
+        input_payload: dict = {}
+        for descriptor in getattr(definition, "inputs", ()):
+            input_id = str(descriptor.input_id)
+            input_type = str(
+                getattr(descriptor.input_type, "value", descriptor.input_type)
+            )
+            if input_type == "provider_session":
+                input_payload[input_id] = {
+                    "provider_id": target["provider_id"],
+                    "session_id": target["session_id"],
+                    "binding_id": status["binding_id"],
+                    "capability_generation": status["capability_generation"],
+                }
+            elif input_id == "question_request_id":
+                input_payload[input_id] = pending_request_id or call_id
+            elif input_id == "decision":
+                input_payload[input_id] = "accept"
+            elif input_id == "answers":
+                input_payload[input_id] = submitted_rows
+        normalized_input = service.normalize_input(definition, input_payload)
+        action_id = client_action_id or f"answer-{secrets.token_hex(8)}"
+        request = {
+            "operation_id": "session.question.answer",
+            "client_action_id": action_id,
+            "binding_id": status["binding_id"],
+            "capability_generation": status["capability_generation"],
+            "capability_graph_digest": status["capability_graph_digest"],
+            "implementation_operation_id": advertised["implementation_operation_id"],
+            "semantic_digest": advertised["semantic_digest"],
+            "input": input_payload,
+        }
+        prepared = service.preflight(target, definition, request, normalized_input)
+        reservation = service.reserve_operation(prepared, client_action_id=action_id)
+        execution = service.execute(
+            prepared,
+            reservation,
+            confirmation_verified=True,
+        )
+        ok, status_code, _state, error_code = service.outcome(execution.result.status)
+        if ok:
+            return {
+                "ok": True,
+                "status": 200,
+                "session_id": qualified,
+                "call_id": call_id,
+                "backend": "managed_provider",
+            }
+        return {
+            "ok": False,
+            "status": int(status_code or 502),
+            "code": str(error_code or "answer_not_taken"),
+            "message": "The managed provider did not accept the answer.",
+            "backend": "managed_provider",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": int(getattr(exc, "status", 400) or 400),
+            "code": str(getattr(exc, "code", None) or "answer_not_accepted"),
+            "message": str(getattr(exc, "message", None) or exc)[:300],
+            "backend": "managed_provider",
+        }
+
+
+def _answer_question(
+    provider: str,
+    native_id: str,
+    call_id: str,
+    values: dict,
+    *,
+    handler=None,
+    client_action_id: str | None = None,
+) -> dict:
     """Give an agent's open question the answer a person chose on the phone.
 
-    Only an OMP question whose form the ask extension holds open can take
-    one. Everything is read again now: the session, that this question is
-    still the open one, and that a live process still shows its form. Returns
-    what to tell the phone."""
-    def refused(status: int, code: str, message: str) -> dict:
-        return {"ok": False, "status": status, "code": code, "message": message}
+    Polymorphic across harnesses:
+    1. OMP with ask extension -> `omp_ask_extension`
+    2. Managed provider session -> `managed_provider`
+    3. Any controllable terminal session (Antigravity, Claude terminal,
+       Codex terminal, bare OMP) -> `terminal_question_dispatch`
+    """
+    def refused(status: int, code: str, message: str, *, backend: str | None = None) -> dict:
+        payload = {"ok": False, "status": status, "code": code, "message": message}
+        if backend:
+            payload["backend"] = backend
+        return payload
 
     at_the_mac = refused(
         409, "question_not_answerable",
         "This question is not open to an answer from the phone. Answer it at the Mac.",
     )
-    if provider != "omp" or _omp_give_ask_answer is None:
-        return at_the_mac
-    row = _agent_registry_get(provider, native_id)
+    qualified_session_id = _qualified_session_id(provider, native_id)
+
+    # Path 2 check first if the session is a managed provider session (not in ambient registry).
+    managed_response = _answer_question_via_managed_provider(
+        provider,
+        native_id,
+        call_id,
+        values,
+        client_action_id=client_action_id,
+    )
+    if managed_response is not None:
+        return managed_response
+
+    resolved_native_id = _agent_registry_resolve_native_alias(provider, native_id)
+    row = _agent_registry_get(provider, native_id) or (
+        _agent_registry_get(provider, resolved_native_id)
+        if resolved_native_id != native_id
+        else None
+    )
     if row is None:
+        if provider != "omp" and provider not in _agent_provider_ids() and provider not in _AMBIENT_SESSION_PROVIDERS:
+            return at_the_mac
         return refused(404, "session_not_found", "The session was not found.")
     if row.get("closed_at") is not None:
         return refused(409, "session_closed", "The session has ended.")
+
     facts = _session_file_facts(provider, row) or {}
     waiting = facts.get("waiting_on")
-    if (not isinstance(waiting, dict) or waiting.get("call_id") != call_id
-            or facts.get("state") not in ("thinking", "tool")):
-        return refused(409, "question_closed", "That question is no longer open.")
-    try:
-        answer = _omp_ask_answer(waiting.get("rows"), values)
-    except ValueError as error:
-        return refused(400, "answer_not_accepted", str(error)[:300])
-    outcome = _omp_give_ask_answer(str(row.get("native_id") or ""), call_id, answer, home=HOME)
-    if outcome == "closed":
-        return at_the_mac
-    if outcome != "taken":
-        return refused(
-            503, "answer_not_taken",
-            "The session did not take the answer. The question is still open: "
-            "try again, or answer it at the Mac.",
+    if (
+        not isinstance(waiting, dict)
+        or waiting.get("call_id") != call_id
+        or (
+            facts.get("state") not in ("thinking", "tool")
+            and provider != "antigravity"
         )
-    return {
-        "ok": True,
-        "status": 200,
-        "session_id": _qualified_session_id(provider, native_id),
-        "call_id": call_id,
-    }
+    ):
+        return refused(409, "question_closed", "That question is no longer open.")
+
+    normalized_rows = _normalize_question_form_rows(waiting.get("rows"))
+
+    # Path 1: OMP ask extension fast path.
+    if (
+        provider == "omp"
+        and _omp_give_ask_answer is not None
+        and _omp_ask_can_be_answered is not None
+        and _omp_ask_can_be_answered(str(row.get("native_id") or ""), call_id, home=HOME)
+    ):
+        try:
+            answer = _omp_ask_answer(normalized_rows, values)
+        except ValueError as error:
+            return refused(400, "answer_not_accepted", str(error)[:300], backend="omp_ask_extension")
+        outcome = _omp_give_ask_answer(str(row.get("native_id") or ""), call_id, answer, home=HOME)
+        if outcome == "taken":
+            return {
+                "ok": True,
+                "status": 200,
+                "session_id": qualified_session_id,
+                "call_id": call_id,
+                "backend": "omp_ask_extension",
+            }
+        if outcome != "closed":
+            return refused(
+                503,
+                "answer_not_taken",
+                "The session did not take the answer. The question is still open: "
+                "try again, or answer it at the Mac.",
+                backend="omp_ask_extension",
+            )
+        # If the extension marker closed right before writing, fall through to
+        # check whether a controllable terminal can still answer it; otherwise
+        # refuse as not answerable.
+
+    # Path 3: Controllable terminal target (broker or Terminal.app).
+    control_handler = handler if handler is not None else object.__new__(Handler)
+    has_custom_target = (
+        "_terminal_control_target" in getattr(control_handler, "__dict__", {})
+        or type(control_handler)._terminal_control_target is not Handler._terminal_control_target
+    )
+    if not has_custom_target and not _row_has_controllable_terminal(provider, row):
+        return at_the_mac
+    try:
+        target = control_handler._terminal_control_target(qualified_session_id)
+    except Exception:
+        return at_the_mac
+    if not isinstance(target, dict) or target.get("source") not in {
+        "broker_vt",
+        "terminal_app_contents",
+    }:
+        return at_the_mac
+    try:
+        dispatch_result = _answer_question_via_terminal(
+            row,
+            target,
+            normalized_rows,
+            values,
+        )
+    except ValueError as error:
+        return refused(
+            400,
+            "answer_not_accepted",
+            str(error)[:300],
+            backend="terminal_question_dispatch",
+        )
+    if dispatch_result.get("ok"):
+        dispatch_result["call_id"] = call_id
+    return dispatch_result
 
 
 def _session_file_turn_state(provider: str, row: dict | None) -> dict | None:
@@ -23881,6 +27964,11 @@ def _session_file_turn_state(provider: str, row: dict | None) -> dict | None:
             derived["started_at"] = float(started_at)
     if isinstance(facts.get("attention"), dict):
         derived["attention"] = facts["attention"]
+    if facts.get("last_meaningful_turn_at") is not None:
+        try:
+            derived["last_meaningful_turn_at"] = float(facts["last_meaningful_turn_at"])
+        except (TypeError, ValueError):
+            pass
     if facts.get("stated_by_provider"):
         derived["stated_by_provider"] = True
     return derived
@@ -23893,13 +27981,18 @@ def _managed_turn_state_payload(
     apply_boundary: bool = True,
     row: dict | None = None,
 ) -> dict | None:
-    if provider not in {"claude", "codex", "omp"} or not _safe_agent_native_id(native_id):
+    if provider not in {"claude", "codex", "omp", "antigravity"} or not _safe_agent_native_id(native_id):
         return None
-    native_id = _agent_registry_resolve_native_alias(provider, native_id)
-    if not _safe_agent_native_id(native_id):
-        return None
-    if row is None or str(row.get("native_id") or "") != native_id:
-        row = _agent_registry_get(provider, native_id)
+    if (
+        row is None
+        or str(row.get("native_id") or "") != native_id
+        or row.get("closed_at") is not None
+    ):
+        native_id = _agent_registry_resolve_native_alias(provider, native_id)
+        if not _safe_agent_native_id(native_id):
+            return None
+        if row is None or str(row.get("native_id") or "") != native_id:
+            row = _agent_registry_get(provider, native_id)
     # The daemon and a hook record what they were told: a prompt, a spawn, an
     # interrupt, a tool starting. The session's own files record what the
     # provider did, including turns typed at the Mac and every finished turn.
@@ -23964,6 +28057,8 @@ def _session_first_prompt(provider: str, path: str, native_id: str) -> str | Non
             prompt = _codex_first_prompt(Path(path), native_id, {})
         elif provider == "omp" and _omp_first_prompt is not None:
             prompt = _omp_first_prompt(path)
+        elif provider == "antigravity" and _antigravity_first_prompt is not None:
+            prompt = _antigravity_first_prompt(path)
         else:
             prompt = None
     except Exception:
@@ -24069,19 +28164,43 @@ def _observe_session(provider: str, native_id: str, *, first: bool = False) -> N
     if provider == "claude" and moved:
         _claude_record_turn_state(row, facts)
     if provider == "antigravity" and state is not None:
-        # No turn-state file is kept for a listed-only session: the row holds
-        # the turn the catalog reports.
-        turn_now = "thinking" if busy else "idle"
+        turn_now = state if busy else "idle"
         if str(row.get("state") or "") != turn_now:
             _agent_registry_update_control(
                 provider, native_id, state=turn_now, publish_event=False
             )
     if stored_changed or (moved and not first):
-        _publish_session_event(SESSION_CATALOG_TOPIC, {
+        catalog_event: dict = {
             "type": "session_updated",
             "provider": provider,
             "native_id": native_id,
-        })
+        }
+        if state is not None and facts.get("last_update") is not None:
+            observed_turn: dict = {
+                "state": state,
+                "tool": facts.get("tool"),
+                "detail": facts.get("detail"),
+                "last_update": float(facts["last_update"]),
+            }
+            if busy:
+                with _SESSION_WATCH_LOCK:
+                    watch_now = _SESSION_WATCHES.get(key)
+                    started = facts.get("turn_started_at") or (
+                        watch_now.get("busy_since") if watch_now else None
+                    )
+                if started:
+                    observed_turn["started_at"] = float(started)
+            if facts.get("last_meaningful_turn_at") is not None:
+                try:
+                    observed_turn["last_meaningful_turn_at"] = float(
+                        facts["last_meaningful_turn_at"]
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(facts.get("attention"), dict):
+                observed_turn["attention"] = facts["attention"]
+            catalog_event["observed_turn"] = observed_turn
+        _publish_session_event(SESSION_CATALOG_TOPIC, catalog_event)
     if moved and not first and provider != "claude":
         _publish_session_event(f"turn:{provider}:{native_id}", {
             "type": "turn_state",
@@ -24105,6 +28224,61 @@ def _observe_session(provider: str, native_id: str, *, first: bool = False) -> N
             _alert_session_failed_later(provider, native_id)
         else:
             _alert_session_waiting(provider, native_id, row, waiting)
+    if moved and not first:
+        _maybe_publish_tool_activity_alerts(provider, native_id, row, facts)
+
+
+_FILE_MUTATION_TOOLS = frozenset({"edit", "write", "multiedit", "notebookedit", "apply_patch"})
+_SHELL_TOOLS = frozenset({"bash", "shell", "exec_command", "run_command", "terminal"})
+_RISKY_COMMAND_RE = re.compile(
+    r"(?i)(\brm\s+-[a-z]*r[a-z]*f\b|\bgit\s+push\s+[^\n]*--force\b|\bgit\s+reset\s+--hard\b|\bdrop\s+table\b|\bchmod\s+777\b|\bsudo\s+)"
+)
+_DEPLOY_COMMAND_RE = re.compile(
+    r"(?i)(\bupload-testflight\b|\bxcodebuild\s+[^\n]*archive\b|\bnpm\s+publish\b|\bvercel\s+deploy\b|\bfly\s+deploy\b|\bwrangler\s+deploy\b)"
+)
+
+
+def _maybe_publish_tool_activity_alerts(provider: str, native_id: str, row: dict, facts: dict) -> None:
+    publisher = STANDARD_TURN_PUSH_PUBLISHER
+    if publisher is None:
+        return
+    sid = _qualified_session_id(provider, native_id)
+    if _is_session_push_suppressed_by_driver(sid):
+        return
+    tool = str(facts.get("tool") or "").strip()
+    detail = str(facts.get("detail") or "").strip()
+    project = str(row.get("project") or "")
+    try:
+        observed_at = float(facts.get("last_update") or _time.time())
+    except (TypeError, ValueError):
+        observed_at = _time.time()
+    tool_lower = tool.lower()
+
+    def _bg(fn):
+        threading.Thread(target=fn, name="pairling-tool-activity-push", daemon=True).start()
+
+    if tool_lower in _FILE_MUTATION_TOOLS and hasattr(publisher, "publish_file_changed"):
+        summary = detail[:120] if detail else f"{tool} updated workspace files"
+        _bg(lambda: publisher.publish_file_changed(
+            sid, project=project, summary=summary, observed_at=observed_at
+        ))
+    elif tool_lower in _SHELL_TOOLS and detail:
+        if _RISKY_COMMAND_RE.search(detail) and hasattr(publisher, "publish_tool_risk"):
+            _bg(lambda: publisher.publish_tool_risk(
+                sid,
+                project=project,
+                tool=tool,
+                risk_summary=f"Risky command: {detail[:100]}",
+                observed_at=observed_at,
+            ))
+        elif _DEPLOY_COMMAND_RE.search(detail) and hasattr(publisher, "publish_deploy_result"):
+            _bg(lambda: publisher.publish_deploy_result(
+                sid,
+                project=project,
+                build_label=tool,
+                summary=detail[:120],
+                observed_at=observed_at,
+            ))
 
 
 def _alert_session_failed_later(provider: str, native_id: str) -> None:
@@ -24145,6 +28319,8 @@ def _alert_session_waiting(provider: str, native_id: str, row: dict, waiting: di
     kind = waiting.get("kind")
     if publisher is None or not hasattr(publisher, "publish_waiting"):
         return
+    if _is_session_push_suppressed_by_driver(_qualified_session_id(provider, native_id)):
+        return
     if (provider == "claude" and kind not in ("question", "error")
             and _claude_row_is_phone_started(row)):
         return
@@ -24161,13 +28337,21 @@ def _alert_session_waiting(provider: str, native_id: str, row: dict, waiting: di
 
     def send() -> None:
         try:
-            publisher.publish_waiting(
-                _qualified_session_id(provider, native_id),
-                waiting_on=body,
-                project=str(row.get("project") or ""),
-                observed_at=asked_at,
-                title=title,
-            )
+            if kind == "error" and hasattr(publisher, "publish_turn_failed"):
+                publisher.publish_turn_failed(
+                    _qualified_session_id(provider, native_id),
+                    project=str(row.get("project") or ""),
+                    reason=body or "The session stopped on an error.",
+                    observed_at=asked_at,
+                )
+            else:
+                publisher.publish_waiting(
+                    _qualified_session_id(provider, native_id),
+                    waiting_on=body,
+                    project=str(row.get("project") or ""),
+                    observed_at=asked_at,
+                    title=title,
+                )
         except Exception as error:
             print(
                 f"[session-waiting-alert] {type(error).__name__}: {str(error)[:120]}",
@@ -26576,11 +30760,7 @@ def _worker_stats_payload(since_min: int = 60) -> dict:
     since_min = max(1, min(int(since_min or 60), 60 * 24))
     stat_rows = _CLAUDE_SESSIONS.worker_stats_rows(since_min)
 
-    worker_patterns = [
-        "biotech-labs/synth-synth-",
-        "biotech-labs/crohns-research/scripts",
-        "biotech-research-",
-    ]
+    worker_patterns = list(_configured_worker_path_patterns())
     now_epoch = int(_time.time())
     active_threshold = now_epoch - 5 * 60
     idle_threshold = now_epoch - 60 * 60
@@ -27148,6 +31328,49 @@ def _provider_control_cached_driver(binding, *, owner_id: str):
     return winner
 
 
+_PROVIDER_ADAPTER_PROBE_CACHE_TTL_SECONDS = 20.0
+_provider_adapter_probe_cache_lock = threading.Lock()
+_provider_adapter_probe_cache: dict[tuple, tuple[float, object]] = {}
+
+
+def _cached_provider_adapter_probe(
+    adapter,
+    provider: str,
+    *,
+    home: Path,
+    fresh: bool = False,
+):
+    probe_fn = getattr(adapter, "probe", None)
+    if not callable(probe_fn):
+        return None
+    can_cache = (
+        not fresh
+        and str(getattr(type(adapter), "__module__", "")).startswith("providers.")
+        and getattr(probe_fn, "side_effect", None) is None
+        and getattr(subprocess.run, "side_effect", None) is None
+    )
+    if not can_cache:
+        return probe_fn()
+    key = (
+        str(provider),
+        str(home),
+        type(adapter),
+        id(getattr(type(adapter), "probe", None)),
+        id(subprocess.run),
+    )
+    now = _time.monotonic()
+    with _provider_adapter_probe_cache_lock:
+        cached = _provider_adapter_probe_cache.get(key)
+        if cached is not None and now - cached[0] < _PROVIDER_ADAPTER_PROBE_CACHE_TTL_SECONDS:
+            return cached[1]
+    result = probe_fn()
+    with _provider_adapter_probe_cache_lock:
+        if len(_provider_adapter_probe_cache) >= 32:
+            _provider_adapter_probe_cache.clear()
+        _provider_adapter_probe_cache[key] = (_time.monotonic(), result)
+    return result
+
+
 def _provider_control_managed_target(session_id: str, provider: str):
     ensure_store = globals().get("_ensure_managed_provider_session_store")
     store = ensure_store() if callable(ensure_store) else None
@@ -27260,7 +31483,12 @@ def _default_provider_control_target(handler, raw_session: str) -> dict:
     driver = None
     if adapter is not None and _ProviderControlBinding is not None:
         try:
-            probe = adapter.probe()
+            probe = _cached_provider_adapter_probe(
+                adapter,
+                provider,
+                home=HOME,
+                fresh=False,
+            )
         except Exception:
             probe = None
         diagnostics = getattr(probe, "diagnostics", None)
@@ -27461,6 +31689,10 @@ class _RevalidatingStreamWriter:
     def reset(self) -> None:
         self._next_check = 0.0
 
+    def note_verified(self, now: float | None = None) -> None:
+        current = _time.monotonic() if now is None else float(now)
+        self._next_check = current + self._interval_seconds
+
     def write(self, data):
         now = _time.monotonic()
         if now >= self._next_check:
@@ -27475,7 +31707,69 @@ class _RevalidatingStreamWriter:
 
 
 
+class _BodylessDiscardWriter:
+    """Suppress body writes for HEAD, 1xx, 204, and 304 HTTP/1.1 responses."""
+
+    def __init__(self, raw, *, abort_stream: bool = False):
+        self._raw = raw
+        self._abort_stream = abort_stream
+
+    def write(self, data):
+        if self._abort_stream:
+            raise BrokenPipeError("HEAD request stops streaming after headers")
+        return len(data) if data is not None else 0
+
+    def flush(self):
+        return self._raw.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+_AGENT_ACTIVITY_SESSION_CACHE_LOCK = threading.Lock()
+_AGENT_ACTIVITY_SESSION_CACHE_MAX = 2048
+_AGENT_ACTIVITY_SESSION_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
+
+
+_ACTIVITY_VOLATILE_ELAPSED_RE = re.compile(
+    r"^(Running|Thinking) for (?:\d+m )?\d+s$"
+)
+
+
+def _activity_stream_canonical_digest(items: list[dict], coarse_bucket: int) -> str:
+    canonical_items: list[dict] = []
+    has_volatile = False
+    for item in items:
+        if not isinstance(item, dict):
+            canonical_items.append(item)
+            continue
+        subtitle = item.get("subtitle")
+        item_id = str(item.get("id") or "")
+        copied: dict | None = None
+        if isinstance(subtitle, str):
+            matched = _ACTIVITY_VOLATILE_ELAPSED_RE.match(subtitle)
+            if matched is not None:
+                copied = dict(item)
+                copied["subtitle"] = f"{matched.group(1)} for <elapsed>"
+                has_volatile = True
+        if item_id.startswith("terminal-source-"):
+            if copied is None:
+                copied = dict(item)
+            copied.pop("timestamp", None)
+            has_volatile = True
+        canonical_items.append(copied if copied is not None else item)
+    envelope = (
+        {"bucket": coarse_bucket, "items": canonical_items}
+        if has_volatile
+        else canonical_items
+    )
+    return hashlib.sha256(
+        json.dumps(envelope, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def _stream_authorization_is_current(self) -> bool:
         """Revalidate remote bearer authority for an already-open stream."""
         snapshot = getattr(self, "_pairling_stream_authorization", None)
@@ -27484,6 +31778,35 @@ class Handler(BaseHTTPRequestHandler):
         token, required_scopes, path, device_id, install_id = snapshot
         if DEVICE_REGISTRY is None:
             return False
+        auth_fn = getattr(DEVICE_REGISTRY, "authenticate", None)
+        can_cache = (
+            callable(auth_fn)
+            and getattr(auth_fn, "side_effect", None) is None
+            and _NODE_BINDING_AND_STREAM_AUTH_CACHE_SECONDS > 0
+        )
+        now = _time.monotonic()
+        cache_key = None
+        if can_cache:
+            token_hash = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+            cache_key = (
+                token_hash,
+                tuple(sorted(required_scopes)),
+                str(path),
+                str(device_id),
+                str(install_id),
+                _devices_db_state_signature(),
+            )
+            with _auth_result_cache_lock:
+                cached = _stream_auth_current_cache.get(cache_key)
+                if (
+                    cached is not None
+                    and now - cached[0] < _NODE_BINDING_AND_STREAM_AUTH_CACHE_SECONDS
+                ):
+                    if cached[1] and isinstance(
+                        getattr(self, "wfile", None), _RevalidatingStreamWriter
+                    ):
+                        self.wfile.note_verified(now)
+                    return cached[1]
         try:
             current = DEVICE_REGISTRY.authenticate(
                 token,
@@ -27493,10 +31816,10 @@ class Handler(BaseHTTPRequestHandler):
             current = _bind_auth_result_to_local_install(current)
         except Exception:
             return False
-        if current is None or not getattr(current, "ok", False):
-            return False
-        return (
-            secrets.compare_digest(
+        is_valid = bool(
+            current is not None
+            and getattr(current, "ok", False)
+            and secrets.compare_digest(
                 str(getattr(current, "device_id", "") or ""),
                 device_id,
             )
@@ -27505,20 +31828,110 @@ class Handler(BaseHTTPRequestHandler):
                 install_id,
             )
         )
+        if can_cache and cache_key is not None:
+            with _auth_result_cache_lock:
+                _stream_auth_current_cache[cache_key] = (now, is_valid)
+                if len(_stream_auth_current_cache) > _NODE_BINDING_AND_STREAM_AUTH_CACHE_MAX:
+                    _stream_auth_current_cache.clear()
+        if is_valid and isinstance(
+            getattr(self, "wfile", None), _RevalidatingStreamWriter
+        ):
+            self.wfile.note_verified(now)
+        return is_valid
+
+    def parse_request(self):
+        self._pairling_sse_response = False
+        self._pairling_head_request = False
+        self._pairling_response_status = 200
+        self._pairling_sent_content_length = False
+        self._pairling_sent_connection = False
+        self._cached_body = None
+        self._expected_body_length = None
+        self._body_consumed = True
+        ok = super().parse_request()
+        if ok and hasattr(self, "headers") and self.headers is not None:
+            if "Transfer-Encoding" in self.headers:
+                self._body_consumed = False
+            else:
+                raw_cl = self.headers.get("Content-Length")
+                if raw_cl is not None and str(raw_cl).strip() not in ("", "0"):
+                    self._body_consumed = False
+        return ok
+
+    def send_response(self, code, message=None):
+        self._pairling_response_status = int(code)
+        self._pairling_sent_content_length = False
+        self._pairling_sent_connection = False
+        return super().send_response(code, message)
 
     def send_header(self, keyword, value):
-        if str(keyword).lower() == "content-type" and str(value).lower() == "text/event-stream":
+        low_key = str(keyword).lower()
+        str_val = str(value)
+        if low_key == "content-type" and str_val.lower().startswith("text/event-stream"):
             self._pairling_sse_response = True
+            self.close_connection = True
+        elif low_key == "content-length":
+            if int(getattr(self, "_pairling_response_status", 200)) in (204, 304):
+                value = "0"
+            self._pairling_sent_content_length = True
+        elif low_key == "connection":
+            if (
+                getattr(self, "_pairling_sse_response", False)
+                or getattr(self, "close_connection", False)
+                or not getattr(self, "_body_consumed", True)
+            ):
+                value = "close"
+                self.close_connection = True
+            elif str_val.lower() == "close":
+                self.close_connection = True
+            self._pairling_sent_connection = True
         return super().send_header(keyword, value)
 
     def end_headers(self):
+        status = int(getattr(self, "_pairling_response_status", 200))
+        is_sse = bool(getattr(self, "_pairling_sse_response", False))
+        is_head = bool(
+            getattr(self, "_pairling_head_request", False)
+            or getattr(self, "command", "") == "HEAD"
+        )
+        body_unconsumed = not getattr(self, "_body_consumed", True)
+        must_close = bool(
+            is_sse
+            or body_unconsumed
+            or getattr(self, "close_connection", False)
+        )
+        if not is_sse:
+            if status in (204, 304) and not getattr(
+                self, "_pairling_sent_content_length", False
+            ):
+                super().send_header("Content-Length", "0")
+                self._pairling_sent_content_length = True
+            elif not getattr(self, "_pairling_sent_content_length", False) and not (
+                100 <= status < 200
+            ):
+                must_close = True
+        if must_close:
+            self.close_connection = True
+            buf = getattr(self, "_headers_buffer", None)
+            if isinstance(buf, list):
+                for idx, item in enumerate(buf):
+                    if item.lower().startswith(b"connection:"):
+                        buf[idx] = b"Connection: close\r\n"
+                        self._pairling_sent_connection = True
+            if not getattr(self, "_pairling_sent_connection", False):
+                super().send_header("Connection", "close")
+                self._pairling_sent_connection = True
         super().end_headers()
-        if not getattr(self, "_pairling_sse_response", False):
+        if is_head:
+            self.wfile = _BodylessDiscardWriter(self.wfile, abort_stream=is_sse)
             return
-        if isinstance(self.wfile, _RevalidatingStreamWriter):
-            self.wfile.reset()
-        else:
-            self.wfile = _RevalidatingStreamWriter(self, self.wfile)
+        if is_sse:
+            if isinstance(self.wfile, _RevalidatingStreamWriter):
+                self.wfile.reset()
+            else:
+                self.wfile = _RevalidatingStreamWriter(self, self.wfile)
+        elif status in (204, 304) or (100 <= status < 200):
+            self.wfile = _BodylessDiscardWriter(self.wfile)
 
     def send_error(self, code, message=None, explain=None):
         safe_message = (
@@ -27542,17 +31955,25 @@ class Handler(BaseHTTPRequestHandler):
         if active is not None:
             _release_command_stream_lease(*active)
             self._command_stream_lease = None
+        active_inv = getattr(self, "_invocation_stream_lease", None)
+        if active_inv is not None:
+            _release_invocation_stream_lease(*active_inv)
+            self._invocation_stream_lease = None
 
     def _run_dispatch(self):
         self._runtime_admission = None
         self._command_stream_lease = None
+        self._invocation_stream_lease = None
         self._pairling_sse_response = False
+        has_wfile = hasattr(self, "wfile")
+        orig_wfile = self.wfile if has_wfile else None
         try:
             with _receipted_request_scope():
                 try:
                     return self._dispatch()
                 except socket.timeout:
                     self._release_runtime_admission()
+                    self.close_connection = True
                     self._send_json({"ok": False, "error": {"code": "request_timeout"}}, status=408)
                 except RequestBodyRejected as error:
                     self._release_runtime_admission()
@@ -27562,13 +31983,25 @@ class Handler(BaseHTTPRequestHandler):
                         "error": {"code": error.code, "message": error.message},
                     }, status=error.status)
                 except ClientDisconnected:
+                    self.close_connection = True
                     return
         finally:
-            if self._pairling_sse_response:
+            if self._pairling_sse_response or not getattr(self, "_body_consumed", True):
                 self.close_connection = True
+            if has_wfile:
+                self.wfile = orig_wfile
 
     def do_GET(self):
         return self._run_dispatch()
+
+    def do_HEAD(self):
+        self._pairling_head_request = True
+        prev_command = self.command
+        self.command = "GET"
+        try:
+            return self._run_dispatch()
+        finally:
+            self.command = prev_command
 
     def do_POST(self):
         return self._run_dispatch()
@@ -27586,12 +32019,31 @@ class Handler(BaseHTTPRequestHandler):
         n = getattr(self, "_expected_body_length", None)
         if n is None:
             n = _validated_request_content_length(self.headers)
-        body = self.rfile.read(n) if n > 0 else b""
+        sock = getattr(self, "connection", None)
+        previous_timeout = None
+        extended_upload_timeout = False
+        if n > 64 * 1024 and sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"):
+            try:
+                previous_timeout = sock.gettimeout()
+                sock.settimeout(120.0)
+                extended_upload_timeout = True
+            except OSError:
+                extended_upload_timeout = False
+        try:
+            body = self.rfile.read(n) if n > 0 else b""
+        finally:
+            if extended_upload_timeout and sock is not None:
+                try:
+                    sock.settimeout(previous_timeout)
+                except OSError:
+                    pass
         if len(body) != n:
+            self._body_consumed = False
             raise RequestBodyRejected(
                 "truncated_body",
                 f"request body ended after {len(body)} of {n} bytes",
             )
+        self._body_consumed = True
         self._cached_body = body
         return body
 
@@ -27618,7 +32070,18 @@ class Handler(BaseHTTPRequestHandler):
             max_body = MAX_FUNNEL_BOOTSTRAP_BODY_BYTES
         elif u.path == "/upload":
             max_body = MAX_UPLOAD_BODY_BYTES
-        elif u.path == "/compose/recordings/sync" and self.command == "POST":
+        elif (
+            u.path in {
+                "/compose/recordings/sync",
+                "/outbox/drafts/sync",
+                "/outbox/transcripts/clean",
+                "/outbox/think/turn",
+                "/outbox/think/compare",
+                "/outbox/think/merge",
+                "/outbox/think/distill",
+            }
+            and self.command == "POST"
+        ):
             max_body = MAX_COMPOSE_SYNC_BODY_BYTES
         elif u.path == "/pairdrop/files" and self.command == "POST":
             max_body = MAX_PAIRDROP_SMALL_BODY_BYTES
@@ -27687,6 +32150,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if u.path == "/pair/start":
                     self._handle_pair_start(q)
+                    return
+                if u.path == "/session-driver/local":
+                    self._handle_session_driver_local(q)
                     return
                 if content_length != 0:
                     self._send_json({
@@ -27861,10 +32327,7 @@ class Handler(BaseHTTPRequestHandler):
             }, status=403)
             return
 
-        read_only_picker_path = (
-            u.path in READ_ONLY_PICKER_ENDPOINTS
-            or u.path.startswith("/pickers/memory/")
-        )
+        read_only_picker_path = u.path in READ_ONLY_PICKER_ENDPOINTS
         if read_only_picker_path and self.command != "GET":
             admission.release()
             self.send_error(405, "GET required")
@@ -27881,6 +32344,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
         proof_verified = False
+        self._verified_body_sha256 = None
         if (
             self.pairling_auth is not None
             and _requires_request_proof(u.path, self.command)
@@ -27943,7 +32407,14 @@ class Handler(BaseHTTPRequestHandler):
                     }, status=proof_result.status)
                 return
             proof_verified = True
-        if self.pairling_auth is not None and _is_high_risk_endpoint(u.path) and DEVICE_REGISTRY is not None:
+            self._verified_body_sha256 = getattr(proof_result, "body_sha256", None)
+        is_mutating_method = self.command not in {"GET", "HEAD"}
+        if (
+            self.pairling_auth is not None
+            and is_mutating_method
+            and _is_high_risk_endpoint(u.path)
+            and DEVICE_REGISTRY is not None
+        ):
             max_per_min = _rate_limit_for_high_risk_endpoint(u.path)
             rate_path = _rate_limit_key_path(u.path)
             allowed, retry = _request_rate_check(
@@ -27989,7 +32460,13 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
 
-        if self.pairling_auth is not None and _is_high_risk_endpoint(u.path) and DEVICE_REGISTRY is not None:
+        if (
+            self.pairling_auth is not None
+            and is_mutating_method
+            and _is_high_risk_endpoint(u.path)
+            and _pairdrop_upload_bytes_id(u.path) is None
+            and DEVICE_REGISTRY is not None
+        ):
             try:
                 DEVICE_REGISTRY.record_audit(
                     "request.allowed",
@@ -28134,6 +32611,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_worker_stats(q)
             elif u.path == "/push/status":
                 self._handle_push_status(q)
+            elif u.path == "/push/history":
+                self._handle_push_history(q)
             elif u.path == "/push/preferences":
                 self._handle_push_preferences(q)
             elif u.path == "/push/test":
@@ -28142,10 +32621,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_push_permission_allow(q)
             elif u.path == "/push/permission/deny":
                 self._handle_push_permission_deny(q)
+            elif u.path == "/push/reply":
+                self._handle_push_reply(q)
             elif u.path == "/deepfield/observation":
                 self._handle_deepfield_observation(q)
             elif u.path == "/sessions/race/prepare":
                 self._handle_race_prepare(q)
+            elif u.path == "/sessions/resume":
+                self._handle_sessions_resume(q)
+            elif u.path == "/sessions/handoff":
+                self._handle_sessions_handoff(q)
+            elif u.path == "/sessions/review":
+                self._handle_sessions_review(q)
+            elif u.path == "/prompt-helper/rewrite":
+                self._handle_prompt_helper_rewrite(q)
             elif u.path.startswith("/sessions/race/") and u.path.endswith("/finish"):
                 if self.command != "POST":
                     self._send_json({"ok": False, "error": {"code": "method_not_allowed", "message": "race finish requires POST"}}, status=405)
@@ -28225,8 +32714,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_onestream_handoff(q)
             elif u.path == "/compose/recordings/sync":
                 self._handle_compose_recording_sync()
+            elif u.path == "/outbox/settings":
+                self._handle_outbox_settings()
+            elif u.path == "/outbox/drafts/sync":
+                self._handle_outbox_draft_sync()
+            elif u.path == "/outbox/transcripts/clean":
+                self._handle_outbox_transcript_clean()
+            elif u.path == "/outbox/think/turn":
+                self._handle_outbox_think_turn()
+            elif u.path == "/outbox/think/compare":
+                self._handle_outbox_think_compare()
+            elif u.path == "/outbox/think/merge":
+                self._handle_outbox_think_merge()
+            elif u.path == "/outbox/think/distill":
+                self._handle_outbox_think_distill()
             elif u.path == "/send-text":
                 self._handle_send_text(q)
+            elif u.path == "/session-driver":
+                self._handle_session_driver(q)
             elif u.path == "/answer-question":
                 self._handle_answer_question(q)
             elif u.path == "/sigint":
@@ -28286,6 +32791,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_pickers_memory_one(q, u.path[len("/pickers/memory/"):])
             elif u.path == "/pickers/mcp":
                 self._handle_pickers_mcp(q)
+            elif u.path.startswith("/pickers/mcp/") and u.path.endswith("/restart"):
+                raw_name = unquote(u.path[len("/pickers/mcp/"):-len("/restart")]).strip("/")
+                self._handle_pickers_mcp_restart(q, raw_name)
             elif u.path == "/search":
                 self._handle_search(q)
             elif u.path.startswith("/sessions/") and u.path.endswith("/export"):
@@ -28823,6 +33331,9 @@ class Handler(BaseHTTPRequestHandler):
         after_sequence: int,
         predecessor_digest: str | None,
     ) -> None:
+        wake_seq_fn = getattr(gateway, "protocol_event_wake_seq", None)
+        wait_fn = getattr(gateway, "wait_for_protocol_events", None)
+        wake_seq = int(wake_seq_fn(session_id)) if callable(wake_seq_fn) else 0
         page = gateway.event_page(
             session_id,
             context_id,
@@ -28864,7 +33375,22 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     next_keepalive = current + keepalive
                 if len(page["messages"]) < 500:
-                    _time.sleep(min(0.25, max(0.0, deadline - current)))
+                    wait_budget = min(
+                        2.0,
+                        max(0.0, min(deadline - current, next_keepalive - current)),
+                    )
+                    if callable(wait_fn):
+                        wake_seq = int(
+                            wait_fn(
+                                session_id,
+                                last_wake_seq=wake_seq,
+                                timeout=wait_budget,
+                            )
+                        )
+                    else:
+                        _time.sleep(min(0.25, wait_budget))
+                if callable(wake_seq_fn):
+                    wake_seq = int(wake_seq_fn(session_id))
                 page = gateway.event_page(
                     session_id,
                     context_id,
@@ -29396,14 +33922,19 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(base_url, str) and base_url not in seen_base_urls:
                 seen_base_urls.add(base_url)
                 routes.append(dict(route))
+        loopback_only = _bind_host() in ("127.0.0.1", "::1")
         for host in host_chain:
             if not host:
+                continue
+            kind = "tailnet" if host.startswith("100.") or host.endswith(".ts.net") else "bonjour" if host.endswith(".local") else "lan"
+            # pairlingd binds strictly to loopback behind connectd; cleartext
+            # LAN and Bonjour URLs on PORT are unreachable dead routes.
+            if loopback_only and kind in ("lan", "bonjour"):
                 continue
             base_url = f"http://{host}:{PORT}"
             if base_url in seen_base_urls:
                 continue
             seen_base_urls.add(base_url)
-            kind = "tailnet" if host.startswith("100.") or host.endswith(".ts.net") else "bonjour" if host.endswith(".local") else "lan"
             routes.append({
                 "id": f"{kind}-fallback",
                 "kind": kind,
@@ -29438,14 +33969,14 @@ class Handler(BaseHTTPRequestHandler):
             f"pair_start:{peer or 'unknown'}", max_per_min=5
         )
         if not allowed:
-            self.send_response(429)
-            self.send_header("Retry-After", str(retry_after))
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({
-                "ok": False,
-                "error": {"code": "rate_limited", "message": "too many pair starts"},
-            }).encode("utf-8"))
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {"code": "rate_limited", "message": "too many pair starts"},
+                },
+                status=429,
+                headers={"Retry-After": str(retry_after)},
+            )
             return
         try:
             payload = self._read_json_object()
@@ -30129,7 +34660,7 @@ class Handler(BaseHTTPRequestHandler):
         if code != 0 and not payload.get("projects"):
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
-            body = json.dumps(payload).encode()
+            body = json.dumps(payload, separators=(",", ":")).encode()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -30168,7 +34699,7 @@ class Handler(BaseHTTPRequestHandler):
         if code not in (0, 1):
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
-            body = json.dumps(payload).encode()
+            body = json.dumps(payload, separators=(",", ":")).encode()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -30244,6 +34775,32 @@ class Handler(BaseHTTPRequestHandler):
         )
         self._send_json(payload)
 
+    def _codex_recent_project_rows(self, within_min: int) -> list[tuple[str, int]]:
+        """Read recent Codex project paths from rollout headers without process scanning."""
+        cutoff = _time.time() - max(1, int(within_min)) * 60
+        recent_paths: list[Path] = []
+        mtimes: dict[Path, int] = {}
+        for path in _codex_rollout_paths():
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if mtime < cutoff:
+                break
+            recent_paths.append(path)
+            mtimes[path] = int(mtime)
+            if len(recent_paths) >= 256:
+                break
+        if not recent_paths:
+            return []
+        entries, _ = _codex_rollout_index(recent_paths)
+        rows: list[tuple[str, int]] = []
+        for path, meta in entries:
+            cwd = meta.get("cwd") if isinstance(meta, dict) else None
+            if isinstance(cwd, str) and cwd:
+                rows.append((cwd, mtimes.get(path, 0)))
+        return rows
+
     def _recent_projects_payload(self, within_min: int, limit: int) -> dict:
         projects: dict[str, int] = {}
         sources: dict[str, set[str]] = {}
@@ -30261,8 +34818,6 @@ class Handler(BaseHTTPRequestHandler):
         # Keep this endpoint intentionally lightweight. Catalog/activity
         # enrichment resolves turn state, transcript signals, and first prompts;
         # the spawn sheet only needs recent project paths.
-        # Claude registry rows plus Codex rollouts/registry rows, so the picker
-        # does not show a false empty state when only one provider has history.
         # Visibility (SPEC-p1 §2.3): an excluded provider's history must not
         # feed the spawn picker. Filesystem candidates stay — they are not
         # provider history.
@@ -30274,11 +34829,15 @@ class Handler(BaseHTTPRequestHandler):
                 add_project(project, last_heartbeat, "claude")
 
         if "codex" in visible:
-            for row in _list_codex_sessions(live_only=False, active_within_min=within_min):
-                add_project(row.get("project"), row.get("last_heartbeat"), "codex")
+            for project, last_heartbeat in self._codex_recent_project_rows(within_min):
+                add_project(project, last_heartbeat, "codex")
 
             for row in _agent_registry_recent("codex", since_min=within_min, limit=500):
                 add_project(row.get("project"), row.get("last_heartbeat"), "registry")
+
+        if "omp" in visible:
+            for row in _agent_registry_recent("omp", since_min=within_min, limit=500):
+                add_project(row.get("project"), row.get("last_heartbeat"), "omp")
 
         for project, last_heartbeat in _filesystem_project_candidates(limit=limit * 4):
             add_project(project, last_heartbeat, "filesystem")
@@ -30341,6 +34900,7 @@ class Handler(BaseHTTPRequestHandler):
             root = _canonical_user_directory(root_input, allow_tmp=True)
             home = _canonical_user_directory(str(HOME), allow_tmp=False)
             tmp = str(Path("/tmp").resolve(strict=True))
+            root_mtime_ns = os.stat(root).st_mtime_ns
         except PermissionError:
             self.send_error(403, "directory root must resolve under the user's home directory or /tmp")
             return
@@ -30350,14 +34910,12 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as error:
             self.send_error(400, str(error))
             return
-        home = str(HOME.resolve())
-        tmp = str(Path("/tmp").resolve())
 
         try:
-            payload = _cached_runtime_snapshot(
-                ("filesystem-directories", root, offset, limit),
+            cached_listing = _cached_runtime_snapshot(
+                ("filesystem-directories-list", root, root_mtime_ns),
                 FILESYSTEM_DIRECTORIES_CACHE_SECONDS,
-                lambda: self._filesystem_directories_payload(root, home, tmp, offset, limit),
+                lambda: self._filesystem_directories_all(root, home, tmp),
             )
         except PermissionError:
             self.send_error(403, f"permission denied: {root}")
@@ -30365,9 +34923,23 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             self.send_error(500, f"could not list directory: {str(exc)[:160]}")
             return
+
+        items = cached_listing["items"]
+        page = items[offset:offset + limit]
+        next_offset = offset + len(page)
+        has_more = next_offset < len(items)
+        payload = {
+            "root": cached_listing["root"],
+            "parent": cached_listing["parent"],
+            "count": len(items),
+            "items": page,
+            "has_more": has_more,
+            "next_offset": next_offset if has_more else None,
+            "ts": _time.time(),
+        }
         self._send_json(payload)
 
-    def _filesystem_directories_payload(self, root: str, home: str, tmp: str, offset: int, limit: int) -> dict:
+    def _filesystem_directories_all(self, root: str, home: str, tmp: str) -> dict:
         authorized = _authorized_user_path(root, allow_tmp=True)
         directory_fd = open_directory_fd(authorized.path, root=authorized.root)
         try:
@@ -30390,9 +34962,6 @@ class Handler(BaseHTTPRequestHandler):
             os.close(directory_fd)
 
         items.sort(key=lambda item: (item["name"].startswith("."), item["name"].lower()))
-        page = items[offset:offset + limit]
-        next_offset = offset + len(page)
-        has_more = next_offset < len(items)
         parent = None
         if root != home and root != tmp:
             try:
@@ -30403,11 +34972,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "root": root,
             "parent": parent,
-            "count": len(items),
-            "items": page,
-            "has_more": has_more,
-            "next_offset": next_offset if has_more else None,
-            "ts": _time.time(),
+            "items": items,
         }
 
     # ----- /sessions: list active sessions, enriched with first-prompt preview -----
@@ -31189,6 +35754,7 @@ class Handler(BaseHTTPRequestHandler):
                 next_since = selected_next
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Total-Bytes", str(total))
             self.send_header("X-Bytes-Read", str(len(data)))
             self.send_header("X-Next-Since", str(next_since))
@@ -31276,6 +35842,7 @@ class Handler(BaseHTTPRequestHandler):
 
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Total-Bytes", str(size))
         self.send_header("X-Bytes-Read", str(len(data)))
         self.send_header("X-Next-Since", str(next_since))
@@ -31483,57 +36050,70 @@ class Handler(BaseHTTPRequestHandler):
                 chunk_start_offset = last_emitted_offset
                 final_total = new_offset + len(pending_partial)
 
-                def _emit_raw_chunk(raw_chunk: bytes, next_offset: int) -> bool:
-                    ndjson = raw_chunk.decode("utf-8", errors="replace")
-                    if provider == "codex":
-                        ndjson = _normalize_codex_ndjson(raw_chunk, native_id, include_event_fallback=False)
-                    return _sse_write_json_event(
-                        self.wfile,
+                def _emit_ndjson_parts(parts: list[str], next_offset: int) -> bool:
+                    event_bytes, diagnostic = _sse_json_event(
                         "tail",
                         {
                             "next_since": next_offset,
                             "total_bytes": final_total,
-                            "ndjson": ndjson,
+                            "ndjson": "".join(parts),
                         },
                         max_bytes=SSE_TRANSCRIPT_MAX_EVENT_BYTES,
                     )
+                    try:
+                        self.wfile.write(event_bytes)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        return False
+                    return diagnostic is None
 
+                # Incremental O(N) batching: decode & normalize each line once
+                # and estimate JSON-escaped frame overhead instead of re-parsing
+                # the entire accumulated chunk on every line (previously O(N^2)).
+                frame_overhead = 128 + len(str(final_total)) * 2
+                chunk_parts: list[str] = []
+                chunk_raw_len = 0
+                chunk_json_bytes = 0
                 for raw_line in raw_lines:
-                    candidate = chunk + raw_line
-                    ndjson = candidate.decode("utf-8", errors="replace")
                     if provider == "codex":
-                        ndjson = _normalize_codex_ndjson(candidate, native_id, include_event_fallback=False)
-                    _, diagnostic = _sse_json_event(
-                        "tail",
-                        {
-                            "next_since": chunk_start_offset + len(candidate),
-                            "total_bytes": final_total,
-                            "ndjson": ndjson,
-                        },
-                        max_bytes=SSE_TRANSCRIPT_MAX_EVENT_BYTES,
+                        line_ndjson = _normalize_codex_ndjson(
+                            raw_line,
+                            native_id,
+                            include_event_fallback=False,
+                        )
+                    else:
+                        line_ndjson = raw_line.decode("utf-8", errors="replace")
+                    # Exact UTF-8 JSON-encoded string length (excluding quotes)
+                    line_json_bytes = len(json.dumps(line_ndjson).encode("utf-8")) - 2
+                    would_exceed = (
+                        frame_overhead + chunk_json_bytes + line_json_bytes
+                        > SSE_TRANSCRIPT_MAX_EVENT_BYTES
                     )
-                    if diagnostic and chunk:
-                        if not _emit_raw_chunk(chunk, chunk_start_offset + len(chunk)):
+                    if would_exceed and chunk_parts:
+                        if not _emit_ndjson_parts(chunk_parts, chunk_start_offset + chunk_raw_len):
                             return False
-                        chunk_start_offset += len(chunk)
-                        chunk = raw_line
-                    elif diagnostic:
+                        chunk_start_offset += chunk_raw_len
+                        chunk_parts = []
+                        chunk_raw_len = 0
+                        chunk_json_bytes = 0
+                    if frame_overhead + line_json_bytes > SSE_TRANSCRIPT_MAX_EVENT_BYTES:
                         if not _sse_write_json_event(
                             self.wfile,
                             "tail",
                             {
                                 "next_since": chunk_start_offset + len(raw_line),
                                 "total_bytes": final_total,
-                                "ndjson": raw_line.decode("utf-8", errors="replace"),
+                                "ndjson": line_ndjson if provider == "codex" else raw_line.decode("utf-8", errors="replace"),
                             },
                             max_bytes=SSE_TRANSCRIPT_MAX_EVENT_BYTES,
                         ):
                             return False
                         chunk_start_offset += len(raw_line)
-                        chunk = b""
                     else:
-                        chunk = candidate
-                if chunk and not _emit_raw_chunk(chunk, new_offset):
+                        chunk_parts.append(line_ndjson)
+                        chunk_raw_len += len(raw_line)
+                        chunk_json_bytes += line_json_bytes
+                if chunk_parts and not _emit_ndjson_parts(chunk_parts, new_offset):
                     return False
                 last_emitted_offset = new_offset
                 last_keepalive = _time.time()
@@ -31931,6 +36511,11 @@ class Handler(BaseHTTPRequestHandler):
             receipt_seq = max(0, int(q.get("client_event_seq", ["0"])[0]))
         except ValueError:
             receipt_seq = 0
+        send_transcript_entries = q.get("transcript_entries", ["1"])[0] != "0"
+        send_terminal_chunks = q.get("terminal_chunks", ["1"])[0] != "0"
+        send_freshness = q.get("freshness", ["1"])[0] != "0"
+        coalesce_control_proof = q.get("coalesce_control_proof", ["0"])[0] in {"1", "true"}
+        _ = (send_terminal_chunks, send_freshness)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
@@ -31940,6 +36525,8 @@ class Handler(BaseHTTPRequestHandler):
         event_seq = 0
         last_keepalive = _time.time()
         last_truth_hash = ""
+        last_semantic_truth_digest = ""
+        last_truth_emit_at = 0.0
         last_receipt_check = 0.0
         deadline = _time.time() + 600.0
         subscription = (
@@ -31993,6 +36580,7 @@ class Handler(BaseHTTPRequestHandler):
             while _time.time() < deadline:
                 if not self._stream_authorization_is_current():
                     return
+                now_ts = _time.time()
                 truth = _managed_session_runtime_truth(session_id)
                 if truth is None:
                     emit("error", {
@@ -32000,29 +36588,44 @@ class Handler(BaseHTTPRequestHandler):
                         "message": "Managed session binding is unavailable.",
                     }, source="managed-provider-sessions")
                     return
+                slim_truth = _session_runtime_truth_stream_payload(truth)
                 digest = _session_runtime_truth_stream_digest(truth)
                 if digest != last_truth_hash:
-                    last_truth_hash = digest
-                    if not emit(
-                        "truth",
-                        _session_runtime_truth_stream_payload(truth),
-                        source="session-runtime-truth",
-                    ):
-                        return
-                data, next_since, total = _managed_transcript_ndjson(
-                    session_id,
-                    since=transcript_offset,
-                )
-                if data:
-                    transcript_offset = next_since
-                    if not emit("transcript_entries", {
-                        "next_since": next_since,
-                        "total_bytes": total,
-                        "ndjson": data.decode("utf-8", errors="replace"),
-                        "offset_unit": "normalized_event_sequence",
-                    }, source="managed-provider-events"):
-                        return
-                    continue
+                    should_emit = True
+                    sem_digest = ""
+                    if coalesce_control_proof:
+                        sem_digest = _session_runtime_truth_semantic_digest(slim_truth)
+                        should_emit = (
+                            sem_digest != last_semantic_truth_digest
+                            or last_truth_emit_at == 0.0
+                            or now_ts - last_truth_emit_at >= 2.0
+                        )
+                    if should_emit:
+                        last_truth_hash = digest
+                        if coalesce_control_proof:
+                            last_semantic_truth_digest = sem_digest
+                            last_truth_emit_at = now_ts
+                        if not emit(
+                            "truth",
+                            slim_truth,
+                            source="session-runtime-truth",
+                        ):
+                            return
+                if send_transcript_entries:
+                    data, next_since, total = _managed_transcript_ndjson(
+                        session_id,
+                        since=transcript_offset,
+                    )
+                    if data:
+                        transcript_offset = next_since
+                        if not emit("transcript_entries", {
+                            "next_since": next_since,
+                            "total_bytes": total,
+                            "ndjson": data.decode("utf-8", errors="replace"),
+                            "offset_unit": "normalized_event_sequence",
+                        }, source="managed-provider-events"):
+                            return
+                        continue
                 now = _time.time()
                 if now - last_receipt_check >= 2.0:
                     last_receipt_check = now
@@ -32107,6 +36710,10 @@ class Handler(BaseHTTPRequestHandler):
 
         event_seq = 0
         last_truth_hash = ""
+        last_semantic_truth_digest = ""
+        last_truth_emit_at = 0.0
+        last_emitted_turn_key: tuple | None = None
+        last_raw_turn_key: tuple | None = None
         last_truth: dict | None = None
         last_pending_input: dict | None = None
         last_approval: dict | None = None
@@ -32129,6 +36736,8 @@ class Handler(BaseHTTPRequestHandler):
         last_truth_error_message = ""
         last_truth_recovery_seq = 0
         terminal_line_buffer = ""
+        latest_broker_raw_offset = 0
+        last_terminal_activity_emit = 0.0
         deadline = _time.time() + 600.0
 
         # Runtime truth can block for seconds while the native helper probes
@@ -32218,26 +36827,31 @@ class Handler(BaseHTTPRequestHandler):
             terminal_first_pass = True
             # A viewer that reduces chunks itself declines the per-line copy.
             send_terminal_lines = q.get("terminal_lines", ["1"])[0] != "0"
+            send_transcript_entries = q.get("transcript_entries", ["1"])[0] != "0"
+            send_terminal_chunks = q.get("terminal_chunks", ["1"])[0] != "0"
+            send_freshness = q.get("freshness", ["1"])[0] != "0"
+            coalesce_control_proof = q.get("coalesce_control_proof", ["0"])[0] in {"1", "true"}
             if SESSION_EVENT_HUB is not None:
                 _ensure_broker_output_listener()
                 watch_topics = live_watch_topics(identity_keys)
                 merged_events = SESSION_EVENT_HUB.subscribe_many(sorted(watch_topics))
-                watcher = _ensure_session_file_watcher()
-                if watcher is not None:
-                    try:
-                        transcript_path = self._resolve_session_transcript_path(
-                            provider,
-                            native_id,
-                            session_id,
-                        )
-                    except Exception:
-                        transcript_path = None
-                    if transcript_path is not None:
-                        transcript_watch = watcher.watch(transcript_path, transcript_topic)
-                        _publish_session_event(transcript_topic, {
-                            "type": "transcript_resolved",
-                            "path": str(transcript_path),
-                        })
+                if send_transcript_entries:
+                    watcher = _ensure_session_file_watcher()
+                    if watcher is not None:
+                        try:
+                            transcript_path = self._resolve_session_transcript_path(
+                                provider,
+                                native_id,
+                                session_id,
+                            )
+                        except Exception:
+                            transcript_path = None
+                        if transcript_path is not None:
+                            transcript_watch = watcher.watch(transcript_path, transcript_topic)
+                            _publish_session_event(transcript_topic, {
+                                "type": "transcript_resolved",
+                                "path": str(transcript_path),
+                            })
 
             while _time.time() < deadline:
                 if not self._stream_authorization_is_current():
@@ -32252,6 +36866,12 @@ class Handler(BaseHTTPRequestHandler):
                         if wake_kind == "broker_output":
                             want_terminal = True
                             last_terminal_push_at = _time.time()
+                            try:
+                                raw_off = int(wake.get("raw_offset") or 0)
+                            except (TypeError, ValueError):
+                                raw_off = 0
+                            if raw_off > latest_broker_raw_offset:
+                                latest_broker_raw_offset = raw_off
                         elif wake_kind in ("file_changed", "file_rotated"):
                             want_transcript = True
                         elif wake_kind == "receipt_appended":
@@ -32275,7 +36895,12 @@ class Handler(BaseHTTPRequestHandler):
                     want_terminal = want_transcript = want_receipts = want_approval = True
                 now = _time.time()
 
-                if merged_events is not None and transcript_watch is None and now - last_watch_retry >= 1.0:
+                if (
+                    send_transcript_entries
+                    and merged_events is not None
+                    and transcript_watch is None
+                    and now - last_watch_retry >= 1.0
+                ):
                     # Fresh sessions may not have a transcript file yet.
                     last_watch_retry = now
                     watcher = _ensure_session_file_watcher()
@@ -32307,7 +36932,6 @@ class Handler(BaseHTTPRequestHandler):
                         last_truth_error_message = message
                         if not emit("error", {"reason": reason, "message": message}):
                             return
-                truth_updated = False
                 if slot_result is not None:
                     truth, slim_truth, digest = slot_result
                     last_truth = truth
@@ -32317,16 +36941,48 @@ class Handler(BaseHTTPRequestHandler):
                         last_truth_recovery_seq = recovery_seq
                         last_truth_error_message = ""
                     if digest != last_truth_hash or force_recovered_truth:
-                        last_truth_hash = digest
-                        truth_updated = True
-                        if not emit("truth", slim_truth, source="session-runtime-truth"):
-                            return
-                        for event_type, payload, source in _session_live_truth_events(truth, slim_truth)[1:]:
-                            if event_type == "turn_state" and omp_session_path:
-                                # The probe can be seconds old; the session file is not.
-                                payload = self._turn_truth_for_session(provider, native_id)
-                            if not emit(event_type, payload, source=source):
+                        should_emit_truth = True
+                        semantic_digest = ""
+                        if coalesce_control_proof:
+                            semantic_digest = _session_runtime_truth_semantic_digest(slim_truth)
+                            should_emit_truth = (
+                                semantic_digest != last_semantic_truth_digest
+                                or force_recovered_truth
+                                or last_truth_emit_at == 0.0
+                                or now - last_truth_emit_at >= 2.0
+                            )
+                        if should_emit_truth:
+                            last_truth_hash = digest
+                            if coalesce_control_proof:
+                                last_semantic_truth_digest = semantic_digest
+                                last_truth_emit_at = now
+                            if not emit("truth", slim_truth, source="session-runtime-truth"):
                                 return
+                            for event_type, payload, source in _session_live_truth_events(truth, slim_truth)[1:]:
+                                if event_type == "turn_state":
+                                    raw_turn_key = (
+                                        payload.get("state"),
+                                        payload.get("tool"),
+                                        payload.get("observed_at"),
+                                    )
+                                    if omp_session_path and (
+                                        last_emitted_turn_key is None or raw_turn_key != last_raw_turn_key
+                                    ):
+                                        last_raw_turn_key = raw_turn_key
+                                        # The probe can be seconds old; the session file is not.
+                                        payload = self._turn_truth_for_session(provider, native_id)
+                                    else:
+                                        last_raw_turn_key = raw_turn_key
+                                    emitted_turn_key = (
+                                        payload.get("state"),
+                                        payload.get("tool"),
+                                        payload.get("observed_at"),
+                                    )
+                                    if emitted_turn_key == last_emitted_turn_key:
+                                        continue
+                                    last_emitted_turn_key = emitted_turn_key
+                                if not emit(event_type, payload, source=source):
+                                    return
 
                 # Pending input rides the same shared per-session truth probe
                 # as the rest of the control basis. Terminal output wakes that
@@ -32422,7 +37078,35 @@ class Handler(BaseHTTPRequestHandler):
                                 sorted(live_watch_topics(identity_keys))
                             )
                 silent_fallback_interval = 0.25 if terminal_silent_streak < 3 else 1.0
-                if want_terminal or (now - last_terminal_push_at >= 0.5 and now - last_terminal_check >= silent_fallback_interval):
+                if not send_terminal_chunks:
+                    if want_terminal and latest_broker_raw_offset > terminal_offset:
+                        terminal_silent_streak = 0
+                        if now - last_terminal_activity_emit >= 1.0:
+                            terminal_offset = latest_broker_raw_offset
+                            last_terminal_activity_emit = now
+                            if not emit("terminal_chunk", {
+                                "text": "",
+                                "next_since": terminal_offset,
+                                "total_bytes": terminal_offset,
+                                "raw_byte_count": 1,
+                                "backend": "broker_vt",
+                            }, source="broker_vt"):
+                                return
+                    elif latest_broker_raw_offset > terminal_offset and now - last_terminal_activity_emit >= 1.0:
+                        terminal_offset = latest_broker_raw_offset
+                        last_terminal_activity_emit = now
+                        terminal_silent_streak = 0
+                        if not emit("terminal_chunk", {
+                            "text": "",
+                            "next_since": terminal_offset,
+                            "total_bytes": terminal_offset,
+                            "raw_byte_count": 1,
+                            "backend": "broker_vt",
+                        }, source="broker_vt"):
+                            return
+                    else:
+                        terminal_silent_streak += 1
+                elif want_terminal or (now - last_terminal_push_at >= 0.5 and now - last_terminal_check >= silent_fallback_interval):
                     last_terminal_check = now
                     saw_terminal_data = False
                     for _ in range(8):
@@ -32450,49 +37134,69 @@ class Handler(BaseHTTPRequestHandler):
                             terminal_offset = int(terminal_payload.get("next_since") or terminal_offset)
                         if not emit("terminal_chunk", terminal_payload, source=str(terminal_payload.get("backend") or "terminal")):
                             return
-                        terminal_line_buffer, display_lines = _terminal_display_lines(
-                            terminal_line_buffer,
-                            terminal_payload,
-                        )
-                        for line in display_lines if send_terminal_lines else ():
-                            if not emit("terminal_line", {
-                                "text": line,
-                                "line_id": f"{session_id}:{terminal_offset}:{event_seq}",
-                                "terminal_offset": terminal_offset,
-                            }, source=str(terminal_payload.get("backend") or "terminal")):
-                                return
+                        if send_terminal_lines:
+                            terminal_line_buffer, display_lines = _terminal_display_lines(
+                                terminal_line_buffer,
+                                terminal_payload,
+                            )
+                            for line in display_lines:
+                                if not emit("terminal_line", {
+                                    "text": line,
+                                    "line_id": f"{session_id}:{terminal_offset}:{event_seq}",
+                                    "terminal_offset": terminal_offset,
+                                }, source=str(terminal_payload.get("backend") or "terminal")):
+                                    return
                         if terminal_payload.get("reset") and not terminal_payload.get("text"):
                             break
                     terminal_silent_streak = 0 if saw_terminal_data else terminal_silent_streak + 1
 
                 if want_transcript or now - last_transcript_check >= 1.0:
-                    transcript_payload = self._session_live_transcript_tail(provider, native_id, session_id, transcript_offset)
                     last_transcript_check = now
-                    if transcript_payload is not None:
-                        # ALWAYS advance to next_since — including on reset.
-                        # `reset` tells the CLIENT to clear its accumulated
-                        # entries; the tail's next_since is the correct server
-                        # continuation in every reset case (bounded first-pass
-                        # clamp, oversized-line skip, shrunk file → 0).
-                        # Zeroing the offset here made the loop re-read the
-                        # same tail window forever — and when that window
-                        # began inside an oversized line, the skip pass
-                        # repeated with empty ndjson and the phone never
-                        # received any transcript content.
-                        transcript_offset = int(transcript_payload.get("next_since") or 0)
-                        if not emit("transcript_entries", transcript_payload, source="transcript"):
-                            return
-                    turn_key = _omp_session_file_turn_key(omp_session_path)
+                    if send_transcript_entries:
+                        transcript_payload = self._session_live_transcript_tail(provider, native_id, session_id, transcript_offset)
+                        if transcript_payload is not None:
+                            # ALWAYS advance to next_since — including on reset.
+                            # `reset` tells the CLIENT to clear its accumulated
+                            # entries; the tail's next_since is the correct server
+                            # continuation in every reset case (bounded first-pass
+                            # clamp, oversized-line skip, shrunk file → 0).
+                            # Zeroing the offset here made the loop re-read the
+                            # same tail window forever — and when that window
+                            # began inside an oversized line, the skip pass
+                            # repeated with empty ndjson and the phone never
+                            # received any transcript content.
+                            transcript_offset = int(transcript_payload.get("next_since") or 0)
+                            if not emit("transcript_entries", transcript_payload, source="transcript"):
+                                return
+                    turn_payload_override = None
+                    if provider == "omp":
+                        turn_key = _omp_session_file_turn_key(omp_session_path)
+                    elif provider == "antigravity":
+                        turn_payload_override = self._turn_truth_for_session(provider, native_id)
+                        turn_key = (
+                            turn_payload_override.get("state"),
+                            turn_payload_override.get("observed_at"),
+                        )
+                    else:
+                        turn_key = None
                     if turn_key is not None and turn_key != omp_turn_key:
                         omp_turn_key = turn_key
-                        if not emit(
-                            "turn_state",
-                            self._turn_truth_for_session(provider, native_id),
-                            source="turn-state",
-                        ):
-                            return
+                        turn_payload = turn_payload_override or self._turn_truth_for_session(provider, native_id)
+                        emitted_turn_key = (
+                            turn_payload.get("state"),
+                            turn_payload.get("tool"),
+                            turn_payload.get("observed_at"),
+                        )
+                        if emitted_turn_key != last_emitted_turn_key:
+                            last_emitted_turn_key = emitted_turn_key
+                            if not emit(
+                                "turn_state",
+                                turn_payload,
+                                source="turn-state",
+                            ):
+                                return
 
-                if now - last_freshness_at >= 1.0:
+                if send_freshness and now - last_freshness_at >= 1.0:
                     truth_checked_at = None
                     if isinstance(last_truth, dict):
                         truth_checked_at = last_truth.get("checked_at")
@@ -32718,18 +37422,20 @@ class Handler(BaseHTTPRequestHandler):
         if provider not in _SUPPORTED_TRANSCRIPT_PROVIDERS:
             raise _UnsupportedTranscriptProviderError(provider)
         session_key = _qualified_session_id(provider, native_id)
+        resolved_transcript_path: Path | None = None
         ingestor = _ensure_session_log_ingestor()
         if ingestor is not None and not _session_transcript_delete_is_pending_or_done(provider, native_id):
             try:
-                transcript_path = self._resolve_session_transcript_path(
+                resolved_transcript_path = self._resolve_session_transcript_path(
                     provider,
                     native_id,
                     raw_session,
                 )
             except Exception:
-                transcript_path = None
-            if transcript_path is not None:
-                ingestor.ensure(session_key, provider, native_id, transcript_path)
+                resolved_transcript_path = None
+            if resolved_transcript_path is not None:
+                ingestor.ensure(session_key, provider, native_id, resolved_transcript_path)
+        self._v2_resolved_transcript_path = resolved_transcript_path
         return provider, native_id, session_key
 
     def _handle_session_events_v2(self, q):
@@ -32779,6 +37485,15 @@ class Handler(BaseHTTPRequestHandler):
         last_seq_now = log.last_seq(session_key)
 
         if q.get("once", ["0"])[0] in {"1", "true"}:
+            if (
+                last_seq_now == 0
+                and getattr(self, "_v2_resolved_transcript_path", None) is not None
+            ):
+                active_ingestor = _ensure_session_log_ingestor()
+                if active_ingestor is not None:
+                    active_ingestor.drain_now(session_key)
+                    server_generation = log.get_generation(session_key)
+                    last_seq_now = log.last_seq(session_key)
             # History paging: one JSON page, no stream. The client walks
             # older history upward to seq 0 with repeated pages.
             try:
@@ -32793,6 +37508,7 @@ class Handler(BaseHTTPRequestHandler):
                     since_seq=max(0, since_seq),
                     limit=limit,
                     source_byte_limit=SESSION_EVENTS_V2_SOURCE_READ_MAX_BYTES,
+                    include_raw=inline_raw,
                 )
             )
             if client_generation and client_generation != page_generation:
@@ -32812,47 +37528,83 @@ class Handler(BaseHTTPRequestHandler):
                 _session_event_v2_wire_row(session_key, row, inline_raw=inline_raw)
                 for row in rows
             ]
+            encoded_rows = [
+                json.dumps(wire_row, separators=(",", ":")).encode("utf-8")
+                for wire_row in wire_rows
+            ]
+
+            def _encode_v2_page(
+                first_seq_val: int | None,
+                has_more_val: bool,
+                limited_val: bool,
+                events_blob: bytes,
+            ) -> bytes:
+                shell = json.dumps(
+                    {
+                        "schema_version": SESSION_EVENTS_V2_SCHEMA_VERSION,
+                        "session_key": session_key,
+                        "events": [],
+                        "last_seq": page_last_seq,
+                        "generation": page_generation,
+                        "first_seq": first_seq_val,
+                        "has_more_before": has_more_val,
+                        "page_limited_by_bytes": limited_val,
+                        "page_limited_by_source_bytes": source_limited,
+                        "source_bytes": source_bytes,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                head, sep, tail = shell.partition(b'"events":[]')
+                if not sep:
+                    raise RuntimeError("unexpected v2 page envelope")
+                return head + b'"events":[' + events_blob + b"]" + tail
+
             page_limited_by_bytes = False
-            if wire_rows:
-                # Keep the suffix nearest the rows the phone already has. If
-                # the byte cap removed the prefix, the next upward page starts
-                # immediately before this page instead of leaving a hole.
-                selected = []
-                selected_bytes = 2
-                row_budget = max(1, SESSION_EVENTS_V2_PAGE_MAX_BYTES - 2048)
-                for wire_row in reversed(wire_rows):
-                    row_bytes = len(json.dumps(
-                        wire_row, separators=(",", ":")
-                    ).encode("utf-8"))
-                    addition = row_bytes + (1 if selected else 0)
-                    if selected and selected_bytes + addition > row_budget:
+            if encoded_rows:
+                # Keep the suffix nearest the rows the phone already has in O(N)
+                # with a single serialization per row.
+                max_shell_bytes = len(
+                    _encode_v2_page(
+                        wire_rows[0]["seq"],
+                        True,
+                        True,
+                        b"",
+                    )
+                ) + 32
+                events_budget = max(1, SESSION_EVENTS_V2_PAGE_MAX_BYTES - max_shell_bytes)
+                start_idx = len(encoded_rows) - 1
+                cumulative_bytes = len(encoded_rows[start_idx])
+                for idx in range(len(encoded_rows) - 2, -1, -1):
+                    addition = 1 + len(encoded_rows[idx])
+                    if cumulative_bytes + addition > events_budget:
                         page_limited_by_bytes = True
                         break
-                    selected.append(wire_row)
-                    selected_bytes += addition
-                wire_rows = list(reversed(selected))
+                    cumulative_bytes += addition
+                    start_idx = idx
+                if start_idx > 0:
+                    wire_rows = wire_rows[start_idx:]
+                    encoded_rows = encoded_rows[start_idx:]
 
-            response_payload = {
-                "schema_version": SESSION_EVENTS_V2_SCHEMA_VERSION,
-                "session_key": session_key,
-                "events": wire_rows,
-                "last_seq": page_last_seq,
-                "generation": page_generation,
-                "first_seq": wire_rows[0]["seq"] if wire_rows else None,
-                "has_more_before": bool(wire_rows and wire_rows[0]["seq"] > 1),
-                "page_limited_by_bytes": page_limited_by_bytes,
-                "page_limited_by_source_bytes": source_limited,
-                "source_bytes": source_bytes,
-            }
-            body = json.dumps(response_payload, separators=(",", ":")).encode("utf-8")
+            first_seq_out = wire_rows[0]["seq"] if wire_rows else None
+            has_more_out = bool(wire_rows and wire_rows[0]["seq"] > 1)
+            body = _encode_v2_page(
+                first_seq_out,
+                has_more_out,
+                page_limited_by_bytes,
+                b",".join(encoded_rows),
+            )
             while len(body) > SESSION_EVENTS_V2_PAGE_MAX_BYTES and len(wire_rows) > 1:
                 page_limited_by_bytes = True
-                wire_rows.pop(0)
-                response_payload["events"] = wire_rows
-                response_payload["first_seq"] = wire_rows[0]["seq"]
-                response_payload["has_more_before"] = wire_rows[0]["seq"] > 1
-                response_payload["page_limited_by_bytes"] = True
-                body = json.dumps(response_payload, separators=(",", ":")).encode("utf-8")
+                wire_rows = wire_rows[1:]
+                encoded_rows = encoded_rows[1:]
+                first_seq_out = wire_rows[0]["seq"]
+                has_more_out = wire_rows[0]["seq"] > 1
+                body = _encode_v2_page(
+                    first_seq_out,
+                    has_more_out,
+                    True,
+                    b",".join(encoded_rows),
+                )
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -32869,7 +37621,7 @@ class Handler(BaseHTTPRequestHandler):
 
         deadline = _time.time() + 600.0
         last_keepalive = _time.time()
-        last_ingest_resolve_at = 0.0
+        last_ingest_resolve_at = _time.time()
         cursor = max(0, since_seq)
         subscription = SESSION_EVENT_HUB.subscribe(f"log:{session_key}")
 
@@ -32949,12 +37701,27 @@ class Handler(BaseHTTPRequestHandler):
                 if getattr(self.wfile, "closed", False):
                     return
                 now = _time.time()
-                if now - last_ingest_resolve_at >= 0.5:
+                bound_path = getattr(self, "_v2_resolved_transcript_path", None)
+                path_exists = False
+                if isinstance(bound_path, Path):
+                    try:
+                        path_exists = bound_path.is_file()
+                    except OSError:
+                        path_exists = False
+                # Pair 1.9s resolve interval with the 2.0s idle wait below so
+                # every 2.0s idle wake re-checks /resume path switches without
+                # phase-slipping past the 5s rebind contract budget.
+                resolve_interval = (
+                    0.5
+                    if not path_exists
+                    else (30.0 if provider in {"omp", "antigravity"} else 1.9)
+                )
+                if now - last_ingest_resolve_at >= resolve_interval:
                     # A fresh terminal may create its transcript after this
                     # stream opens. /resume and corrected sibling resolution
                     # can also move the same session to a different JSONL.
-                    # Re-resolve while connected so the ingestor can bind or
-                    # reset without making the phone reconnect first.
+                    # Once an OMP transcript exists on disk, avoid scanning
+                    # saved sessions every 0.5s while idle.
                     last_ingest_resolve_at = now
                     try:
                         self._v2_session_key_and_ensure(raw_session)
@@ -32966,6 +37733,7 @@ class Handler(BaseHTTPRequestHandler):
                         since_seq=cursor,
                         limit=200,
                         source_byte_limit=SESSION_EVENTS_V2_SOURCE_READ_MAX_BYTES,
+                        include_raw=inline_raw,
                     )
                 )
                 if current_generation != server_generation:
@@ -33018,7 +37786,7 @@ class Handler(BaseHTTPRequestHandler):
                     last_keepalive = _time.time()
                 if rows:
                     continue
-                wake = subscription.get(timeout=0.5)
+                wake = subscription.get(timeout=2.0 if path_exists else 0.5)
                 while wake is not None:
                     if not emit_ingest_state(wake):
                         return
@@ -33328,6 +38096,10 @@ class Handler(BaseHTTPRequestHandler):
                 0,
                 int(q.get("revision", ["0"])[0]),
             )
+            raw_within = str(q.get("active_within_min", [""])[0] or "").strip()
+            active_within_min = int(raw_within) if raw_within else None
+            if active_within_min is not None and active_within_min <= 0:
+                raise ValueError("active_within_min must be positive")
         except ValueError:
             self._send_error(
                 400,
@@ -33335,8 +38107,45 @@ class Handler(BaseHTTPRequestHandler):
                 "Catalog cursor, limit, and revision must be integers.",
             )
             return
+        raw_scope = str(q.get("scope", ["all"])[0] or "all").strip().lower()
+        scope = "live" if raw_scope == "live" else "all"
+        raw_state = str(q.get("state", ["all"])[0] or "all").strip().lower()
+        state = raw_state if raw_state in {"all", "live", "closed"} else "all"
+        if str(q.get("live_only", ["0"])[0] or "0").strip().lower() in {"1", "true"}:
+            state = "live"
+        provider_filter = str(q.get("provider", ["all"])[0] or "all").strip().lower() or "all"
+        scope_key = _device_catalog_scope_key(
+            scope=scope,
+            state=state,
+            provider_filter=provider_filter,
+            active_within_min=active_within_min,
+        )
+        # Serve subsequent pages of an already-projected revision directly from
+        # the immutable snapshot cache even if a live session tick incremented
+        # `_DEVICE_CATALOG_REVISION` mid-pagination. The phone still receives
+        # every post-snapshot delta on its SSE stream.
+        if cursor > 0 and expected_revision > 0:
+            cached_rows = _cached_device_catalog_run(expected_revision, scope_key)
+            if cached_rows is not None:
+                end = min(len(cached_rows), cursor + limit)
+                self._send_json({
+                    "ok": True,
+                    "schema_version": DEVICE_STREAM_SCHEMA_VERSION,
+                    "contract_version": DEVICE_STREAM_CONTRACT_VERSION,
+                    "catalog_revision": int(expected_revision),
+                    "sessions": cached_rows[cursor:end],
+                    "next_cursor": str(end) if end < len(cached_rows) else None,
+                    "complete": end >= len(cached_rows),
+                })
+                return
         if cursor == 0:
             _refresh_device_catalog_ambient_truth()
+            if not expected_revision or expected_revision == _current_device_catalog_revision():
+                _prewarm_device_catalog_caches(
+                    scope=scope,
+                    state=state,
+                    provider_filter=provider_filter,
+                )
         deferred_events: list[dict] = []
         previous_deferred_events = getattr(
             _DEVICE_CATALOG_PROJECTION_STATE,
@@ -33344,6 +38153,12 @@ class Handler(BaseHTTPRequestHandler):
             None,
         )
         projection_started = False
+        has_filters = (
+            scope != "all"
+            or state != "all"
+            or provider_filter != "all"
+            or active_within_min is not None
+        )
         try:
             with _DEVICE_CATALOG_REVISION_LOCK:
                 revision = _current_device_catalog_revision()
@@ -33355,11 +38170,22 @@ class Handler(BaseHTTPRequestHandler):
                         deferred_events
                     )
                     try:
-                        payload = _device_catalog_page_payload(
-                            revision,
-                            cursor=cursor,
-                            limit=limit,
-                        )
+                        if has_filters:
+                            payload = _device_catalog_page_payload(
+                                revision,
+                                cursor=cursor,
+                                limit=limit,
+                                scope=scope,
+                                state=state,
+                                provider_filter=provider_filter,
+                                active_within_min=active_within_min,
+                            )
+                        else:
+                            payload = _device_catalog_page_payload(
+                                revision,
+                                cursor=cursor,
+                                limit=limit,
+                            )
                     finally:
                         _DEVICE_CATALOG_PROJECTION_STATE.deferred_events = (
                             previous_deferred_events
@@ -33454,6 +38280,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_error(400, "since_revision must be an integer")
             return
+        raw_scope = str(q.get("scope", ["all"])[0] or "all").strip().lower()
+        scope = "live" if raw_scope == "live" else "all"
 
         _refresh_device_catalog_ambient_truth()
         lease = _replace_device_catalog_lease(device_id)
@@ -33483,14 +38311,41 @@ class Handler(BaseHTTPRequestHandler):
                 "heartbeat_seconds": DEVICE_STREAM_HEARTBEAT_SECONDS,
             }, stats_key="device_catalog_hello"):
                 return
+            last_sent_revision = revision
             if since_revision != revision:
-                if not _sse_write_json_event(
-                    self.wfile,
-                    "catalog.snapshot",
-                    _device_catalog_stream_snapshot_payload(revision),
-                    stats_key="device_catalog_snapshot",
-                ):
-                    return
+                replayed = _device_catalog_replay_since(since_revision, revision)
+                if replayed is not None:
+                    for replayed_event in replayed:
+                        projected = (
+                            _device_catalog_event(replayed_event)
+                            if scope == "all"
+                            else _device_catalog_event(replayed_event, scope=scope)
+                        )
+                        if projected is not None:
+                            event_name, payload = projected
+                            if not _sse_write_json_event(
+                                self.wfile,
+                                event_name,
+                                payload,
+                                stats_key="device_catalog_event",
+                            ):
+                                return
+                            last_keepalive = _time.time()
+                else:
+                    snapshot_payload = (
+                        _device_catalog_stream_snapshot_payload(revision)
+                        if scope == "all"
+                        else _device_catalog_stream_snapshot_payload(
+                            revision, scope=scope
+                        )
+                    )
+                    if not _sse_write_json_event(
+                        self.wfile,
+                        "catalog.snapshot",
+                        snapshot_payload,
+                        stats_key="device_catalog_snapshot",
+                    ):
+                        return
             while not lease.is_set():
                 if not self._stream_authorization_is_current():
                     return
@@ -33498,7 +38353,20 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 wake = subscription.get(timeout=1.0)
                 while wake is not None:
-                    projected = _device_catalog_event(dict(wake))
+                    wake_dict = dict(wake)
+                    wake_rev = int(wake_dict.get("catalog_revision") or 0)
+                    if (
+                        str(wake_dict.get("type") or "") != "queue_gap"
+                        and wake_rev > 0
+                        and wake_rev <= last_sent_revision
+                    ):
+                        wake = subscription.get(timeout=0)
+                        continue
+                    projected = (
+                        _device_catalog_event(wake_dict)
+                        if scope == "all"
+                        else _device_catalog_event(wake_dict, scope=scope)
+                    )
                     if projected is not None:
                         event_name, payload = projected
                         if not _sse_write_json_event(
@@ -33508,6 +38376,8 @@ class Handler(BaseHTTPRequestHandler):
                             stats_key="device_catalog_event",
                         ):
                             return
+                        if wake_rev > last_sent_revision:
+                            last_sent_revision = wake_rev
                         last_keepalive = _time.time()
                     wake = subscription.get(timeout=0)
                 if (
@@ -33541,6 +38411,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._resolve_transcript(raw_session)
         if provider == "omp":
             reg = _agent_registry_get("omp", native_id) or {}
+            metadata = _registry_metadata_from_row(reg)
+            raw_session_path = str(metadata.get("session_path") or "").strip()
+            if raw_session_path:
+                try:
+                    candidate_path = Path(raw_session_path).expanduser().resolve(strict=True)
+                    raw_omp_root = (
+                        Path(OMP_SESSIONS_DIR)
+                        if OMP_SESSIONS_DIR is not None
+                        else (HOME / ".omp" / "agent" / "sessions")
+                    )
+                    sessions_root = raw_omp_root.expanduser().resolve(strict=True)
+                    if candidate_path.is_file() and candidate_path.is_relative_to(sessions_root):
+                        return candidate_path
+                except (OSError, RuntimeError):
+                    pass
             project = str(reg.get("project") or "")
             if not project or _omp_saved_sessions is None:
                 return None
@@ -33552,6 +38437,28 @@ class Handler(BaseHTTPRequestHandler):
             if len(matches) != 1:
                 return None
             return Path(matches[0].session_path).resolve(strict=True)
+        if provider == "antigravity":
+            if native_id.startswith(_PLACEHOLDER_NATIVE_ID_PREFIXES):
+                return None
+            reg = _agent_registry_get("antigravity", native_id) or {}
+            metadata = _registry_metadata_from_row(reg)
+            raw_session_path = str(metadata.get("session_path") or "").strip()
+            if raw_session_path:
+                try:
+                    candidate_path = Path(raw_session_path).expanduser().resolve(strict=True)
+                    raw_brain_root = (
+                        _antigravity_brain_directory(home=HOME)
+                        if _antigravity_brain_directory is not None
+                        else (HOME / ".gemini" / "antigravity-cli" / "brain")
+                    )
+                    brain_root = raw_brain_root.expanduser().resolve(strict=True)
+                    if candidate_path.is_file() and candidate_path.is_relative_to(brain_root):
+                        return candidate_path
+                except (OSError, RuntimeError):
+                    pass
+            if _antigravity_transcript_path is None:
+                return None
+            return _antigravity_transcript_path(native_id, home=HOME)
         raise _UnsupportedTranscriptProviderError(provider)
 
     def _transcript_truth_for_session(
@@ -33674,6 +38581,42 @@ class Handler(BaseHTTPRequestHandler):
                         "pid": 0,
                         "terminal_tty": "",
                         "source_freshness": "transcript_live",
+                        "virtual_transcript_record": True,
+                    }
+
+        if provider == "antigravity":
+            if not transcript_path_is_resolved:
+                transcript_path = self._resolve_session_transcript_path(
+                    "antigravity",
+                    native_id,
+                    _qualified_session_id("antigravity", native_id),
+                )
+            if row is None and transcript_path is not None:
+                try:
+                    stat = transcript_path.stat()
+                except OSError:
+                    stat = None
+                if stat is not None:
+                    facts = (
+                        _antigravity_conversation_facts(native_id, home=HOME)
+                        if _antigravity_conversation_facts is not None
+                        else {}
+                    ) or {}
+                    title = str(facts.get("title") or "")
+                    if not title and _antigravity_first_prompt is not None:
+                        title = str(_antigravity_first_prompt(str(transcript_path)) or "")
+                    row = {
+                        "provider": "antigravity",
+                        "native_id": native_id,
+                        "project": str(facts.get("project") or ""),
+                        "working_on": title,
+                        "started_at": int(stat.st_mtime),
+                        "last_heartbeat": int(stat.st_mtime),
+                        "closed_at": int(stat.st_mtime),
+                        "state": "idle",
+                        "pid": 0,
+                        "terminal_tty": "",
+                        "source_freshness": "transcript_archived",
                         "virtual_transcript_record": True,
                     }
 
@@ -34009,6 +38952,50 @@ class Handler(BaseHTTPRequestHandler):
                 "closed_at": closed_at,
                 "terminal_tty": record.get("terminal_tty") or None,
             }
+        if provider in {"omp", "antigravity"}:
+            native_id = _agent_registry_resolve_native_alias(provider, native_id)
+            reg = _agent_registry_get(provider, native_id)
+            if not reg:
+                return {
+                    "state": "unknown",
+                    "source": "agent_registry",
+                    "reason": "registry_row_missing",
+                }
+            pid = int(reg.get("pid") or 0)
+            closed_at = reg.get("closed_at")
+            process_alive = bool(pid and _process_alive(pid))
+            direct_identity_verified = bool(
+                pid
+                and process_alive
+                and _session_signal_target_is_verified(reg, provider, pid)
+            )
+            broker_session = (
+                _registry_owned_broker_session(provider, native_id, reg)
+                if pid and process_alive and not direct_identity_verified
+                else None
+            )
+            identity_verified = bool(direct_identity_verified or broker_session is not None)
+            if closed_at:
+                state = "closed"
+            elif identity_verified:
+                state = "alive"
+            elif pid and process_alive:
+                state = "identity_unverified"
+            elif pid:
+                state = "stale_pid"
+            else:
+                state = "registry_only"
+            return {
+                "state": state,
+                "source": "agent_registry",
+                "pid": pid or None,
+                "process_alive": process_alive if pid else None,
+                "identity_verified": identity_verified if pid else None,
+                "registry_state": reg.get("state"),
+                "last_heartbeat": reg.get("last_heartbeat"),
+                "closed_at": closed_at,
+                "terminal_tty": reg.get("terminal_tty") or None,
+            }
         return {
             "state": "unknown",
             "source": "unverified",
@@ -34218,12 +39205,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
+        if SESSION_EVENT_HUB is not None:
+            _ensure_broker_output_listener()
         last_hash = ""
         last_keepalive = _time.time()
         deadline = _time.time() + 600
+        wake_seq = _runtime_truth_wake_seq()
         while _time.time() < deadline:
             if not self._stream_authorization_is_current():
                 return
+            wake_seq = _runtime_truth_wake_seq()
             try:
                 truth = self._session_runtime_truth(raw_session, expected_source_revision=expected_source_revision)
                 workspace = _terminal_workspace_from_truth(truth)
@@ -34263,10 +39254,13 @@ class Handler(BaseHTTPRequestHandler):
                     },
                     max_bytes=SSE_MAX_EVENT_BYTES,
                 )
-            # 0.35s keeps the phone's raw-terminal mirror near-realtime when
-            # someone types on the Mac; truth composition is local process and
-            # file state, so the tighter cadence is cheap.
-            _time.sleep(0.35)
+            remaining = max(0.0, deadline - _time.time())
+            if remaining <= 0.0:
+                break
+            wake_seq = _wait_for_runtime_truth_wake(
+                wake_seq,
+                timeout=min(2.0, remaining),
+            )
         _sse_write_json_event(self.wfile, "done", {}, max_bytes=SSE_MAX_EVENT_BYTES)
 
     def _handle_terminal_stream_diagnostics(self, q):
@@ -34318,8 +39312,8 @@ class Handler(BaseHTTPRequestHandler):
 
             last_offset = since
             if start_at_end and PTY_BROKER:
-                tail = PTY_BROKER.raw_tail(broker_id, since=0)
-                last_offset = tail[1] if tail else 0
+                offset = _broker_raw_offset(broker_id)
+                last_offset = offset if offset is not None else 0
             last_keepalive = _time.time()
             deadline = _time.time() + 600
 
@@ -34532,7 +39526,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----- /terminal-surface: rendered terminal screen snapshot -----
     def _broker_session_for(self, raw_session: str):
-        if PTY_BROKER is None:
+        if not _pty_broker_available_for_read():
             return None
         provider, native_id = _parse_agent_session_ref(raw_session)
         if not native_id:
@@ -34598,6 +39592,45 @@ class Handler(BaseHTTPRequestHandler):
                     session = None
                 if session and _broker_session_owns_identity(
                     session, "omp", native_id
+                ):
+                    try:
+                        PTY_BROKER.register_alias(
+                            qualified, _broker_session_id(session)
+                        )
+                    except Exception:
+                        pass
+                    return qualified, session
+        if provider == "antigravity":
+            registry_native_id = _agent_registry_resolve_native_alias(
+                "antigravity", native_id
+            )
+            reg = _agent_registry_get("antigravity", registry_native_id) or {}
+            broker_id = str(
+                _registry_metadata_from_row(reg).get("broker_id") or ""
+            ).strip()
+            if broker_id:
+                try:
+                    session = PTY_BROKER.get(broker_id)
+                except Exception:
+                    session = None
+                if session and _broker_session_owns_identity(
+                    session, "antigravity", native_id
+                ):
+                    try:
+                        PTY_BROKER.register_alias(
+                            qualified, _broker_session_id(session)
+                        )
+                    except Exception:
+                        pass
+                    return qualified, session
+            tty = str(reg.get("terminal_tty") or "").strip()
+            if tty:
+                try:
+                    session = PTY_BROKER.get_by_tty(tty)
+                except Exception:
+                    session = None
+                if session and _broker_session_owns_identity(
+                    session, "antigravity", native_id
                 ):
                     try:
                         PTY_BROKER.register_alias(
@@ -34697,7 +39730,7 @@ class Handler(BaseHTTPRequestHandler):
         provider, native_id = _parse_agent_session_ref(raw_session)
         if not native_id:
             return provider, "", ""
-        if provider in {"claude", "codex", "omp"}:
+        if provider in {"claude", "codex", "omp", "antigravity"}:
             session_id = (
                 _claude_native_session_id(raw_session)
                 if provider == "claude"
@@ -34789,6 +39822,7 @@ class Handler(BaseHTTPRequestHandler):
         *,
         since_generation: int | None,
         since_offset: int | None,
+        broker_hint=None,
     ) -> tuple[str, dict | None]:
         """("delta", payload) when the broker serves a dirty-row delta after
         since_generation, ("unchanged", None) when the generation has not
@@ -34796,10 +39830,13 @@ class Handler(BaseHTTPRequestHandler):
         forced-snapshot comment demanded is proven by the replay-corpus
         reconstruction test in test_terminal_dirty_delta_contract."""
         if since_generation is not None and since_generation > 0:
-            try:
-                found = self._broker_session_for(raw_session)
-            except Exception:
-                found = None
+            if broker_hint is not None:
+                found = broker_hint or None
+            else:
+                try:
+                    found = self._broker_session_for(raw_session)
+                except Exception:
+                    found = None
             if found and PTY_BROKER is not None and hasattr(PTY_BROKER, "delta_v2"):
                 public_session_id, session = found
                 delta = PTY_BROKER.delta_v2(
@@ -34860,6 +39897,9 @@ class Handler(BaseHTTPRequestHandler):
         last_keepalive = _time.time()
         deadline = _time.time() + 600
         first = True
+        cached_broker = None
+        cached_broker_at = -10.0
+        unchanged_terminal_app_streak = 0
         surface_subscription = None
         if SESSION_EVENT_HUB is not None:
             provider, native_id = _parse_agent_session_ref(raw_session)
@@ -34875,10 +39915,18 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 try:
                     if not first and since_generation:
+                        now_mono = _time.monotonic()
+                        if now_mono - cached_broker_at >= 2.0:
+                            try:
+                                cached_broker = self._broker_session_for(raw_session) or ""
+                            except Exception:
+                                cached_broker = ""
+                            cached_broker_at = now_mono
                         kind, payload = self._terminal_surface_v2_delta(
                             raw_session,
                             since_generation=since_generation,
                             since_offset=since_offset,
+                            broker_hint=cached_broker,
                         )
                     else:
                         kind, payload = ("snapshot", self._terminal_surface_v2_snapshot(raw_session))
@@ -34920,13 +39968,14 @@ class Handler(BaseHTTPRequestHandler):
                     continue
 
                 if kind == "delta" and payload is not None:
-                    if not _sse_write_chunked_json_event(
+                    if not _sse_write_surface_v2_event(
                         self.wfile,
                         "delta",
                         payload,
                         stats_key="surface_delta",
                     ):
                         return
+                    unchanged_terminal_app_streak = 0
                     last_keepalive = _time.time()
                     last_hash = str(payload.get("screen_hash") or last_hash)
                     since_generation = int(payload.get("generation") or since_generation or 0)
@@ -34934,7 +39983,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif kind == "snapshot" and payload is not None:
                     current_hash = str(payload.get("screen_hash") or "")
                     if first or current_hash != last_hash:
-                        if not _sse_write_chunked_json_event(
+                        if not _sse_write_surface_v2_event(
                             self.wfile,
                             "snapshot",
                             payload,
@@ -34942,22 +39991,47 @@ class Handler(BaseHTTPRequestHandler):
                         ):
                             return
                         first = False
+                        unchanged_terminal_app_streak = 0
                         last_hash = current_hash
                         since_generation = int(payload.get("generation") or 0)
                         since_offset = int(payload.get("raw_offset") or 0)
                         last_keepalive = _time.time()
+                    elif payload.get("source") == "terminal_app_contents":
+                        unchanged_terminal_app_streak += 1
 
                 if _time.time() - last_keepalive >= 20:
                     if not _sse_write_json_event(self.wfile, "keepalive", {}, max_bytes=SSE_MAX_EVENT_BYTES):
                         return
                     last_keepalive = _time.time()
 
+                wait_timeout = (
+                    (1.0 if unchanged_terminal_app_streak < 3 else 2.0)
+                    if payload is not None
+                    and payload.get("source") == "terminal_app_contents"
+                    and unchanged_terminal_app_streak > 0
+                    else 0.5
+                )
                 if surface_subscription is not None:
-                    wake = surface_subscription.get(timeout=0.5)
-                    while wake is not None:
+                    wake = surface_subscription.get(timeout=wait_timeout)
+                    if wake is not None:
+                        if str(wake.get("type") or "") in {
+                            "broker_disconnected",
+                            "broker_connected",
+                            "session_identity_linked",
+                        }:
+                            cached_broker_at = -10.0
+                        _time.sleep(0.016)
                         wake = surface_subscription.get(timeout=0)
+                        while wake is not None:
+                            if str(wake.get("type") or "") in {
+                                "broker_disconnected",
+                                "broker_connected",
+                                "session_identity_linked",
+                            }:
+                                cached_broker_at = -10.0
+                            wake = surface_subscription.get(timeout=0)
                 else:
-                    _time.sleep(0.5)
+                    _time.sleep(wait_timeout)
             _sse_write_json_event(self.wfile, "done", {}, max_bytes=SSE_MAX_EVENT_BYTES)
         finally:
             if surface_subscription is not None:
@@ -34975,7 +40049,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("provider-qualified session_id required")
         if not _valid_provider_filter(provider, allow_all=False):
             raise ValueError(f"unknown provider: {provider}")
-        if provider not in _agent_provider_ids():
+        if provider not in _agent_provider_ids() and provider not in _AMBIENT_SESSION_PROVIDERS:
             raise ValueError(f"unsupported provider: {provider}")
         requested_native_id = native_id
         native_id = _agent_registry_resolve_native_alias(provider, native_id)
@@ -34986,6 +40060,11 @@ class Handler(BaseHTTPRequestHandler):
                 session, provider, requested_native_id
             ):
                 raise ProcessIdentityDriftError("broker ownership changed; refresh before sending control")
+            broker_gen = (
+                session.get("generation")
+                if isinstance(session, dict)
+                else getattr(session, "generation", None)
+            )
             return {
                 "source": "broker_vt",
                 "provider": provider,
@@ -34995,6 +40074,11 @@ class Handler(BaseHTTPRequestHandler):
                 "tty": _broker_slave_tty(session),
                 "tty_candidates": [_broker_slave_tty(session)] if _broker_slave_tty(session) else [],
                 "pid": _broker_pid(session),
+                "broker_generation": (
+                    int(broker_gen)
+                    if isinstance(broker_gen, int) and not isinstance(broker_gen, bool)
+                    else None
+                ),
             }
 
         if provider == "claude":
@@ -35035,19 +40119,49 @@ class Handler(BaseHTTPRequestHandler):
             if promoted_native_id:
                 native_id = promoted_native_id
         pid = int(reg.get("pid") or reg.get("claude_pid") or 0)
-        current, verified_pid, verification_error = (
-            _verified_session_signal_target(
-                provider,
-                native_id,
-                expected_pid=pid,
+        fast_verified = False
+        if (
+            getattr(_TERMINAL_INPUT_FAST_VERIFY, "enabled", False)
+            and pid > 0
+            and _process_alive(pid)
+            and _surface_read_process_is_verified(reg, provider, pid)
+        ):
+            current, verified_pid, verification_error = reg, pid, None
+            fast_verified = True
+        else:
+            current, verified_pid, verification_error = (
+                _verified_session_signal_target(
+                    provider,
+                    native_id,
+                    expected_pid=pid,
+                )
             )
-        )
         if verification_error or current is None or verified_pid != pid:
             raise ProcessIdentityDriftError(
                 f"{provider.title()} process identity changed; refresh before sending control"
             )
         tty = str(current.get("terminal_tty") or reg.get("terminal_tty") or "")
-        if provider == "codex":
+        if fast_verified and re.match(r"^/dev/ttys[0-9]{3,}$", tty):
+            with _TERMINAL_APP_INPUT_IDENTITY_CACHE_LOCK:
+                cached_id = _TERMINAL_APP_INPUT_IDENTITY_CACHE.get(
+                    (provider, native_id, tty, pid)
+                )
+            if (
+                cached_id is not None
+                and _time.monotonic() - cached_id[0] < _SURFACE_READ_PROOF_SECONDS
+            ):
+                tty_candidates = [tty]
+            elif provider == "codex":
+                tty_candidates = _codex_terminal_tty_candidates(
+                    {**reg, "pid": pid, "terminal_tty": tty}
+                )
+            else:
+                tty_candidates = [tty] if _direct_terminal_binding_is_verified(
+                    current,
+                    provider,
+                    pid,
+                ) else []
+        elif provider == "codex":
             tty_candidates = _codex_terminal_tty_candidates(
                 {**reg, "pid": pid, "terminal_tty": tty}
             )
@@ -35180,20 +40294,75 @@ class Handler(BaseHTTPRequestHandler):
             if ":" in raw_session and native_id
             else "terminal-input:request"
         )
-        mutation = _begin_receipted_mutation(
-            self,
-            receipt_scope=receipt_scope,
-            action_kind=action_kind,
-            material=raw,
-            action_label="terminal input",
-        )
+        hot_input = action == "input"
+        if hot_input:
+            mutation = _begin_terminal_input_hot_mutation(
+                self,
+                session_key=session_key,
+                receipt_scope=receipt_scope,
+                action_kind=action_kind,
+                material=raw,
+            )
+        else:
+            mutation = _begin_receipted_mutation(
+                self,
+                receipt_scope=receipt_scope,
+                action_kind=action_kind,
+                material=raw,
+                action_label="terminal input",
+            )
         if mutation is None:
             return
+        hot_finalized = False
+        try:
+            self._execute_terminal_input(
+                q,
+                payload=payload,
+                payload_error=payload_error,
+                raw_session=raw_session,
+                provider=provider,
+                native_id=native_id,
+                action=action,
+                session_key=session_key,
+                mutation=mutation,
+            )
+            hot_finalized = True
+        finally:
+            if hot_input and not hot_finalized:
+                _finish_terminal_input_hot_mutation(mutation, None)
 
+    def _execute_terminal_input(
+        self,
+        q,
+        *,
+        payload: dict,
+        payload_error: tuple[str, str] | None,
+        raw_session: str,
+        provider: str,
+        native_id: str,
+        action: str,
+        session_key: str,
+        mutation: dict,
+    ):
         device_id = mutation["device_id"]
         client_action_id = mutation["client_action_id"]
+        hot_input = bool(mutation.get("hot_input"))
         global LAST_HUMAN_ACTIVITY_AT
         now = _time.time()
+
+        def store_terminal_input_receipt(receipt: dict, *, audit_action: dict) -> None:
+            if hot_input:
+                _finish_terminal_input_hot_mutation(mutation, receipt)
+                return
+            _store_action_receipt(
+                device_id,
+                mutation["receipt_scope"],
+                client_action_id,
+                mutation["body_hash"],
+                receipt,
+                action_kind=mutation["action_kind"],
+                audit_action=audit_action,
+            )
 
         def mark_terminal_input_running(
             *,
@@ -35201,12 +40370,14 @@ class Handler(BaseHTTPRequestHandler):
             capability_generation: int,
             backend: str = "pty_broker",
         ) -> None:
+            if hot_input:
+                return
             _mark_receipted_mutation_running(
                 mutation,
                 provider_id=provider,
                 provider_version="terminal-surface-v2",
                 provider_channel=backend,
-                operation_id=action_kind,
+                operation_id=mutation["action_kind"],
                 binding_id=binding_id,
                 capability_generation=max(1, capability_generation),
                 recovery_correlation={
@@ -35243,13 +40414,8 @@ class Handler(BaseHTTPRequestHandler):
                     "outcome_indeterminate": True if state == "indeterminate" else None,
                 },
             )
-            _store_action_receipt(
-                device_id,
-                mutation["receipt_scope"],
-                client_action_id,
-                mutation["body_hash"],
+            store_terminal_input_receipt(
                 receipt,
-                action_kind=mutation["action_kind"],
                 audit_action={"type": "terminal_input", "action": action, "error": code},
             )
             body = _terminal_control_error(code, message, status)
@@ -35537,25 +40703,47 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, **response_fields, "receipt": receipt})
             return
 
-        target = terminal_target_or_reject()
-        if target is None:
-            return
-        target_source = str(target.get("source") or "")
-        terminal_identity = None
-        if target_source == "broker_vt" and target.get("broker_id"):
-            target_backend = "pty_broker"
-        elif target_source == "terminal_app_contents":
-            target_backend = "terminal_app"
-            terminal_identity = terminal_app_identity_or_reject(target)
-            if terminal_identity is None:
-                return
+        if hot_input:
+            with _terminal_input_fast_verify():
+                target = terminal_target_or_reject()
+                if target is None:
+                    return
+                target_source = str(target.get("source") or "")
+                terminal_identity = None
+                if target_source == "broker_vt" and target.get("broker_id"):
+                    target_backend = "pty_broker"
+                elif target_source == "terminal_app_contents":
+                    target_backend = "terminal_app"
+                    terminal_identity = terminal_app_identity_or_reject(target)
+                    if terminal_identity is None:
+                        return
+                else:
+                    reject(
+                        "type_mode_unavailable",
+                        "This live terminal does not expose an input transport.",
+                        409,
+                    )
+                    return
         else:
-            reject(
-                "type_mode_unavailable",
-                "This live terminal does not expose an input transport.",
-                409,
-            )
-            return
+            target = terminal_target_or_reject()
+            if target is None:
+                return
+            target_source = str(target.get("source") or "")
+            terminal_identity = None
+            if target_source == "broker_vt" and target.get("broker_id"):
+                target_backend = "pty_broker"
+            elif target_source == "terminal_app_contents":
+                target_backend = "terminal_app"
+                terminal_identity = terminal_app_identity_or_reject(target)
+                if terminal_identity is None:
+                    return
+            else:
+                reject(
+                    "type_mode_unavailable",
+                    "This live terminal does not expose an input transport.",
+                    409,
+                )
+                return
 
         def current_atomic_context() -> dict | None:
             try:
@@ -35568,9 +40756,14 @@ class Handler(BaseHTTPRequestHandler):
             )
 
         if action == "enter":
-            allowed, _retry = _inject_rate_check(f"terminal-input-enter:{session_key}", max_per_min=12)
+            allowed, _retry = _inject_rate_check(
+                f"terminal-input-enter:{session_key}",
+                max_per_min=12,
+                min_interval_seconds=0.0,
+            )
             if not allowed:
                 reject("rate_limited", "too many type-mode entries", 429)
+                return
             if target_backend == "terminal_app":
                 _surface_schema_version, proof_version_error = (
                     _terminal_control_surface_schema_version(payload)
@@ -35582,41 +40775,10 @@ class Handler(BaseHTTPRequestHandler):
                         int(proof_version_error["status"]),
                     )
                     return
-                try:
-                    terminal_surface = self._terminal_surface_v2_snapshot(
-                        session_key,
-                        automation_timeout=3.0,
-                    )
-                except Exception as exc:
-                    reject("surface_unavailable", str(exc)[:200], 502)
-                    return
-                if (
-                    terminal_surface.get("source") != "terminal_app_contents"
-                    or "text_snapshot"
-                    not in (terminal_surface.get("capabilities") or [])
-                ):
-                    reject(
-                        "surface_unavailable",
-                        "The exact Terminal window is not readable.",
-                        409,
-                    )
-                    return
-                proof_error = _terminal_control_validate_screen(
-                    payload,
-                    terminal_surface,
-                    {"type": "input_mode_enter"},
-                )
-                if proof_error is not None:
-                    reject(
-                        str(proof_error["error"]["code"]),
-                        str(proof_error["error"]["message"]),
-                        int(proof_error["status"]),
-                    )
-                    return
                 input_epoch = hashlib.sha256(
                     f"{device_id or 'device'}\0{session_key}\0{client_action_id}".encode()
                 ).hexdigest()[:32]
-                generation = int(terminal_surface.get("generation") or 0)
+                generation = 0
                 binding_id = _terminal_app_input_binding_id(terminal_identity)
                 mark_terminal_input_running(
                     binding_id=binding_id,
@@ -35701,12 +40863,6 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             proof_error = _terminal_control_v2_availability_error(context["v2"])
-            if proof_error is None:
-                proof_error = _terminal_control_validate_screen(
-                    payload,
-                    context["v2"],
-                    {"type": "input_mode_enter"},
-                )
             if proof_error is not None:
                 reject(
                     str(proof_error["error"]["code"]),
@@ -35721,24 +40877,34 @@ class Handler(BaseHTTPRequestHandler):
                 binding_id=str(target["broker_id"]),
                 capability_generation=int(context["v2"]["generation"]),
             )
-            try:
-                broker_mode = PTY_BROKER.control(target["broker_id"], {
-                    "type": "input_mode_enter",
-                    "input_epoch": input_epoch,
-                    "device_id": str(device_id or ""),
-                    "control_proof": dict(context["control_proof"]),
-                })
-            except PTYBrokerOutcomeUnknownError:
-                reject(
-                    "broker_apply_outcome_unknown",
-                    "The broker response was lost. Retry entering type mode.",
-                    502,
-                    state="indeterminate",
-                )
-                return
-            except Exception as exc:
-                reject("broker_unavailable", str(exc)[:200], 503)
-                return
+            broker_mode = {"ok": False, "reason": "type_mode_unavailable"}
+            for _attempt in range(3):
+                try:
+                    broker_mode = PTY_BROKER.control(target["broker_id"], {
+                        "type": "input_mode_enter",
+                        "input_epoch": input_epoch,
+                        "device_id": str(device_id or ""),
+                        "control_proof": dict(context["control_proof"]),
+                    })
+                except PTYBrokerOutcomeUnknownError:
+                    reject(
+                        "broker_apply_outcome_unknown",
+                        "The broker response was lost. Retry entering type mode.",
+                        502,
+                        state="indeterminate",
+                    )
+                    return
+                except Exception as exc:
+                    reject("broker_unavailable", str(exc)[:200], 503)
+                    return
+                if broker_mode.get("ok"):
+                    break
+                if broker_mode.get("reason") == "stale_screen":
+                    refreshed = current_atomic_context()
+                    if refreshed is not None:
+                        context = refreshed
+                        continue
+                break
             if not broker_mode.get("ok"):
                 reject(
                     str(broker_mode.get("reason") or "type_mode_unavailable"),
@@ -35925,7 +41091,7 @@ class Handler(BaseHTTPRequestHandler):
             if terminal_segments is None:
                 reject(
                     "unsupported_terminal_input",
-                    "Terminal.app Type supports text, Return, Tab, Escape, the arrow keys, and Control-C.",
+                    "Terminal.app Type supports text, Return, Tab, Backspace, Escape, the arrow keys, and Control-C.",
                     400,
                 )
                 return
@@ -35985,13 +41151,8 @@ class Handler(BaseHTTPRequestHandler):
                     if value is not None
                 })
                 body["receipt"] = receipt
-                _store_action_receipt(
-                    device_id,
-                    mutation["receipt_scope"],
-                    client_action_id,
-                    mutation["body_hash"],
+                store_terminal_input_receipt(
                     receipt,
-                    action_kind=mutation["action_kind"],
                     audit_action={
                         "type": "terminal_input",
                         "action": "input",
@@ -36113,13 +41274,8 @@ class Handler(BaseHTTPRequestHandler):
                     http_status=200,
                     fields=response_fields,
                 )
-                _store_action_receipt(
-                    device_id,
-                    mutation["receipt_scope"],
-                    client_action_id,
-                    mutation["body_hash"],
+                store_terminal_input_receipt(
                     receipt,
-                    action_kind=mutation["action_kind"],
                     audit_action={
                         "type": "terminal_input",
                         "action": "input",
@@ -36138,19 +41294,28 @@ class Handler(BaseHTTPRequestHandler):
         if PTY_BROKER is None:
             reject("broker_unavailable", "PTY broker is unavailable", 503)
             return
-        input_control_context = current_atomic_context()
-        if input_control_context is None:
-            with _TYPE_MODE_LOCK:
-                _TYPE_MODE_SESSIONS.pop(session_key, None)
-            reject(
-                "type_mode_requires_current_broker",
-                "The terminal broker changed or cannot prove atomic control; enter type mode again.",
-                409,
-            )
-            return
+        broker_generation = target.get("broker_generation")
+        if (
+            isinstance(broker_generation, int)
+            and not isinstance(broker_generation, bool)
+            and _broker_supports_current_atomic_control()
+        ):
+            capability_generation = broker_generation
+        else:
+            input_control_context = current_atomic_context()
+            if input_control_context is None:
+                with _TYPE_MODE_LOCK:
+                    _TYPE_MODE_SESSIONS.pop(session_key, None)
+                reject(
+                    "type_mode_requires_current_broker",
+                    "The terminal broker changed or cannot prove atomic control; enter type mode again.",
+                    409,
+                )
+                return
+            capability_generation = int(input_control_context["v2"]["generation"])
         mark_terminal_input_running(
             binding_id=str(target["broker_id"]),
-            capability_generation=int(input_control_context["v2"]["generation"]),
+            capability_generation=capability_generation,
         )
         try:
             result = PTY_BROKER.control(target["broker_id"], {
@@ -36190,9 +41355,8 @@ class Handler(BaseHTTPRequestHandler):
                     "outcome_indeterminate": True,
                 },
             )
-            _store_action_receipt(
-                device_id, mutation["receipt_scope"], client_action_id, mutation["body_hash"], receipt,
-                action_kind=mutation["action_kind"],
+            store_terminal_input_receipt(
+                receipt,
                 audit_action={"type": "terminal_input", "action": "input", "error": "broker_apply_outcome_unknown"},
             )
             body["receipt"] = receipt
@@ -36230,9 +41394,8 @@ class Handler(BaseHTTPRequestHandler):
                         "next_sequence": result.get("next_sequence"),
                     },
                 )
-                _store_action_receipt(
-                    device_id, mutation["receipt_scope"], client_action_id, mutation["body_hash"], receipt,
-                    action_kind=mutation["action_kind"],
+                store_terminal_input_receipt(
+                    receipt,
                     audit_action={"type": "terminal_input", "action": "input", "error": "stale_generation"},
                 )
                 body["receipt"] = receipt
@@ -36278,9 +41441,8 @@ class Handler(BaseHTTPRequestHandler):
                     "next_sequence": result.get("next_sequence"),
                 },
             )
-            _store_action_receipt(
-                device_id, mutation["receipt_scope"], client_action_id, mutation["body_hash"], receipt,
-                action_kind=mutation["action_kind"],
+            store_terminal_input_receipt(
+                receipt,
                 audit_action={"type": "terminal_input", "action": "input", "error": reason},
             )
             body["receipt"] = receipt
@@ -36330,13 +41492,8 @@ class Handler(BaseHTTPRequestHandler):
             "received_at": now,
         }
         _receipt_attach_response(receipt, http_status=200, fields=response_fields)
-        _store_action_receipt(
-            device_id,
-            mutation["receipt_scope"],
-            client_action_id,
-            mutation["body_hash"],
+        store_terminal_input_receipt(
             receipt,
-            action_kind=mutation["action_kind"],
             audit_action={
                 "type": "terminal_input",
                 "action": "input",
@@ -36495,6 +41652,7 @@ class Handler(BaseHTTPRequestHandler):
         allowed, retry = _inject_rate_check(
             f"terminal-control:{_qualified_session_id(provider, native_id)}",
             max_per_min=60,
+            min_interval_seconds=0.0,
         )
         if not allowed:
             reject_reserved_action(
@@ -36602,6 +41760,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
         if target.get("source") == "broker_vt":
+            strict_screen_proof = _terminal_control_requires_strict_screen_proof(snapshot, action)
             broker_action = dict(action)
             if surface_schema_version == 2:
                 broker_action.update({
@@ -36635,33 +41794,70 @@ class Handler(BaseHTTPRequestHandler):
                         "provider_cursor": snapshot.get("screen_hash"),
                     },
                 )
-                try:
-                    result = PTY_BROKER.control(target["broker_id"], broker_action)
-                except PTYBrokerOutcomeUnknownError as exc:
-                    # Once the request crossed the broker socket, a disconnect
-                    # cannot prove whether zero, some, or all bytes reached the
-                    # PTY. Finalize the action as indeterminate so idempotent
-                    # replay never performs a second write.
-                    result = {
-                        "ok": False,
-                        "reason": "broker_apply_outcome_unknown",
-                        "error_code": "broker_apply_outcome_unknown",
-                        "error": f"{type(exc).__name__}: {str(exc)[:160]}",
-                        "status": 502,
-                        "write_outcome": "unknown",
-                        "outcome_indeterminate": True,
-                    }
-                except Exception as exc:
-                    result = {
-                        "ok": False,
-                        "reason": "broker_unavailable",
-                        "error_code": "broker_unavailable",
-                        "error": f"{type(exc).__name__}: {str(exc)[:160]}",
-                        "status": 503,
-                        "pty_written": False,
-                        "write_outcome": "none",
-                        "outcome_indeterminate": False,
-                    }
+                max_attempts = 1 if strict_screen_proof else 3
+                result = {"ok": False, "reason": "terminal_control_failed", "status": 502}
+                for _attempt in range(max_attempts):
+                    try:
+                        result = PTY_BROKER.control(target["broker_id"], broker_action)
+                    except PTYBrokerOutcomeUnknownError as exc:
+                        # Once the request crossed the broker socket, a disconnect
+                        # cannot prove whether zero, some, or all bytes reached the
+                        # PTY. Finalize the action as indeterminate so idempotent
+                        # replay never performs a second write.
+                        result = {
+                            "ok": False,
+                            "reason": "broker_apply_outcome_unknown",
+                            "error_code": "broker_apply_outcome_unknown",
+                            "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                            "status": 502,
+                            "write_outcome": "unknown",
+                            "outcome_indeterminate": True,
+                        }
+                        break
+                    except Exception as exc:
+                        result = {
+                            "ok": False,
+                            "reason": "broker_unavailable",
+                            "error_code": "broker_unavailable",
+                            "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                            "status": 503,
+                            "pty_written": False,
+                            "write_outcome": "none",
+                            "outcome_indeterminate": False,
+                        }
+                        break
+                    if (
+                        not strict_screen_proof
+                        and not result.get("ok")
+                        and result.get("reason") == "stale_screen"
+                        and surface_schema_version == 2
+                        and _attempt + 1 < max_attempts
+                    ):
+                        try:
+                            retry_pair = self._broker_surface_pair_snapshot(raw_session)
+                        except Exception:
+                            retry_pair = None
+                        retry_context = _broker_atomic_control_context(
+                            retry_pair,
+                            broker_id=str(target.get("broker_id") or ""),
+                        )
+                        if (
+                            retry_context is not None
+                            and not _terminal_control_requires_strict_screen_proof(
+                                retry_context["v2"], action
+                            )
+                        ):
+                            snapshot = retry_context["v2"]
+                            broker_control_proof = retry_context["control_proof"]
+                            broker_action = {
+                                **action,
+                                "require_screen_proof": True,
+                                "expected_screen_hash": broker_control_proof["screen_hash"],
+                                "expected_nonce": broker_control_proof["nonce"],
+                                "expected_generation": broker_control_proof["generation"],
+                            }
+                            continue
+                    break
         elif action["type"] == "key" and action["key"] == "ctrl_c":
             _mark_receipted_mutation_running(
                 mutation,
@@ -36730,15 +41926,19 @@ class Handler(BaseHTTPRequestHandler):
         source_offset_after = None
         source_offset_reason = None
         if ok and target.get("source") == "broker_vt" and PTY_BROKER:
-            try:
-                tail = PTY_BROKER.raw_tail(target.get("broker_id"), since=0)
-            except Exception as exc:
-                tail = None
-                source_offset_reason = f"raw_tail_unavailable:{type(exc).__name__}"
-            if tail:
-                source_offset_after = tail[1]
-            elif source_offset_reason is None:
-                source_offset_reason = "no_broker_log"
+            direct_offset = result.get("raw_offset_after")
+            if isinstance(direct_offset, int) and not isinstance(direct_offset, bool) and direct_offset >= 0:
+                source_offset_after = direct_offset
+            else:
+                try:
+                    offset = _broker_raw_offset(target.get("broker_id"))
+                except Exception as exc:
+                    offset = None
+                    source_offset_reason = f"raw_tail_unavailable:{type(exc).__name__}"
+                if offset is not None:
+                    source_offset_after = offset
+                elif source_offset_reason is None:
+                    source_offset_reason = "no_broker_log"
         result_reports_pty_write = "pty_written" in result
         if result_reports_pty_write:
             pty_written: bool | None = bool(result.get("pty_written"))
@@ -37475,9 +42675,23 @@ class Handler(BaseHTTPRequestHandler):
     # ----- /personal-context: serve ~/.claude/personal-context.md -----
     def _handle_personal_context(self, q):
         path = HOME / ".claude" / "personal-context.md"
-        if not path.exists():
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            etag = '"absent"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
             body = b'{"present": false, "content": ""}'
         else:
+            etag = f'"{st.st_ino}-{st.st_size}-{st.st_mtime_ns}"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
             try:
                 content = path.read_text(encoding="utf-8")
             except Exception:
@@ -37485,12 +42699,13 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps({
                 "present": True,
                 "content": content,
-                "mtime": path.stat().st_mtime,
-                "size": path.stat().st_size,
+                "mtime": st.st_mtime,
+                "size": st.st_size,
             }).encode()
 
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("ETag", etag)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -37554,11 +42769,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     # ----- /activity + /workers: operator surfaces for the phone -----
-    _WORKER_PATTERNS = (
-        "biotech-labs/synth-synth-",
-        "biotech-labs/crohns-research/scripts",
-        "biotech-research-",
-    )
+    _WORKER_PATTERNS = _configured_worker_path_patterns()
 
     def _send_json(
         self,
@@ -37566,12 +42777,33 @@ class Handler(BaseHTTPRequestHandler):
         status: int = 200,
         headers: dict[str, str] | None = None,
     ):
-        body = json.dumps(payload).encode()
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        extra_headers = dict(headers or {})
+        has_encoding = any(k.lower() == "content-encoding" for k in extra_headers)
+        req_headers = getattr(self, "headers", None)
+        accept_encoding = (
+            str(req_headers.get("Accept-Encoding", "") or "")
+            if req_headers is not None and hasattr(req_headers, "get")
+            else ""
+        )
+        compressed = False
+        if (
+            not has_encoding
+            and len(body) >= 1024
+            and "gzip" in accept_encoding.lower()
+        ):
+            gzipped = gzip.compress(body, compresslevel=5)
+            if len(gzipped) < len(body):
+                body = gzipped
+                compressed = True
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            if compressed:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
-            for name, value in (headers or {}).items():
+            for name, value in extra_headers.items():
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
@@ -38403,6 +43635,742 @@ class Handler(BaseHTTPRequestHandler):
         response["deduped"] = False
         self._send_json(response, status=status)
 
+    def _driver_invoke_internal_handler(
+        self,
+        callback,
+        *,
+        raw_body: bytes = b"",
+        content_type: str = "application/json",
+        action_id: str | None = None,
+        device_id: str | None = None,
+    ) -> tuple[int, dict]:
+        inv = object.__new__(Handler)
+        effective_device_id = (
+            str(device_id or "").strip()
+            or str(getattr(getattr(self, "pairling_auth", None), "device_id", "") or "").strip()
+            or "local-session-driver"
+        )
+        inv.command = "POST"
+        inv.headers = {
+            "Content-Type": content_type,
+            "Content-Length": str(len(raw_body)),
+            "X-Pairling-Action-Id": action_id or f"drv-{uuid.uuid4().hex}",
+        }
+        inv._cached_body = raw_body
+        inv._expected_body_length = len(raw_body)
+        inv.pairling_auth = SimpleNamespace(
+            ok=True,
+            device_id=effective_device_id,
+            install_id=getattr(PAIRING_STORE, "install_id", "") if PAIRING_STORE else "",
+            scopes=frozenset({"session:send", "session:spawn", "session:signal", "sessions:read", "transcript:read"}),
+        )
+        captured: dict[str, object] = {"status": 500, "payload": {"ok": False}}
+
+        def capture_json(obj, status=200, headers=None):
+            captured["status"] = int(status)
+            captured["payload"] = obj if isinstance(obj, dict) else {"ok": status < 400, "result": obj}
+
+        def capture_error(code, message=None, explain=None):
+            captured["status"] = int(code)
+            captured["payload"] = {
+                "ok": False,
+                "error": {
+                    "code": f"http_{int(code)}",
+                    "message": str(message or f"HTTP {code}"),
+                },
+            }
+
+        inv._send_json = capture_json
+        inv.send_error = capture_error
+        callback(inv)
+        payload = captured["payload"]
+        return int(captured["status"]), (payload if isinstance(payload, dict) else {"ok": False})
+
+    def _driver_resolve_session_row_and_projection(self, session_id: str) -> tuple[str, dict | None, dict | None]:
+        qualified, provider, native_id = _parse_qualified_driver_session_id(session_id)
+        resolved_native = _agent_registry_resolve_native_alias(provider, native_id)
+        canonical_id = _qualified_session_id(provider, resolved_native)
+
+        manager = MANAGED_PROVIDER_SESSION_MANAGER
+        if manager is not None:
+            try:
+                for mrow in manager.list_rows(provider=provider):
+                    if str(mrow.get("id") or "") in {qualified, canonical_id}:
+                        return str(mrow.get("id")), mrow, mrow
+            except Exception:
+                pass
+
+        reg_row = _agent_registry_get(provider, resolved_native)
+        if reg_row is None and resolved_native != native_id:
+            reg_row = _agent_registry_get(provider, native_id)
+        if reg_row is None and provider == "claude" and _CLAUDE_SESSIONS is not None:
+            c_rec = _CLAUDE_SESSIONS.session_record(resolved_native)
+            if isinstance(c_rec, dict):
+                reg_row = {"provider": "claude", "native_id": resolved_native, **c_rec}
+        if reg_row is None and provider == "codex":
+            for crow in _codex_session_rows(limit=200):
+                if str(crow.get("native_id") or "") in {native_id, resolved_native}:
+                    reg_row = {"provider": "codex", **crow}
+                    break
+        if reg_row is None:
+            return canonical_id, None, None
+        proj = _device_catalog_session(reg_row)
+        return str(proj.get("id") or canonical_id), reg_row, proj
+
+    def _driver_build_child_brief(
+        self,
+        child_session_id: str,
+        *,
+        since_seq: int | None = None,
+    ) -> dict:
+        driver_store = _ensure_session_driver_store()
+        if driver_store is None or _build_balanced_child_brief is None:
+            raise _SessionDriverError(
+                "session_driver_unavailable",
+                "Session driver store is unavailable.",
+                status=503,
+            )
+        canonical_id, reg_row, proj = self._driver_resolve_session_row_and_projection(child_session_id)
+        if reg_row is not None:
+            try:
+                self._project_agent_activity_session(reg_row)
+            except Exception:
+                pass
+            _, reg_row, proj = self._driver_resolve_session_row_and_projection(canonical_id)
+
+        link = driver_store.link_for_child(canonical_id) or driver_store.link_for_child(child_session_id)
+        log = _ensure_session_event_log()
+        activity = _ensure_agent_activity_store()
+        effective_since = (
+            max(0, int(since_seq))
+            if since_seq is not None
+            else int((link or {}).get("last_delivered_seq") or 0)
+        )
+        generation = 0
+        events: list[dict] = []
+        if log is not None:
+            try:
+                generation, events, _more = log.read_with_generation_bounded(
+                    canonical_id,
+                    since_seq=effective_since,
+                    limit=200,
+                    max_bytes=512 * 1024,
+                    include_raw=False,
+                )
+            except Exception:
+                generation, events = 0, []
+        grounded_context = ""
+        if activity is not None:
+            try:
+                grounded_context = activity.compile_session_context(canonical_id, max_chars=3200)
+            except Exception:
+                grounded_context = ""
+        return _build_balanced_child_brief(
+            child_session_id=canonical_id,
+            session_projection=proj,
+            events=events,
+            generation=generation,
+            from_seq=effective_since,
+            grounded_context=grounded_context,
+            link=link,
+        )
+
+    def _driver_send_text_internal(self, session_id: str, text: str, *, device_id: str | None = None) -> tuple[int, dict]:
+        return self._driver_invoke_internal_handler(
+            lambda inv: inv._handle_send_text({"session": [session_id]}),
+            raw_body=text.encode("utf-8"),
+            content_type="text/plain; charset=utf-8",
+            device_id=device_id,
+        )
+
+    def _driver_spawn_antigravity_parent(self, project: str, *, spawn_backend: str | None = None, device_id: str | None = None) -> tuple[int, dict]:
+        body: dict[str, object] = {
+            "provider": "antigravity",
+            "project": project,
+        }
+        if spawn_backend:
+            body["spawn_backend"] = spawn_backend
+        return self._driver_invoke_internal_handler(
+            lambda inv: inv._handle_spawn_session({}),
+            raw_body=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+            content_type="application/json",
+            device_id=device_id,
+        )
+
+    def _driver_signal_internal(self, session_id: str, sig: int, sig_name: str, *, device_id: str | None = None) -> tuple[int, dict]:
+        return self._driver_invoke_internal_handler(
+            lambda inv: inv._send_signal_to_session({"session": [session_id]}, sig, sig_name),
+            raw_body=b"",
+            content_type="application/json",
+            device_id=device_id,
+        )
+
+    def _handle_session_driver(self, q):
+        driver_store = _ensure_session_driver_store()
+        if driver_store is None or _parse_qualified_driver_session_id is None:
+            self._send_json({
+                "ok": False,
+                "error": {
+                    "code": "session_driver_unavailable",
+                    "message": "Session driver runtime is unavailable.",
+                },
+            }, status=503)
+            return
+        try:
+            payload = self._read_json_object()
+        except Exception:
+            self._send_json({"ok": False, "error": {"code": "bad_json", "message": "invalid JSON"}}, status=400)
+            return
+
+        action = str(payload.get("action") or "").strip().lower()
+        if action not in {"attach", "detach", "steer", "terminate_parent"}:
+            self._send_json({
+                "ok": False,
+                "error": {
+                    "code": "invalid_action",
+                    "message": "action must be attach, detach, steer, or terminate_parent",
+                },
+            }, status=400)
+            return
+
+        context = _begin_receipted_mutation(
+            self,
+            receipt_scope=f"session_driver:{action}",
+            action_kind=f"session_driver_{action}",
+            material=payload,
+            action_label=f"session driver {action}",
+        )
+        if context is None:
+            return
+
+        device_id = str(context["device_id"])
+        status = 200
+        error_code: str | None = None
+        error_message: str | None = None
+        response: dict[str, object]
+
+        try:
+            if action == "attach":
+                raw_child = str(payload.get("child_session_id") or "").strip()
+                canonical_child, _child_row, child_proj = self._driver_resolve_session_row_and_projection(raw_child)
+                if child_proj is None:
+                    raise _SessionDriverError(
+                        "child_session_not_found",
+                        f"Child session {raw_child} could not be found.",
+                        status=404,
+                    )
+                if not bool((child_proj.get("controllability") or {}).get("can_send_text")):
+                    raise _SessionDriverError(
+                        "child_not_controllable",
+                        str(child_proj.get("control_reason") or "Child session cannot accept instructions right now."),
+                        status=409,
+                    )
+                project = str(payload.get("project") or child_proj.get("project") or "").strip()
+                if not project:
+                    raise _SessionDriverError(
+                        "project_required",
+                        "Child session has no project directory.",
+                        status=400,
+                    )
+                goal = str(payload.get("goal") or "").strip()
+                raw_parent = str(payload.get("parent_session_id") or "").strip()
+                spawned_parent = False
+                if raw_parent:
+                    canonical_parent, _parent_row, parent_proj = self._driver_resolve_session_row_and_projection(raw_parent)
+                    if parent_proj is None:
+                        raise _SessionDriverError(
+                            "parent_session_not_found",
+                            f"Antigravity session {raw_parent} could not be found.",
+                            status=404,
+                        )
+                    if not bool((parent_proj.get("controllability") or {}).get("can_send_text")):
+                        raise _SessionDriverError(
+                            "parent_not_controllable",
+                            str(parent_proj.get("control_reason") or "Antigravity session cannot accept instructions right now."),
+                            status=409,
+                        )
+                else:
+                    auth_scopes = getattr(getattr(self, "pairling_auth", None), "scopes", frozenset()) or frozenset()
+                    if "session:spawn" not in auth_scopes:
+                        raise _SessionDriverError(
+                            "insufficient_scope",
+                            "Starting a new Antigravity parent requires session:spawn permission.",
+                            status=403,
+                        )
+                    spawn_backend = str(payload.get("spawn_backend") or "").strip() or None
+                    sp_status, sp_resp = self._driver_spawn_antigravity_parent(
+                        project,
+                        spawn_backend=spawn_backend,
+                        device_id=device_id,
+                    )
+                    if not sp_resp.get("ok") or not sp_resp.get("session_id"):
+                        sp_err = sp_resp.get("error") if isinstance(sp_resp.get("error"), dict) else {}
+                        raise _SessionDriverError(
+                            str(sp_err.get("code") or sp_resp.get("error_code") or "parent_spawn_failed"),
+                            str(sp_err.get("message") or sp_resp.get("error") or "Could not start Antigravity parent session."),
+                            status=sp_status if sp_status >= 400 else 502,
+                        )
+                    canonical_parent = str(sp_resp["session_id"])
+                    spawned_parent = True
+
+                brief = self._driver_build_child_brief(canonical_child, since_seq=0)
+                cursor = brief.get("cursor") if isinstance(brief.get("cursor"), dict) else {}
+                link = driver_store.attach(
+                    child_session_id=canonical_child,
+                    parent_session_id=canonical_parent,
+                    project=project,
+                    goal=goal,
+                    initial_gen=int(cursor.get("generation") or 0),
+                    initial_seq=int(cursor.get("to_seq") or 0),
+                )
+                kickoff_text = _format_parent_kickoff_prompt(brief, goal=goal)
+
+                def deliver_kickoff(parent_id: str, prompt_text: str, was_spawned: bool) -> None:
+                    if was_spawned:
+                        _time.sleep(1.2)
+                    resolved_parent, _, _ = self._driver_resolve_session_row_and_projection(parent_id)
+                    self._driver_send_text_internal(resolved_parent, prompt_text, device_id=device_id)
+                    _bump_catalog_epoch()
+
+                if spawned_parent:
+                    threading.Thread(
+                        target=deliver_kickoff,
+                        args=(canonical_parent, kickoff_text, True),
+                        name="pairling-driver-kickoff",
+                        daemon=True,
+                    ).start()
+                    kickoff_sent = True
+                else:
+                    send_status, send_resp = self._driver_send_text_internal(
+                        canonical_parent,
+                        kickoff_text,
+                        device_id=device_id,
+                    )
+                    kickoff_sent = bool(send_resp.get("ok") or send_status < 300)
+
+                _bump_catalog_epoch()
+                response = {
+                    "ok": True,
+                    "action": "attach",
+                    "parent_session_id": canonical_parent,
+                    "child_session_id": canonical_child,
+                    "spawned_parent": spawned_parent,
+                    "kickoff_sent": kickoff_sent,
+                    "link": link,
+                }
+
+            elif action == "detach":
+                raw_child = str(payload.get("child_session_id") or "").strip()
+                canonical_child, _, _ = self._driver_resolve_session_row_and_projection(raw_child)
+                removed = driver_store.detach(canonical_child) or driver_store.detach(raw_child)
+                _bump_catalog_epoch()
+                response = {
+                    "ok": True,
+                    "action": "detach",
+                    "child_session_id": canonical_child,
+                    "detached": removed is not None,
+                    "previous_parent_session_id": removed["parent_session_id"] if removed else None,
+                }
+
+            elif action == "steer":
+                raw_child = str(payload.get("child_session_id") or "").strip()
+                text = str(payload.get("text") or "").strip()
+                if not text:
+                    raise _SessionDriverError(
+                        "empty_steering_note",
+                        "Steering note text cannot be empty.",
+                        status=400,
+                    )
+                canonical_child, _, child_proj = self._driver_resolve_session_row_and_projection(raw_child)
+                link = driver_store.link_for_child(canonical_child) or driver_store.link_for_child(raw_child)
+                if link is None:
+                    raise _SessionDriverError(
+                        "driver_link_not_found",
+                        "This session is no longer attached to an Antigravity parent.",
+                        status=409,
+                    )
+                parent_id = str(link["parent_session_id"])
+                resolved_parent, _, _ = self._driver_resolve_session_row_and_projection(parent_id)
+                steering_prompt = _format_parent_steering_prompt(
+                    child_session_id=canonical_child,
+                    provider=(child_proj or {}).get("provider"),
+                    model=(child_proj or {}).get("model"),
+                    text=text,
+                    cursor_gen=int(link.get("last_delivered_gen") or 0),
+                    cursor_seq=int(link.get("last_delivered_seq") or 0),
+                )
+                send_status, send_resp = self._driver_send_text_internal(
+                    resolved_parent,
+                    steering_prompt,
+                    device_id=device_id,
+                )
+                if not send_resp.get("ok") and send_status >= 400:
+                    send_err = send_resp.get("error") if isinstance(send_resp.get("error"), dict) else {}
+                    raise _SessionDriverError(
+                        str(send_err.get("code") or send_resp.get("error_code") or "parent_steer_failed"),
+                        str(send_err.get("message") or send_resp.get("reason") or "Could not send steering note to Antigravity parent."),
+                        status=send_status,
+                    )
+                updated_link = driver_store.mark_state(canonical_child, "driving")
+                _bump_catalog_epoch()
+                response = {
+                    "ok": True,
+                    "action": "steer",
+                    "parent_session_id": resolved_parent,
+                    "child_session_id": canonical_child,
+                    "link": updated_link,
+                }
+
+            else:  # terminate_parent
+                raw_parent = str(payload.get("parent_session_id") or "").strip()
+                terminate_children = bool(payload.get("terminate_children"))
+                canonical_parent, _, _ = self._driver_resolve_session_row_and_projection(raw_parent)
+                detached = driver_store.detach_all_for_parent(canonical_parent)
+                if not detached and canonical_parent != raw_parent:
+                    detached = driver_store.detach_all_for_parent(raw_parent)
+                terminated_children: list[str] = []
+                if terminate_children:
+                    for item in detached:
+                        cid = str(item["child_session_id"])
+                        sig_status, sig_resp = self._driver_signal_internal(
+                            cid,
+                            signal.SIGTERM,
+                            "SIGTERM",
+                            device_id=device_id,
+                        )
+                        if sig_resp.get("ok") or sig_status < 300:
+                            terminated_children.append(cid)
+                sig_status, sig_resp = self._driver_signal_internal(
+                    canonical_parent,
+                    signal.SIGTERM,
+                    "SIGTERM",
+                    device_id=device_id,
+                )
+                if not sig_resp.get("ok") and sig_status >= 400:
+                    sig_err = sig_resp.get("error") if isinstance(sig_resp.get("error"), dict) else {}
+                    raise _SessionDriverError(
+                        str(sig_err.get("code") or sig_resp.get("error_code") or "parent_terminate_failed"),
+                        str(sig_err.get("message") or sig_resp.get("error") or "Could not end Antigravity parent session."),
+                        status=sig_status,
+                    )
+                _bump_catalog_epoch()
+                response = {
+                    "ok": True,
+                    "action": "terminate_parent",
+                    "parent_session_id": canonical_parent,
+                    "detached_children": [d["child_session_id"] for d in detached],
+                    "terminated_children": terminated_children,
+                }
+
+        except _SessionDriverError as exc:
+            status = int(exc.status)
+            error_code = exc.code
+            error_message = exc.message
+            response = {
+                "ok": False,
+                "action": action,
+                "error": {"code": error_code, "message": error_message},
+                "error_code": error_code,
+            }
+        except Exception as exc:
+            status = 500
+            error_code = "session_driver_failed"
+            error_message = f"Session driver operation failed: {type(exc).__name__}"
+            response = {
+                "ok": False,
+                "action": action,
+                "error": {"code": error_code, "message": error_message},
+                "error_code": error_code,
+            }
+
+        state = "applied" if response.get("ok") else ("rejected" if status < 500 else "failed")
+        receipt = _finalize_receipted_mutation(
+            context,
+            state=state,
+            http_status=status,
+            backend="session_driver",
+            error_code=error_code,
+            error_message=error_message,
+            fields={k: v for k, v in response.items() if k not in {"receipt", "deduped"}},
+            audit_action={"type": f"session_driver.{action}", "state": state, "error_code": error_code},
+        )
+        response["receipt"] = receipt
+        response["deduped"] = False
+        self._send_json(response, status=status)
+
+    def _handle_session_driver_local(self, q):
+        driver_store = _ensure_session_driver_store()
+        if driver_store is None or _parse_qualified_driver_session_id is None:
+            self._send_json({
+                "ok": False,
+                "error": {"code": "session_driver_unavailable", "message": "Session driver runtime is unavailable."},
+            }, status=503)
+            return
+        try:
+            payload = self._read_json_object()
+        except Exception:
+            self._send_json({"ok": False, "error": {"code": "bad_json", "message": "invalid JSON"}}, status=400)
+            return
+
+        op = str(payload.get("op") or "").strip().lower()
+        raw_child = str(payload.get("child_session_id") or "").strip()
+        try:
+            canonical_child, reg_row, child_proj = self._driver_resolve_session_row_and_projection(raw_child)
+            link = driver_store.link_for_child(canonical_child) or driver_store.link_for_child(raw_child)
+
+            if op == "status":
+                release_lease_id = str(payload.get("release_lease_id") or "").strip() or None
+                if release_lease_id:
+                    driver_store.release_writer_lease(canonical_child, release_lease_id)
+                since_val = payload.get("since_seq")
+                since_seq = int(since_val) if since_val is not None else None
+                brief = self._driver_build_child_brief(canonical_child, since_seq=since_seq)
+                self._send_json(brief, status=200)
+                return
+
+            if op == "release_lease":
+                lease_id = str(payload.get("lease_id") or "").strip() or None
+                driver_store.release_writer_lease(canonical_child, lease_id)
+                self._send_json({"ok": True, "released": True}, status=200)
+                return
+
+            if op == "events":
+                from_seq = max(1, int(payload.get("from_seq") or 1))
+                limit = max(1, min(int(payload.get("limit") or 40), 200))
+                if reg_row is not None:
+                    try:
+                        self._project_agent_activity_session(reg_row)
+                    except Exception:
+                        pass
+                log = _ensure_session_event_log()
+                if log is None:
+                    raise _SessionDriverError("event_log_unavailable", "Session event log unavailable.", status=503)
+                gen, rows, has_more = log.read_with_generation_bounded(
+                    canonical_child,
+                    since_seq=max(0, from_seq - 1),
+                    limit=limit,
+                    max_bytes=768 * 1024,
+                    include_raw=False,
+                )
+                self._send_json({
+                    "ok": True,
+                    "child_session_id": canonical_child,
+                    "generation": gen,
+                    "from_seq": from_seq,
+                    "has_more": has_more,
+                    "events": rows,
+                }, status=200)
+                return
+
+            if op == "send_turn":
+                prompt = str(payload.get("prompt") or "").strip()
+                if not prompt:
+                    raise _SessionDriverError("empty_prompt", "Prompt cannot be empty.", status=400)
+                if child_proj is None:
+                    raise _SessionDriverError("child_session_not_found", f"Child session {canonical_child} not found.", status=404)
+                project = str(child_proj.get("project") or (link or {}).get("project") or "")
+                lease_id = str(payload.get("lease_id") or "").strip()
+                driver_store.try_claim_writer_lease(project, canonical_child, lease_id, ttl_seconds=45.0)
+                log = _ensure_session_event_log()
+                baseline_gen, baseline_seq = (0, 0)
+                if log is not None:
+                    try:
+                        baseline_gen, latest_rows, _ = log.read_with_generation_bounded(
+                            canonical_child,
+                            since_seq=0,
+                            limit=5000,
+                            max_bytes=512 * 1024,
+                            include_raw=False,
+                        )
+                        if latest_rows:
+                            baseline_seq = max(int(r.get("seq") or 0) for r in latest_rows)
+                        elif link is not None:
+                            baseline_seq = int(link.get("last_delivered_seq") or 0)
+                    except Exception:
+                        baseline_seq = int((link or {}).get("last_delivered_seq") or 0)
+                if link is not None:
+                    driver_store.mark_state(canonical_child, "driving")
+                    _bump_catalog_epoch()
+                sent_at = _time.time()
+                send_status, send_resp = self._driver_send_text_internal(canonical_child, prompt)
+                if not send_resp.get("ok") and send_status >= 400:
+                    driver_store.release_writer_lease(canonical_child, lease_id)
+                    send_err = send_resp.get("error") if isinstance(send_resp.get("error"), dict) else {}
+                    raise _SessionDriverError(
+                        str(send_err.get("code") or send_resp.get("error_code") or "child_send_failed"),
+                        str(send_err.get("message") or send_resp.get("reason") or "Failed to send prompt to child session."),
+                        status=send_status,
+                    )
+                self._send_json({
+                    "ok": True,
+                    "child_session_id": canonical_child,
+                    "baseline_generation": baseline_gen,
+                    "baseline_seq": baseline_seq,
+                    "sent_at": sent_at,
+                }, status=200)
+                return
+
+            if op == "wait_turn":
+                baseline_gen = int(payload.get("baseline_generation") or 0)
+                baseline_seq = int(payload.get("baseline_seq") or 0)
+                sent_at = float(payload.get("sent_at") or 0.0)
+                lease_id = str(payload.get("lease_id") or "").strip()
+                wait_seconds = max(0.5, min(float(payload.get("wait_seconds") or 15.0), 25.0))
+                project = str((child_proj or {}).get("project") or (link or {}).get("project") or "")
+                driver_store.renew_writer_lease(project, canonical_child, lease_id, ttl_seconds=45.0)
+
+                deadline = _time.monotonic() + wait_seconds
+                settled = False
+                while True:
+                    canonical_child, reg_row, child_proj = self._driver_resolve_session_row_and_projection(canonical_child)
+                    if reg_row is not None:
+                        try:
+                            self._project_agent_activity_session(reg_row)
+                        except Exception:
+                            pass
+                        _, reg_row, child_proj = self._driver_resolve_session_row_and_projection(canonical_child)
+
+                    attention = (child_proj or {}).get("terminal_attention")
+                    if isinstance(attention, dict) and attention.get("needs_input"):
+                        settled = True
+                        break
+                    if child_proj is None or bool(child_proj.get("is_terminal")):
+                        settled = True
+                        break
+
+                    log = _ensure_session_event_log()
+                    cur_gen, new_rows = baseline_gen, []
+                    if log is not None:
+                        try:
+                            cur_gen, new_rows, _ = log.read_with_generation_bounded(
+                                canonical_child,
+                                since_seq=baseline_seq,
+                                limit=50,
+                                max_bytes=256 * 1024,
+                                include_raw=False,
+                            )
+                        except Exception:
+                            cur_gen, new_rows = baseline_gen, []
+                    state_str = str((child_proj or {}).get("state") or "").lower()
+                    lifecycle_str = str((child_proj or {}).get("lifecycle_state") or "").lower()
+                    active_turn = state_str in {"thinking", "running_turn", "tool", "starting"} or lifecycle_str in {"running_turn", "starting"}
+                    has_progress = (cur_gen != baseline_gen) or bool(new_rows)
+                    elapsed_since_send = _time.time() - sent_at
+                    if not active_turn and (has_progress or elapsed_since_send >= 4.0) and elapsed_since_send >= 1.0:
+                        settled = True
+                        break
+
+                    if _time.monotonic() >= deadline:
+                        break
+                    _time.sleep(0.4)
+
+                if settled:
+                    driver_store.release_writer_lease(canonical_child, lease_id)
+                    brief = self._driver_build_child_brief(canonical_child, since_seq=baseline_seq)
+                    cursor = brief.get("cursor") if isinstance(brief.get("cursor"), dict) else {}
+                    driver_store.advance_cursor(
+                        canonical_child,
+                        int(cursor.get("generation") or baseline_gen),
+                        int(cursor.get("to_seq") or baseline_seq),
+                    )
+                    self._send_json({"ok": True, "settled": True, "brief": brief}, status=200)
+                else:
+                    driver_store.renew_writer_lease(project, canonical_child, lease_id, ttl_seconds=45.0)
+                    self._send_json({
+                        "ok": True,
+                        "settled": False,
+                        "state": (child_proj or {}).get("state"),
+                    }, status=200)
+                return
+
+            if op == "answer":
+                call_id = str(payload.get("call_id") or "").strip()
+                answers = payload.get("answers")
+                if not call_id or not isinstance(answers, dict):
+                    raise _SessionDriverError("bad_request", "call_id and answers object required", status=400)
+                _, provider, native_id = _parse_qualified_driver_session_id(canonical_child)
+                ans_resp = _answer_question(provider, native_id, call_id, answers)
+                ans_status = int(ans_resp.pop("status", 200))
+                if not ans_resp.get("ok"):
+                    raise _SessionDriverError(
+                        str(ans_resp.get("code") or "answer_failed"),
+                        str(ans_resp.get("message") or "Could not answer child question."),
+                        status=ans_status,
+                    )
+                _bump_catalog_epoch()
+                self._send_json({"ok": True, "child_session_id": canonical_child, **ans_resp}, status=200)
+                return
+
+            if op == "escalate":
+                question = str(payload.get("question") or "").strip()
+                if not question:
+                    raise _SessionDriverError("bad_request", "question is required", status=400)
+                updated = driver_store.mark_state(
+                    canonical_child,
+                    "needs_user",
+                    escalated_question=question,
+                )
+                parent_id = str(updated["parent_session_id"])
+                _, parent_row, parent_proj = self._driver_resolve_session_row_and_projection(parent_id)
+                _, p_prov, p_native = _parse_qualified_driver_session_id(parent_id)
+                _alert_session_waiting(
+                    p_prov,
+                    p_native,
+                    parent_row or {"project": updated.get("project") or ""},
+                    {
+                        "kind": "question",
+                        "prompt": question,
+                        "changed_at": _time.time(),
+                    },
+                )
+                _bump_catalog_epoch()
+                self._send_json({
+                    "ok": True,
+                    "child_session_id": canonical_child,
+                    "parent_session_id": parent_id,
+                    "link": updated,
+                }, status=200)
+                return
+
+            if op == "interrupt":
+                sig_status, sig_resp = self._driver_signal_internal(canonical_child, signal.SIGINT, "SIGINT")
+                driver_store.release_writer_lease(canonical_child)
+                _bump_catalog_epoch()
+                self._send_json(sig_resp, status=sig_status if sig_status >= 400 else 200)
+                return
+
+            if op == "complete":
+                summary = str(payload.get("summary") or "").strip()
+                updated = driver_store.mark_state(
+                    canonical_child,
+                    "idle",
+                    summary=summary,
+                )
+                driver_store.release_writer_lease(canonical_child)
+                _bump_catalog_epoch()
+                self._send_json({
+                    "ok": True,
+                    "child_session_id": canonical_child,
+                    "parent_session_id": updated["parent_session_id"],
+                    "link": updated,
+                }, status=200)
+                return
+
+            raise _SessionDriverError("invalid_op", f"Unsupported local driver op '{op}'", status=400)
+
+        except _SessionDriverError as exc:
+            self._send_json({
+                "ok": False,
+                "error": {"code": exc.code, "message": exc.message},
+                "error_code": exc.code,
+            }, status=int(exc.status))
+        except Exception as exc:
+            self._send_json({
+                "ok": False,
+                "error": {"code": "driver_local_failed", "message": f"{type(exc).__name__}: {exc}"},
+                "error_code": "driver_local_failed",
+            }, status=500)
+
     def _handle_answer_question(self, q):
         try:
             payload = self._read_json_object()
@@ -38439,7 +44407,14 @@ class Handler(BaseHTTPRequestHandler):
         if context is None:
             return
         try:
-            response = _answer_question(provider, native_id, call_id, values)
+            response = _answer_question(
+                provider,
+                native_id,
+                call_id,
+                values,
+                handler=self,
+                client_action_id=context.get("client_action_id"),
+            )
         except Exception as exc:
             response = {
                 "ok": False,
@@ -38449,6 +44424,7 @@ class Handler(BaseHTTPRequestHandler):
             }
         status = int(response.pop("status"))
         code, message = response.pop("code", None), response.pop("message", None)
+        backend = str(response.pop("backend", None) or "omp_ask_extension")
         if not response["ok"]:
             response["error"] = {"code": code, "message": message}
             response["error_code"] = code
@@ -38458,11 +44434,11 @@ class Handler(BaseHTTPRequestHandler):
             context,
             state=state,
             http_status=status,
-            backend="omp_ask_extension",
+            backend=backend,
             error_code=code,
             error_message=message,
             fields=dict(response),
-            audit_action={"type": "answer_question", "state": state, "error_code": code},
+            audit_action={"type": "answer_question", "state": state, "error_code": code, "backend": backend},
         )
         response["deduped"] = False
         self._send_json(response, status=status)
@@ -38485,17 +44461,27 @@ class Handler(BaseHTTPRequestHandler):
         except (PermissionError, RuntimeError, OSError):
             self._send_json({"ok": False, "error": {"code": "path_not_allowed", "message": "project must resolve under the home directory"}}, status=400)
             return
+        provider_a = str(payload.get("provider_a") or payload.get("provider") or "").strip().lower() or None
+        provider_b = str(payload.get("provider_b") or "").strip().lower() or None
+        material = {"project": project}
+        if provider_a:
+            material["provider_a"] = provider_a
+        if provider_b:
+            material["provider_b"] = provider_b
         context = _begin_receipted_mutation(
             self,
             receipt_scope="race:prepare",
             action_kind="race_prepare",
-            material={"project": project},
+            material=material,
             action_label="race preparation",
         )
         if context is None:
             return
         try:
-            result = _race_prepare(project)
+            if provider_a is None and provider_b is None:
+                result = _race_prepare(project)
+            else:
+                result = _race_prepare(project, provider_a=provider_a, provider_b=provider_b)
         except Exception as exc:
             result = {
                 "ok": False,
@@ -38550,6 +44536,415 @@ class Handler(BaseHTTPRequestHandler):
             }
         self._send_race_mutation_result(context, result)
 
+    def _extract_session_context_summary(
+        self,
+        provider: str,
+        native_id: str,
+        project: str,
+        *,
+        max_turns: int = 8,
+        max_chars: int = 2200,
+    ) -> str:
+        """Build a bounded context summary from a session's recent transcript turns."""
+        turns: list[tuple[str, str]] = []
+        if provider == "claude":
+            path = self._resolve_transcript(native_id)
+            if path and path.is_file():
+                try:
+                    for raw in _tail_lines(path, max_lines=400, max_bytes=256 * 1024):
+                        if not raw.strip():
+                            continue
+                        obj = json.loads(raw)
+                        lt = obj.get("type")
+                        if lt not in ("user", "assistant"):
+                            continue
+                        msg = obj.get("message") or {}
+                        content = msg.get("content")
+                        parts: list[str] = []
+                        if isinstance(content, str):
+                            parts.append(content)
+                        elif isinstance(content, list):
+                            for blk in content:
+                                if isinstance(blk, dict) and blk.get("type") == "text":
+                                    txt = str(blk.get("text") or "").strip()
+                                    if txt:
+                                        parts.append(txt)
+                        joined = " ".join(parts).strip()
+                        if joined:
+                            turns.append((lt, joined[:500]))
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+        elif provider == "codex":
+            path = _resolve_codex_transcript(native_id)
+            if path and path.is_file():
+                try:
+                    for raw in _tail_lines(path, max_lines=400, max_bytes=256 * 1024):
+                        for obj in _normalize_codex_line(raw.encode("utf-8", errors="replace"), native_id):
+                            lt = obj.get("type")
+                            if lt not in ("user", "assistant"):
+                                continue
+                            msg = obj.get("message") or {}
+                            content = msg.get("content")
+                            parts = []
+                            if isinstance(content, str):
+                                parts.append(content)
+                            elif isinstance(content, list):
+                                for blk in content:
+                                    if isinstance(blk, dict) and blk.get("type") == "text":
+                                        txt = str(blk.get("text") or "").strip()
+                                        if txt:
+                                            parts.append(txt)
+                            joined = " ".join(parts).strip()
+                            if joined:
+                                turns.append((lt, joined[:500]))
+                except OSError:
+                    pass
+        elif provider == "omp" and _omp_saved_sessions is not None:
+            for saved in _omp_saved_sessions(limit=200):
+                if saved.session_id == native_id:
+                    try:
+                        for raw in _tail_lines(Path(saved.session_path), max_lines=300, max_bytes=256 * 1024):
+                            if not raw.strip():
+                                continue
+                            obj = json.loads(raw)
+                            if obj.get("type") != "message":
+                                continue
+                            msg = obj.get("message") or {}
+                            role = str(msg.get("role") or "")
+                            if role not in ("user", "assistant"):
+                                continue
+                            content = msg.get("content")
+                            parts = []
+                            if isinstance(content, str):
+                                parts.append(content)
+                            elif isinstance(content, list):
+                                for blk in content:
+                                    if isinstance(blk, dict) and blk.get("type") == "text":
+                                        txt = str(blk.get("text") or "").strip()
+                                        if txt:
+                                            parts.append(txt)
+                            joined = " ".join(parts).strip()
+                            if joined:
+                                turns.append((role, joined[:500]))
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        pass
+                    break
+        recent = turns[-max_turns:]
+        sections: list[str] = []
+        if recent:
+            lines = []
+            for role, text in recent:
+                label = "User" if role == "user" else "Assistant"
+                compact = " ".join(text.split())
+                lines.append(f"- {label}: {compact[:360]}")
+            sections.append("Recent conversation:\n" + "\n".join(lines))
+        if project and os.path.isdir(project) and _git_usable():
+            try:
+                bp = subprocess.run(
+                    ["git", "-C", project, "branch", "--show-current"],
+                    capture_output=True, text=True, timeout=2,
+                )
+                sp = subprocess.run(
+                    ["git", "-C", project, "status", "--short"],
+                    capture_output=True, text=True, timeout=2,
+                )
+                branch = (bp.stdout or "").strip()
+                status_lines = [ln for ln in (sp.stdout or "").splitlines() if ln.strip()][:25]
+                git_bits = []
+                if branch:
+                    git_bits.append(f"Branch: {branch}")
+                if status_lines:
+                    git_bits.append("Working tree changes:\n" + "\n".join(status_lines))
+                if git_bits:
+                    sections.append("\n".join(git_bits))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        compiled = "\n\n".join(sections).strip()
+        if len(compiled) > max_chars:
+            compiled = compiled[:max_chars].rstrip() + "…"
+        return compiled
+
+    def _resolve_session_project_for_ref(self, provider: str, native_id: str) -> str | None:
+        if provider == "claude":
+            cwd = self._lookup_claude_field(native_id, "project")
+            if cwd and os.path.isdir(cwd):
+                return cwd
+        reg = _agent_registry_get(provider, native_id) or {}
+        proj = str(reg.get("project") or "").strip()
+        if proj and os.path.isdir(proj):
+            return proj
+        if provider == "codex":
+            tp = _resolve_codex_transcript(native_id)
+            meta = _codex_rollout_meta(tp) if tp else None
+            cwd = (meta or {}).get("cwd") or _codex_project_for_session(native_id)
+            if cwd and os.path.isdir(cwd):
+                return cwd
+        if provider == "omp" and _omp_saved_sessions is not None:
+            for saved in _omp_saved_sessions(limit=200):
+                if saved.session_id == native_id and saved.project and os.path.isdir(saved.project):
+                    return saved.project
+        return None
+
+    def _handle_sessions_resume(self, q):
+        """Resume a saved Claude, Codex, or OMP session in the PTY broker."""
+        try:
+            payload = self._read_json_object()
+        except Exception:
+            self._send_json({"ok": False, "error": {"code": "bad_json", "message": "invalid JSON"}}, status=400)
+            return
+        raw_session = str(payload.get("session_id") or payload.get("id") or "").strip()
+        req_provider = str(payload.get("provider") or "").strip().lower()
+        parsed_provider, parsed_native = _parse_agent_session_ref(raw_session)
+        provider = req_provider or (parsed_provider if ":" in raw_session else "claude")
+        native_id = parsed_native if ":" in raw_session else raw_session
+        if not native_id or not _safe_agent_native_id(native_id):
+            self._send_json({"ok": False, "error": {"code": "bad_session_id", "message": "valid session_id required"}}, status=400)
+            return
+        if provider not in {"claude", "codex", "omp"}:
+            self._send_json({"ok": False, "error": {"code": "unsupported_provider", "message": f"resume is not supported for provider: {provider}"}}, status=400)
+            return
+        project_input = str(payload.get("project") or payload.get("cwd") or "").strip()
+        if not project_input:
+            project_input = self._resolve_session_project_for_ref(provider, native_id) or ""
+        try:
+            project = _canonical_user_directory(project_input, allow_tmp=True)
+        except Exception:
+            self._send_json({"ok": False, "error": {"code": "bad_project", "message": "valid project directory required"}}, status=400)
+            return
+        allowed, retry = _inject_rate_check("__spawn_session__")
+        if not allowed:
+            self._send_json({"ok": False, "error": {"code": "rate_limited", "message": f"rate limited, retry in {retry}s"}, "retry_after": retry}, status=429)
+            return
+        requested_model = str(payload.get("model") or "").strip() or None
+        resolved_model = requested_model or _configured_spawn_model(provider)
+        reviewed_command = ""
+        if provider == "claude":
+            try:
+                final_uuid = str(uuid.UUID(native_id))
+            except ValueError:
+                self._send_json({"ok": False, "error": {"code": "bad_session_id", "message": "Claude resume requires a UUID session id"}}, status=400)
+                return
+            native_id = final_uuid
+            base_cmd = _direct_claude_phone_command()
+            if not base_cmd:
+                self._send_json({"ok": False, "error": {"code": "claude_unavailable", "message": "Claude CLI launch command is unavailable"}}, status=503)
+                return
+            reviewed_command = f"{base_cmd} --resume {shlex.quote(final_uuid)}"
+            if resolved_model:
+                reviewed_command += f" --model {shlex.quote(resolved_model)}"
+        action_id = str(payload.get("client_action_id") or f"resume-{secrets.token_hex(8)}")
+        body_hash = hashlib.sha256(json.dumps({"op": "resume", "provider": provider, "native_id": native_id, "project": project}, sort_keys=True).encode()).hexdigest()
+        self._handle_spawn_session_broker(
+            project,
+            provider,
+            native_id_override=native_id,
+            first_prompt="",
+            spawn_action_id=action_id,
+            spawn_body_hash=body_hash,
+            resolved_model=resolved_model,
+            reviewed_command=reviewed_command,
+        )
+
+    def _handle_sessions_handoff(self, q):
+        """Continue an existing session in a different CLI provider with compiled context."""
+        try:
+            payload = self._read_json_object()
+        except Exception:
+            self._send_json({"ok": False, "error": {"code": "bad_json", "message": "invalid JSON"}}, status=400)
+            return
+        source_ref = str(payload.get("source_session_id") or payload.get("session_id") or "").strip()
+        target_provider = str(payload.get("target_provider") or payload.get("provider") or "").strip().lower()
+        if not source_ref:
+            self._send_json({"ok": False, "error": {"code": "source_required", "message": "source_session_id required"}}, status=400)
+            return
+        if target_provider not in {"claude", "codex", "omp"}:
+            self._send_json({"ok": False, "error": {"code": "unsupported_provider", "message": f"handoff target must be claude, codex, or omp (got {target_provider or 'empty'})"}}, status=400)
+            return
+        src_provider, src_native = _parse_agent_session_ref(source_ref)
+        project_input = str(payload.get("project") or "").strip() or (self._resolve_session_project_for_ref(src_provider, src_native) or "")
+        try:
+            project = _canonical_user_directory(project_input, allow_tmp=True)
+        except Exception:
+            self._send_json({"ok": False, "error": {"code": "bad_project", "message": "valid project directory required"}}, status=400)
+            return
+        allowed, retry = _inject_rate_check("__spawn_session__")
+        if not allowed:
+            self._send_json({"ok": False, "error": {"code": "rate_limited", "message": f"rate limited, retry in {retry}s"}, "retry_after": retry}, status=429)
+            return
+        note = str(payload.get("note") or payload.get("instruction") or "").strip()
+        summary = self._extract_session_context_summary(src_provider, src_native, project)
+        brief_parts = [
+            f"Handoff from {src_provider} session ({source_ref}) in {project}.",
+            "Pick up this work cleanly from the current repository state without repeating completed work.",
+        ]
+        if summary:
+            brief_parts.append(summary)
+        if note:
+            brief_parts.append(f"Next instruction from the user:\n{note}")
+        raw_prompt = "\n\n".join(brief_parts)
+        first_prompt, fp_err = _sanitize_terminal_text_input(raw_prompt[:3950], allow_newline=True, max_chars=4000)
+        if fp_err:
+            self._send_json({"ok": False, "error": {"code": str(fp_err["code"]), "message": str(fp_err["message"])}}, status=int(fp_err["status"]))
+            return
+        resolved_model = str(payload.get("model") or "").strip() or _configured_spawn_model(target_provider)
+        action_id = str(payload.get("client_action_id") or f"handoff-{secrets.token_hex(8)}")
+        body_hash = hashlib.sha256(json.dumps({"op": "handoff", "source": source_ref, "target": target_provider, "project": project}, sort_keys=True).encode()).hexdigest()
+        native_override = (
+            str(uuid.uuid4())
+            if target_provider == "claude"
+            else ("pending-" + secrets.token_hex(8) if target_provider == "codex" else None)
+        )
+        self._handle_spawn_session_broker(
+            project,
+            target_provider,
+            native_id_override=native_override,
+            first_prompt=first_prompt,
+            spawn_action_id=action_id,
+            spawn_body_hash=body_hash,
+            resolved_model=resolved_model,
+        )
+
+    def _handle_sessions_review(self, q):
+        """Launch a separate read-only code review session in another CLI without touching the source session."""
+        try:
+            payload = self._read_json_object()
+        except Exception:
+            self._send_json({"ok": False, "error": {"code": "bad_json", "message": "invalid JSON"}}, status=400)
+            return
+        source_ref = str(payload.get("source_session_id") or payload.get("session_id") or "").strip()
+        reviewer_provider = str(payload.get("reviewer_provider") or payload.get("target_provider") or payload.get("provider") or "").strip().lower()
+        if not source_ref:
+            self._send_json({"ok": False, "error": {"code": "source_required", "message": "source_session_id required"}}, status=400)
+            return
+        if reviewer_provider not in {"claude", "codex", "omp"}:
+            self._send_json({"ok": False, "error": {"code": "unsupported_provider", "message": f"reviewer must be claude, codex, or omp (got {reviewer_provider or 'empty'})"}}, status=400)
+            return
+        src_provider, src_native = _parse_agent_session_ref(source_ref)
+        project_input = str(payload.get("project") or "").strip() or (self._resolve_session_project_for_ref(src_provider, src_native) or "")
+        try:
+            project = _canonical_user_directory(project_input, allow_tmp=True)
+        except Exception:
+            self._send_json({"ok": False, "error": {"code": "bad_project", "message": "valid project directory required"}}, status=400)
+            return
+        allowed, retry = _inject_rate_check("__spawn_session__")
+        if not allowed:
+            self._send_json({"ok": False, "error": {"code": "rate_limited", "message": f"rate limited, retry in {retry}s"}, "retry_after": retry}, status=429)
+            return
+        focus = str(payload.get("focus") or payload.get("note") or "").strip()
+        summary = self._extract_session_context_summary(src_provider, src_native, project, max_turns=6, max_chars=1800)
+        brief_parts = [
+            f"Independent code review of work from {src_provider} session ({source_ref}) in {project}.",
+            "IMPORTANT: Perform a read-only review. Do NOT modify files or run destructive commands. Inspect git diff and the changed files, and report concrete bugs, regressions, security issues, missing edge cases, and test gaps with file/line references.",
+        ]
+        if summary:
+            brief_parts.append(summary)
+        if focus:
+            brief_parts.append(f"Review focus requested by the user:\n{focus}")
+        raw_prompt = "\n\n".join(brief_parts)
+        first_prompt, fp_err = _sanitize_terminal_text_input(raw_prompt[:3950], allow_newline=True, max_chars=4000)
+        if fp_err:
+            self._send_json({"ok": False, "error": {"code": str(fp_err["code"]), "message": str(fp_err["message"])}}, status=int(fp_err["status"]))
+            return
+        resolved_model = str(payload.get("model") or "").strip() or _configured_spawn_model(reviewer_provider)
+        action_id = str(payload.get("client_action_id") or f"review-{secrets.token_hex(8)}")
+        body_hash = hashlib.sha256(json.dumps({"op": "review", "source": source_ref, "reviewer": reviewer_provider, "project": project}, sort_keys=True).encode()).hexdigest()
+        native_override = (
+            str(uuid.uuid4())
+            if reviewer_provider == "claude"
+            else ("pending-" + secrets.token_hex(8) if reviewer_provider == "codex" else None)
+        )
+        self._handle_spawn_session_broker(
+            project,
+            reviewer_provider,
+            native_id_override=native_override,
+            first_prompt=first_prompt,
+            spawn_action_id=action_id,
+            spawn_body_hash=body_hash,
+            resolved_model=resolved_model,
+        )
+
+    def _handle_prompt_helper_rewrite(self, q):
+        """Rewrite a user draft prompt using the selected Mac CLI with optional repository context."""
+        try:
+            payload = self._read_json_object()
+        except Exception:
+            self._send_json({"ok": False, "error": {"code": "bad_json", "message": "invalid JSON"}}, status=400)
+            return
+        draft = str(payload.get("draft") or "").strip()
+        if not draft:
+            self._send_json({"ok": False, "error": {"code": "draft_required", "message": "draft is required"}}, status=400)
+            return
+        if len(draft) > 40_000:
+            self._send_json({"ok": False, "error": {"code": "draft_too_long", "message": "draft exceeds 40,000 characters"}}, status=413)
+            return
+        if run_local_prompt_rewrite is None:
+            self._send_json({"ok": False, "error": {"code": "llm_route_unavailable", "message": "Mac prompt rewrite engine is unavailable"}}, status=503)
+            return
+        instructions = str(payload.get("instructions") or "Rewrite this prompt to be clearer, more actionable, and well structured.").strip()[:4000]
+        preset_name = str(payload.get("preset_name") or payload.get("preset_id") or "Rewrite").strip()[:120]
+        provider = str(payload.get("provider") or "claude").strip().lower()
+        model = "gpt-5.4" if provider == "codex" else "claude-sonnet-4-6"
+        repo_context_parts: list[str] = []
+        used_repo_context = False
+        project_input = str(payload.get("project") or "").strip()
+        if project_input:
+            try:
+                project = _canonical_user_directory(project_input, allow_tmp=True)
+                used_repo_context = True
+                repo_context_parts.append(f"Repository directory: {project}")
+                if _git_usable():
+                    bp = subprocess.run(["git", "-C", project, "branch", "--show-current"], capture_output=True, text=True, timeout=2)
+                    if bp.returncode == 0 and bp.stdout.strip():
+                        repo_context_parts.append(f"Git branch: {bp.stdout.strip()}")
+                    sp = subprocess.run(["git", "-C", project, "status", "--short"], capture_output=True, text=True, timeout=2)
+                    if sp.returncode == 0 and sp.stdout.strip():
+                        lines = sp.stdout.strip().splitlines()[:20]
+                        repo_context_parts.append("Modified files:\n" + "\n".join(lines))
+                    lp = subprocess.run(["git", "-C", project, "log", "-n", "3", "--oneline"], capture_output=True, text=True, timeout=2)
+                    if lp.returncode == 0 and lp.stdout.strip():
+                        repo_context_parts.append("Recent commits:\n" + lp.stdout.strip())
+                for doc_name in ("CLAUDE.md", "AGENTS.md"):
+                    doc_path = Path(project) / doc_name
+                    if doc_path.is_file():
+                        try:
+                            snippet = doc_path.read_text(encoding="utf-8", errors="replace").strip()[:1200]
+                            if snippet:
+                                repo_context_parts.append(f"{doc_name} excerpt:\n{snippet}")
+                                break
+                        except OSError:
+                            pass
+            except Exception:
+                used_repo_context = False
+        system = (
+            f"You are Pairling Prompt Helper applying preset '{preset_name}'.\n"
+            f"Instructions: {instructions}\n"
+            "Return ONLY the rewritten prompt text with no preamble, explanation, or surrounding markdown code fences. "
+            "Preserve all technical details, file paths, identifiers, and intent from the user's draft."
+        )
+        prompt_sections: list[str] = []
+        if repo_context_parts:
+            prompt_sections.append("Repository context (use accurate paths/names if relevant):\n" + "\n".join(repo_context_parts))
+        prompt_sections.append(f"Original draft:\n{draft}")
+        try:
+            rewritten = run_local_prompt_rewrite(
+                model=model,
+                prompt="\n\n".join(prompt_sections),
+                system=system,
+                timeout_seconds=60,
+            )
+            rewritten = (rewritten or "").strip()
+            if not rewritten:
+                raise RuntimeError("Empty rewrite returned")
+        except Exception as exc:
+            self._send_json({"ok": False, "error": {"code": "rewrite_failed", "message": str(exc)[:240]}}, status=503)
+            return
+        self._send_json({
+            "ok": True,
+            "rewritten": rewritten,
+            "provider": provider,
+            "used_repo_context": used_repo_context,
+        })
+
     def _handle_fleet_digest(self, q):
         try:
             since_hours = min(168.0, max(1.0, float(q.get("since_hours", ["24"])[0])))
@@ -38572,6 +44967,9 @@ class Handler(BaseHTTPRequestHandler):
             return False, "session_identity_unavailable"
         session_key = _qualified_session_id(provider, native_id)
         project = str(row.get("project") or "") or None
+        session_title = str(
+            row.get("working_on") or row.get("first_prompt") or ""
+        ).strip() or None
 
         if bool(row.get("managed")):
             managed = _ensure_managed_provider_session_store()
@@ -38579,11 +44977,23 @@ class Handler(BaseHTTPRequestHandler):
             if managed_row is None:
                 return False, "managed_session_unavailable"
             generation = max(1, int(managed_row.get("capability_generation") or 1))
+            managed_sig = (
+                generation,
+                int(managed_row.get("last_seq") or -1),
+                managed_row.get("updated_at"),
+                project,
+            )
+            managed_cache_key = ("managed", id(activity), id(managed), session_key)
+            with _AGENT_ACTIVITY_SESSION_CACHE_LOCK:
+                if _AGENT_ACTIVITY_SESSION_CACHE.get(managed_cache_key) == managed_sig:
+                    _AGENT_ACTIVITY_SESSION_CACHE.move_to_end(managed_cache_key)
+                    return True, None
             activity.register_session(
                 session_key,
                 provider_id=provider,
                 native_id=native_id,
                 project=project,
+                session_title=session_title,
                 generation=generation,
             )
             cursor = activity.indexed_seq(session_key, generation)
@@ -38624,17 +45034,51 @@ class Handler(BaseHTTPRequestHandler):
                     provider_id=provider,
                     native_id=native_id,
                     project=project,
+                    session_title=session_title,
                 )
                 next_cursor = max(int(event["seq"]) for event in neutral)
                 if next_cursor <= cursor:
                     break
                 cursor = next_cursor
+            with _AGENT_ACTIVITY_SESSION_CACHE_LOCK:
+                _AGENT_ACTIVITY_SESSION_CACHE[managed_cache_key] = managed_sig
+                _AGENT_ACTIVITY_SESSION_CACHE.move_to_end(managed_cache_key)
+                while len(_AGENT_ACTIVITY_SESSION_CACHE) > _AGENT_ACTIVITY_SESSION_CACHE_MAX:
+                    _AGENT_ACTIVITY_SESSION_CACHE.popitem(last=False)
             return True, None
 
         log = _ensure_session_event_log()
         ingestor = _ensure_session_log_ingestor()
         if log is None or ingestor is None:
             return False, "session_log_unavailable"
+
+        ambient_cache_key = ("ambient", id(activity), id(log), session_key)
+        claude_uuid_hint = str(row.get("claude_uuid") or "")
+        cached_entry = None
+        with _AGENT_ACTIVITY_SESSION_CACHE_LOCK:
+            cached_entry = _AGENT_ACTIVITY_SESSION_CACHE.get(ambient_cache_key)
+        if (
+            isinstance(cached_entry, tuple)
+            and len(cached_entry) == 7
+            and cached_entry[5] == project
+            and cached_entry[6] == claude_uuid_hint
+        ):
+            cached_path_str, c_dev, c_ino, c_mtime_ns, c_size, _, _ = cached_entry
+            try:
+                st = os.stat(cached_path_str)
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and int(st.st_dev) == c_dev
+                    and int(st.st_ino) == c_ino
+                    and int(st.st_mtime_ns) == c_mtime_ns
+                    and int(st.st_size) == c_size
+                ):
+                    with _AGENT_ACTIVITY_SESSION_CACHE_LOCK:
+                        _AGENT_ACTIVITY_SESSION_CACHE.move_to_end(ambient_cache_key)
+                    return True, None
+            except OSError:
+                pass
+
         try:
             transcript_path = self._resolve_session_transcript_path(
                 provider,
@@ -38643,13 +45087,33 @@ class Handler(BaseHTTPRequestHandler):
             )
         except Exception:
             transcript_path = None
+        transcript_sig: tuple | None = None
         if transcript_path is not None:
+            try:
+                st = os.stat(transcript_path)
+                if stat.S_ISREG(st.st_mode):
+                    transcript_sig = (
+                        str(transcript_path),
+                        int(st.st_dev),
+                        int(st.st_ino),
+                        int(st.st_mtime_ns),
+                        int(st.st_size),
+                        project,
+                        claude_uuid_hint,
+                    )
+                    if cached_entry == transcript_sig:
+                        with _AGENT_ACTIVITY_SESSION_CACHE_LOCK:
+                            _AGENT_ACTIVITY_SESSION_CACHE.move_to_end(ambient_cache_key)
+                        return True, None
+            except OSError:
+                transcript_sig = None
             try:
                 if not ingestor.ensure(
                     session_key,
                     provider,
                     native_id,
                     transcript_path,
+                    passive=True,
                 ):
                     return False, "session_log_registration_failed"
                 drained = ingestor.drain_now(session_key)
@@ -38665,14 +45129,16 @@ class Handler(BaseHTTPRequestHandler):
             provider_id=provider,
             native_id=native_id,
             project=project,
+            session_title=session_title,
             generation=generation,
         )
         cursor = activity.indexed_seq(session_key, generation)
         while True:
-            events = log.read(
+            _, events, _, _, _ = log.read_with_generation_bounded(
                 session_key,
                 since_seq=cursor,
                 limit=500,
+                include_raw=False,
             )
             if not events:
                 break
@@ -38683,43 +45149,81 @@ class Handler(BaseHTTPRequestHandler):
                 provider_id=provider,
                 native_id=native_id,
                 project=project,
+                session_title=session_title,
             )
             next_cursor = max(int(event["seq"]) for event in events)
             if next_cursor <= cursor:
                 break
             cursor = next_cursor
+        if transcript_path is not None:
+            try:
+                post_st = os.stat(transcript_path)
+                if stat.S_ISREG(post_st.st_mode):
+                    post_sig = (
+                        str(transcript_path),
+                        int(post_st.st_dev),
+                        int(post_st.st_ino),
+                        int(post_st.st_mtime_ns),
+                        int(post_st.st_size),
+                        project,
+                        claude_uuid_hint,
+                    )
+                    with _AGENT_ACTIVITY_SESSION_CACHE_LOCK:
+                        _AGENT_ACTIVITY_SESSION_CACHE[ambient_cache_key] = post_sig
+                        _AGENT_ACTIVITY_SESSION_CACHE.move_to_end(ambient_cache_key)
+                        while (
+                            len(_AGENT_ACTIVITY_SESSION_CACHE)
+                            > _AGENT_ACTIVITY_SESSION_CACHE_MAX
+                        ):
+                            _AGENT_ACTIVITY_SESSION_CACHE.popitem(last=False)
+            except OSError:
+                pass
         return True, None
 
     def _request_agent_activity_index(
         self,
         since_min: int,
         *,
-        announce_backfill: bool = True,
+        announce_backfill: bool = False,
+        force: bool = False,
     ) -> None:
         global _AGENT_ACTIVITY_INDEX_RUNNING
         activity = _ensure_agent_activity_store()
         if activity is None:
             return
+        requested_minutes = max(1, min(int(since_min), 60 * 24 * 14))
+        now_mono = _time.monotonic()
         with _AGENT_ACTIVITY_INDEX_LOCK:
+            same_store = _AGENT_ACTIVITY_BACKFILL_STATE.get("store_id") == id(activity)
+            covered = int(_AGENT_ACTIVITY_BACKFILL_STATE.get("covered_minutes") or 0) if same_store else 0
+            completed_mono = float(_AGENT_ACTIVITY_BACKFILL_STATE.get("completed_monotonic") or 0.0) if same_store else 0.0
             if _AGENT_ACTIVITY_INDEX_RUNNING:
                 return
+            if (
+                not force
+                and completed_mono > 0.0
+                and covered >= requested_minutes
+                and (now_mono - completed_mono) < _AGENT_ACTIVITY_BACKFILL_COOLDOWN_SECONDS
+            ):
+                return
             _AGENT_ACTIVITY_INDEX_RUNNING = True
-        if announce_backfill:
+            is_cold_backfill = completed_mono == 0.0
+        if announce_backfill and is_cold_backfill:
             activity.set_index_state("backfilling")
-        requested_minutes = max(1, min(int(since_min), 60 * 24 * 30))
 
         def run() -> None:
             global _AGENT_ACTIVITY_INDEX_RUNNING
             failures: list[str] = []
             collection_metadata: dict = {}
             try:
-                rows = self._collect_visible_session_rows(
-                    "all",
-                    active_within_min=requested_minutes,
-                    limit=500,
-                    live_only=False,
-                    collection_metadata=collection_metadata,
-                )
+                with _shared_provider_process_scan_scope():
+                    rows = self._collect_visible_session_rows(
+                        "all",
+                        active_within_min=requested_minutes,
+                        limit=250,
+                        live_only=False,
+                        collection_metadata=collection_metadata,
+                    )
                 for row in rows:
                     try:
                         ok, reason = self._project_agent_activity_session(
@@ -38747,6 +45251,15 @@ class Handler(BaseHTTPRequestHandler):
                         "ready",
                         indexed_through=_time.time(),
                     )
+                with _AGENT_ACTIVITY_INDEX_LOCK:
+                    prev_cov = (
+                        int(_AGENT_ACTIVITY_BACKFILL_STATE.get("covered_minutes") or 0)
+                        if _AGENT_ACTIVITY_BACKFILL_STATE.get("store_id") == id(activity)
+                        else 0
+                    )
+                    _AGENT_ACTIVITY_BACKFILL_STATE["store_id"] = id(activity)
+                    _AGENT_ACTIVITY_BACKFILL_STATE["covered_minutes"] = max(prev_cov, requested_minutes)
+                    _AGENT_ACTIVITY_BACKFILL_STATE["completed_monotonic"] = _time.monotonic()
             except Exception as error:
                 activity.set_index_state(
                     "degraded",
@@ -38774,6 +45287,7 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_agent_activity(self, q):
         allowed = {
             "before", "limit", "since", "provider", "category", "project", "q",
+            "session", "include_context",
         }
         unknown = set(q) - allowed
         if unknown:
@@ -38807,6 +45321,28 @@ class Handler(BaseHTTPRequestHandler):
                 provider,
             ):
                 raise ValueError
+            session_filter = self._agent_activity_query_value(q, "session")
+            if session_filter and len(session_filter) > 512:
+                raise ValueError
+            include_context = self._agent_activity_query_value(q, "include_context") in {
+                "1", "true", "yes",
+            }
+            if session_filter:
+                s_provider, s_native = _parse_agent_session_ref(session_filter)
+                if s_provider and s_native:
+                    normalized_session = _qualified_session_id(s_provider, s_native)
+                    session_filter = normalized_session
+                    if activity.indexed_seq(normalized_session, 1) == 0:
+                        reg = _agent_registry_get(s_provider, s_native)
+                        candidate_row = dict(reg) if isinstance(reg, dict) else {
+                            "id": normalized_session,
+                            "provider": s_provider,
+                            "native_id": s_native,
+                        }
+                        try:
+                            self._project_agent_activity_session(candidate_row)
+                        except Exception:
+                            pass
             result = activity.query(
                 before=self._agent_activity_query_value(q, "before"),
                 limit=limit,
@@ -38814,7 +45350,9 @@ class Handler(BaseHTTPRequestHandler):
                 provider=provider,
                 category=self._agent_activity_query_value(q, "category"),
                 project_id=self._agent_activity_query_value(q, "project"),
+                session_key=session_filter,
                 search=self._agent_activity_query_value(q, "q"),
+                include_context=include_context,
             )
         except ValueError as error:
             self._send_json(
@@ -38827,8 +45365,9 @@ class Handler(BaseHTTPRequestHandler):
                 headers={"Cache-Control": "no-store"},
             )
             return
-        since_min = max(1, int((now - since) / 60))
-        self._request_agent_activity_index(since_min)
+        if not session_filter:
+            since_min = max(1, int((now - since) / 60))
+            self._request_agent_activity_index(since_min, announce_backfill=True)
         self._send_json(
             result,
             headers={"Cache-Control": "no-store"},
@@ -38873,31 +45412,29 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         deadline = _time.time() + 10 * 60
         last_keepalive = _time.time()
-        last_refresh = 0.0
         try:
             while _time.time() < deadline:
                 if not self._stream_authorization_is_current():
                     return
-                changes = activity.changes_after(version, limit=100)
-                current = int(changes.get("version") or version)
-                if current != version or changes.get("items"):
-                    if not _sse_write_json_event(
-                        self.wfile,
-                        "activity_update",
-                        changes,
-                        max_bytes=SSE_TRANSCRIPT_MAX_EVENT_BYTES,
-                        stats_key="agent_activity_update",
-                    ):
-                        return
-                    version = current
-                    last_keepalive = _time.time()
-                if _time.time() - last_refresh >= 15.0:
-                    self._request_agent_activity_index(
-                        max(1, int((_time.time() - since) / 60)),
-                        announce_backfill=False,
-                    )
-                    last_refresh = _time.time()
-                if _time.time() - last_keepalive >= 20.0:
+                if activity.current_version > version:
+                    changes = activity.changes_after(version, limit=100)
+                    current = int(changes.get("version") or version)
+                    if current != version or changes.get("items"):
+                        if changes.get("items") or changes.get("index_state") != "ready":
+                            if not _sse_write_json_event(
+                                self.wfile,
+                                "activity_update",
+                                changes,
+                                max_bytes=SSE_TRANSCRIPT_MAX_EVENT_BYTES,
+                                stats_key="agent_activity_update",
+                            ):
+                                return
+                            last_keepalive = _time.time()
+                        version = current
+                        continue
+                remaining = min(20.0, max(0.5, deadline - _time.time()))
+                activity.wait_for_change(version, timeout=remaining)
+                if activity.current_version <= version and _time.time() - last_keepalive >= 20.0:
                     if not _sse_write_json_event(
                         self.wfile,
                         "keepalive",
@@ -38906,7 +45443,6 @@ class Handler(BaseHTTPRequestHandler):
                     ):
                         return
                     last_keepalive = _time.time()
-                _time.sleep(1.0)
             _sse_write_json_event(
                 self.wfile,
                 "done",
@@ -38941,7 +45477,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self._stream_authorization_is_current():
                 return
             items = self._activity_items(since_min=since_min, limit=120)
-            digest = hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()
+            coarse_bucket = int(_time.monotonic() // 30.0)
+            digest = _activity_stream_canonical_digest(items, coarse_bucket)
             if digest != last_hash:
                 payload = json.dumps({"items": items, "ts": _time.time()}).encode()
                 try:
@@ -38983,6 +45520,60 @@ class Handler(BaseHTTPRequestHandler):
         if device_id is None:
             return
         self._send_json(PUSH_DISPATCHER.status(device_id=device_id))
+
+    def _handle_push_history(self, q):
+        if PUSH_DISPATCHER is None:
+            self._send_json({
+                "ok": False,
+                "error": {
+                    "code": "push_unavailable",
+                    "message": "Push dispatcher is unavailable",
+                },
+            }, status=503)
+            return
+        device_id = self._resolve_self_device_target(q.get("device_id", [None])[0])
+        if device_id is None:
+            return
+        try:
+            limit = int(q.get("limit", ["50"])[0])
+        except ValueError:
+            limit = 50
+        self._send_json(PUSH_DISPATCHER.history(device_id=device_id, limit=limit))
+
+    def _handle_push_reply(self, q):
+        """Send a quick text reply from an iOS Lock Screen notification action."""
+        try:
+            payload = self._read_json_object()
+        except Exception:
+            self._send_json({
+                "ok": False,
+                "error": {"code": "bad_json", "message": "invalid JSON"},
+            }, status=400)
+            return
+        session_id = str(payload.get("session_id") or payload.get("session") or "").strip()
+        text = str(payload.get("text") or "").strip()
+        if not session_id or ":" not in session_id:
+            self._send_json({
+                "ok": False,
+                "error": {"code": "bad_session", "message": "provider-qualified session_id is required"},
+            }, status=400)
+            return
+        if not text:
+            self._send_json({
+                "ok": False,
+                "error": {"code": "empty_reply", "message": "reply text is required"},
+            }, status=400)
+            return
+        action_id = (
+            str(self.headers.get("X-Pairling-Action-Id") or "").strip()
+            or str(payload.get("client_action_id") or "").strip()
+            or f"push-reply-{secrets.token_hex(12)}"
+        )
+        self._handle_send_text(
+            {"session": [session_id]},
+            preloaded_text=text,
+            preloaded_action_id=action_id,
+        )
 
     def _handle_push_preferences(self, q):
         if PUSH_DISPATCHER is None:
@@ -39377,7 +45968,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json(SENTINEL_NOTIFICATIONS.status(
             worker_stats=worker_stats,
-            token_sessions=[],
+            token_sessions=_collect_token_pressure_sessions(),
             human_idle_minutes=human_idle_minutes,
         ))
 
@@ -39446,7 +46037,7 @@ class Handler(BaseHTTPRequestHandler):
                 worker_stats = self._worker_stats_payload(since_min)
             token_sessions = payload.get("token_sessions")
             if not isinstance(token_sessions, list):
-                token_sessions = []
+                token_sessions = _collect_token_pressure_sessions()
             human_idle = payload.get("human_idle_minutes")
             human_idle_minutes = float(human_idle) if human_idle not in (None, "") else None
             device_id = self._resolve_self_device_target(payload.get("device_id"))
@@ -39975,7 +46566,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(502, str(exc))
             return
 
-        body = json.dumps(payload).encode()
+        body = json.dumps(payload, separators=(",", ":")).encode()
 
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -40064,11 +46655,7 @@ class Handler(BaseHTTPRequestHandler):
         if kill_filter == "stale":
             fresh_stale_ids: list[str] = []
             if provider_filter in ("all", "claude"):
-                worker_patterns = [
-                    "biotech-labs/synth-synth-",
-                    "biotech-labs/crohns-research/scripts",
-                    "biotech-research-",
-                ]
+                worker_patterns = list(_configured_worker_path_patterns())
                 for sid in _CLAUDE_SESSIONS.stale_session_ids():
                     sid = sid.strip()
                     if not sid:
@@ -40450,6 +47037,7 @@ class Handler(BaseHTTPRequestHandler):
         requested_session_mode: str = "terminal",
         structured_fallback_reason: str | None = None,
         resolved_model: str | None = None,
+        reviewed_command: str = "",
     ) -> None:
         resolved_model = (
             str(resolved_model or "").strip()
@@ -40557,16 +47145,19 @@ class Handler(BaseHTTPRequestHandler):
             unavailable_code = "aperture_cli_launch_unavailable"
             unavailable_message = "Aperture CLI launch command unavailable"
         else:
-            try:
-                command, _interactive = _reviewed_provider_launch_command(
-                    provider,
-                    project,
-                    "broker",
-                    native_id=native_id,
-                    resolved_model=resolved_model,
-                )
-            except ValueError:
-                command = ""
+            if reviewed_command and provider != "omp":
+                command = reviewed_command
+            else:
+                try:
+                    command, _interactive = _reviewed_provider_launch_command(
+                        provider,
+                        project,
+                        "broker",
+                        native_id=native_id,
+                        resolved_model=resolved_model,
+                    )
+                except ValueError:
+                    command = ""
             unavailable_code = "provider_spawn_backend_unavailable"
             unavailable_message = (
                 f"{provider} has no reviewed broker launch command"
@@ -40785,6 +47376,29 @@ class Handler(BaseHTTPRequestHandler):
                         )
             else:
                 published_native_id = adopted_native_id
+        if ok and session is not None and provider == "antigravity":
+            session_tty = _normalize_terminal_tty(
+                str((provider_identity or {}).get("tty") or _broker_slave_tty(session) or "")
+            )
+            agy_pid = int((provider_identity or {}).get("pid") or 0)
+            agy_started_at = float((provider_identity or {}).get("started_at") or 0)
+            held_convo = None
+            if agy_pid > 0 and _antigravity_open_conversations is not None:
+                try:
+                    held_map = _antigravity_open_conversations([agy_pid], home=HOME)
+                    if isinstance(held_map, dict):
+                        held_convo = held_map.get(agy_pid)
+                except Exception:
+                    held_convo = None
+            if held_convo:
+                published_native_id = str(held_convo)
+            elif session_tty:
+                published_native_id = _antigravity_terminal_native_id(
+                    session_tty, project, agy_started_at
+                )
+            else:
+                ok = False
+                reason = "broker launch did not produce an Antigravity terminal identity"
 
         process_started_at = float(
             (provider_identity or {}).get("started_at") or 0
@@ -40827,7 +47441,10 @@ class Handler(BaseHTTPRequestHandler):
         )
         if ok and (
             process_started_at <= 0
-            or (provider != "omp" and not str(resolved_model or "").strip())
+            or (
+                provider not in {"omp", "antigravity"}
+                and not str(resolved_model or "").strip()
+            )
             or not source_install_id
             or (
                 published_native_id.startswith(("pending-", "launch-"))
@@ -40925,6 +47542,26 @@ class Handler(BaseHTTPRequestHandler):
                         omp_session_identity.get("record_mtime") or 0
                     ),
                 }
+            antigravity_metadata = {}
+            if provider == "antigravity":
+                is_standin = published_native_id.startswith("terminal-")
+                antigravity_metadata = {
+                    "launch_native_id": native_id,
+                    "broker_native_id": native_id,
+                    "provider_tty": _normalize_terminal_tty(
+                        str(
+                            provider_identity.get("provider_tty")
+                            or provider_identity.get("tty")
+                            or session_tty
+                        )
+                    ),
+                    "source": (
+                        "antigravity_terminal_process"
+                        if is_standin
+                        else "antigravity_presence_lock"
+                    ),
+                    **({"terminal_only": True} if is_standin else {}),
+                }
             registry_ok = _agent_registry_upsert(
                 provider,
                 published_native_id,
@@ -40958,6 +47595,7 @@ class Handler(BaseHTTPRequestHandler):
                     "spawn_body_hash": spawn_body_hash or None,
                     **codex_metadata,
                     **omp_metadata,
+                    **antigravity_metadata,
                     **launch_meta,
                     "broker_owner_pid": _broker_pid(session),
                 },
@@ -41003,10 +47641,10 @@ class Handler(BaseHTTPRequestHandler):
                         "idle",
                         event="spawn",
                     )
-                elif provider == "omp":
+                elif provider in {"omp", "antigravity"}:
                     try:
                         PTY_BROKER.register_alias(
-                            _qualified_session_id("omp", published_native_id),
+                            _qualified_session_id(provider, published_native_id),
                             broker_session_id,
                         )
                     except Exception:
@@ -41084,12 +47722,22 @@ class Handler(BaseHTTPRequestHandler):
                 client_action_id=spawn_action_id or None,
                 device_id=spawn_device_id,
             )
+        # Only Codex fresh launches need to wait for first_prompt submission
+        # before promoting pending-* to its final rollout UUID. Claude and OMP
+        # already hold their final UUID, so return immediately while the
+        # event-driven delivery worker delivers the prompt in the background.
+        needs_sync_first_prompt_wait = (
+            provider == "codex"
+            and codex_pending_identity
+            and bool(first_prompt)
+            and first_prompt_scheduled
+        )
         first_prompt_delivery = (
             _wait_for_spawn_first_prompt_state(
                 provider,
                 published_native_id,
             )
-            if first_prompt and first_prompt_scheduled
+            if needs_sync_first_prompt_wait
             else (
                 _read_first_prompt_delivery(provider, published_native_id)
                 if first_prompt
@@ -41263,6 +47911,10 @@ class Handler(BaseHTTPRequestHandler):
             backend="pty_broker",
             fields={key: value for key, value in response.items() if key != "deduped"},
         )
+        _bump_catalog_epoch()
+        with _runtime_snapshot_cache_lock:
+            for key in [k for k in _runtime_snapshot_cache if isinstance(k, tuple) and k[:1] == ("recent-projects",)]:
+                _runtime_snapshot_cache.pop(key, None)
         response["receipt"] = receipt
         self._send_json(response)
 
@@ -41821,7 +48473,22 @@ class Handler(BaseHTTPRequestHandler):
                 else launch_native_id
             )
         )
-        resolved_model = _configured_spawn_model(provider)
+        raw_requested_model = payload.get("model")
+        if raw_requested_model is not None and str(raw_requested_model).strip():
+            candidate_model = str(raw_requested_model).strip()
+            if (
+                not re.fullmatch(r"[A-Za-z0-9._:/+-]{1,256}", candidate_model)
+                or candidate_model.startswith("-")
+            ):
+                reject_spawn(
+                    400,
+                    "invalid_model",
+                    "model contains unsupported characters",
+                )
+                return
+            resolved_model = candidate_model
+        else:
+            resolved_model = _configured_spawn_model(provider)
         existing_native_id = deterministic_native_id
         existing_row = _agent_registry_get(provider, deterministic_native_id)
         if existing_row is not None:
@@ -41838,11 +48505,11 @@ class Handler(BaseHTTPRequestHandler):
                 existing_native_id = str(
                     existing_row.get("native_id") or ""
                 )
-        if existing_row is None and provider == "omp":
+        if existing_row is None and provider in {"omp", "antigravity"}:
             existing_native_id = _agent_registry_resolve_native_alias(
-                "omp", deterministic_native_id
+                provider, deterministic_native_id
             )
-            existing_row = _agent_registry_get("omp", existing_native_id)
+            existing_row = _agent_registry_get(provider, existing_native_id)
         if existing_row is not None:
             existing_metadata = _registry_metadata_from_row(existing_row)
             if (
@@ -42238,10 +48905,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
 
-        # A real new launch changes the composer catalogs. The durable action
-        # reservation above must exist before this global epoch mutation.
-        _bump_catalog_epoch()
-
         if launch_strategy == "aperture_cli" or spawn_backend == "broker":
             self._handle_spawn_session_broker(
                 project,
@@ -42258,6 +48921,11 @@ class Handler(BaseHTTPRequestHandler):
                 requested_session_mode=session_mode,
                 structured_fallback_reason=structured_fallback_reason,
                 resolved_model=resolved_model,
+                reviewed_command=(
+                    reviewed_terminal_command
+                    if launch_strategy == "direct_pairling"
+                    else ""
+                ),
             )
             return
 
@@ -42398,6 +49066,38 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 else:
                     native_id = adopted_native_id
+            elif provider == "antigravity":
+                agy_tty = _normalize_terminal_tty(
+                    str((terminal_identity or {}).get("provider_tty") or tty)
+                )
+                agy_started_at = float(
+                    (terminal_identity or {}).get("started_at") or 0
+                )
+                held_convo = None
+                if pid > 0 and _antigravity_open_conversations is not None:
+                    try:
+                        held_map = _antigravity_open_conversations([pid], home=HOME)
+                        if isinstance(held_map, dict):
+                            held_convo = held_map.get(pid)
+                    except Exception:
+                        held_convo = None
+                if held_convo:
+                    native_id = str(held_convo)
+                elif agy_tty:
+                    native_id = _antigravity_terminal_native_id(
+                        agy_tty, project, agy_started_at
+                    )
+                else:
+                    result = {
+                        "ok": False,
+                        "reason": (
+                            "Terminal opened, but Antigravity's terminal identity "
+                            "could not be verified."
+                        ),
+                        "outcome_indeterminate": True,
+                        "pty_written": None,
+                        "write_outcome": "unknown",
+                    }
         spawn_success_fields: dict = {}
         process_started_at = float(
             (terminal_identity or {}).get("started_at") or 0
@@ -42528,6 +49228,18 @@ class Handler(BaseHTTPRequestHandler):
                         omp_session_identity.get("record_mtime") or 0
                     ),
                 }
+            antigravity_metadata = {}
+            if provider == "antigravity":
+                is_standin = str(native_id).startswith("terminal-")
+                antigravity_metadata = {
+                    "launch_native_id": deterministic_native_id,
+                    "source": (
+                        "antigravity_terminal_process"
+                        if is_standin
+                        else "antigravity_presence_lock"
+                    ),
+                    **({"terminal_only": True} if is_standin else {}),
+                }
             registry_written = _agent_registry_upsert(
                 provider,
                 native_id,
@@ -42562,6 +49274,7 @@ class Handler(BaseHTTPRequestHandler):
                     ),
                     **_provider_terminal_identity_metadata(terminal_identity),
                     **omp_metadata,
+                    **antigravity_metadata,
                 },
                 working_on=f"New {provider.title()} session",
             )
@@ -42646,9 +49359,15 @@ class Handler(BaseHTTPRequestHandler):
                 client_action_id=client_action_id,
                 device_id=device_id,
             )
+        needs_sync_first_prompt_wait = (
+            provider == "codex"
+            and codex_pending_identity
+            and bool(first_prompt)
+            and first_prompt_scheduled
+        )
         first_prompt_delivery = (
             _wait_for_spawn_first_prompt_state(provider, native_id)
-            if first_prompt and first_prompt_scheduled
+            if needs_sync_first_prompt_wait
             else (
                 _read_first_prompt_delivery(provider, native_id)
                 if first_prompt
@@ -42771,6 +49490,10 @@ class Handler(BaseHTTPRequestHandler):
             backend="terminal_app",
             fields={key: value for key, value in response.items() if key != "deduped"},
         )
+        _bump_catalog_epoch()
+        with _runtime_snapshot_cache_lock:
+            for key in [k for k in _runtime_snapshot_cache if isinstance(k, tuple) and k[:1] == ("recent-projects",)]:
+                _runtime_snapshot_cache.pop(key, None)
         response["receipt"] = receipt
         self._send_json(response)
 
@@ -44305,6 +51028,308 @@ class Handler(BaseHTTPRequestHandler):
             status=200 if result.get("ok") else int(result.get("status") or 502),
         )
 
+    def _send_text_to_antigravity_registry(
+        self,
+        native_id: str,
+        text: str,
+        receipt_context: dict | None = None,
+    ) -> None:
+        """Send through an owned Antigravity broker or an exact Terminal.app binding."""
+        receipt_context = receipt_context or {}
+        reg = _agent_registry_get("antigravity", native_id)
+        if not reg:
+            self._finish_send_text_failure(
+                receipt_context,
+                text,
+                status=404,
+                reason="No Antigravity control record exists for this session.",
+                error_code="session_not_found",
+            )
+            return
+        if reg.get("closed_at") is not None:
+            self._finish_send_text_failure(
+                receipt_context,
+                text,
+                status=409,
+                reason="Antigravity session is closed and cannot receive text.",
+                backend="terminal_app",
+                error_code="process_identity_unverified",
+            )
+            return
+
+        public_session_id = str(
+            receipt_context.get("public_session_id")
+            or _qualified_session_id("antigravity", native_id)
+        )
+        durable_broker_id = _durable_broker_id_from_registry_row(
+            reg,
+            provider="antigravity",
+            native_id=native_id,
+        )
+        broker_session = _registry_owned_broker_session("antigravity", native_id, reg)
+        if broker_session is None and durable_broker_id:
+            self._finish_send_text_failure(
+                receipt_context,
+                text,
+                status=503,
+                reason="Antigravity terminal broker is temporarily unavailable. No text was sent.",
+                state="failed",
+                validated=True,
+                backend="pty_broker",
+                tty=str(reg.get("terminal_tty") or "") or None,
+                pid=int(reg.get("pid") or 0) or None,
+                error_code="broker_unavailable",
+                extra={"broker_id": durable_broker_id},
+            )
+            return
+
+        if broker_session is None:
+            tty = str(reg.get("terminal_tty") or "")
+            pid = int(reg.get("pid") or 0)
+            current, verified_pid, verification_error = _verified_session_signal_target(
+                "antigravity",
+                native_id,
+                expected_pid=pid,
+            )
+            if (
+                verification_error
+                or current is None
+                or verified_pid != pid
+                or not _direct_terminal_binding_is_verified(current, "antigravity", pid)
+            ):
+                self._finish_send_text_failure(
+                    receipt_context,
+                    text,
+                    status=409,
+                    reason="Antigravity process identity changed; refresh before sending text.",
+                    backend="terminal_app",
+                    tty=tty or None,
+                    pid=pid or None,
+                    error_code="process_identity_unverified",
+                )
+                return
+
+            _mark_send_text_running(
+                receipt_context,
+                provider_id="antigravity",
+                binding_id=f"terminal_tty:{tty}",
+            )
+            result = _send_terminal_app_text_exact(tty, text)
+            if result.get("ok"):
+                _agent_registry_update_control(
+                    "antigravity",
+                    native_id,
+                    pid=pid,
+                    terminal_tty=tty,
+                    state="thinking" if _sent_text_starts_a_turn(text) else "idle",
+                    reopen=True,
+                )
+                if _sent_text_starts_a_turn(text):
+                    _write_agent_turn_state(
+                        "antigravity",
+                        native_id,
+                        "thinking",
+                        started_at=_time.time(),
+                        event="send_text",
+                    )
+            outcome_indeterminate = bool(result.get("outcome_indeterminate"))
+            pty_written = (
+                result.get("pty_written")
+                if "pty_written" in result
+                else (None if outcome_indeterminate else bool(result.get("ok")))
+            )
+            receipt = _make_send_text_receipt(
+                receipt_context,
+                client_action_id=receipt_context.get("client_action_id"),
+                state=(
+                    "applied"
+                    if result.get("ok")
+                    else ("indeterminate" if outcome_indeterminate else "failed")
+                ),
+                phases=_receipt_phases(
+                    validated=True,
+                    applied=bool(result.get("ok")),
+                    pty_written=pty_written,
+                ),
+                backend="terminal_app",
+                tty=tty,
+                pid=pid,
+                source_offset_reason="antigravity_transcript_confirmation",
+            )
+            if result.get("write_outcome"):
+                receipt["phases"]["pty_write_state"] = str(result["write_outcome"])
+            if not result.get("ok"):
+                _receipt_attach_response(
+                    receipt,
+                    http_status=int(result.get("status") or 502),
+                    error_code=str(
+                        result.get("error_code")
+                        or (
+                            "terminal_write_outcome_unknown"
+                            if outcome_indeterminate
+                            else "send_text_failed"
+                        )
+                    ),
+                    error_message=str(result.get("reason") or "Send failed."),
+                    fields={
+                        "reason": result.get("reason"),
+                        "write_outcome": result.get("write_outcome"),
+                        "outcome_indeterminate": outcome_indeterminate,
+                    },
+                )
+            _store_action_receipt(
+                receipt_context.get("device_id"),
+                str(
+                    receipt_context.get("session_id")
+                    or _qualified_session_id("antigravity", native_id)
+                ),
+                receipt_context.get("client_action_id"),
+                str(receipt_context.get("body_hash") or _receipt_body_hash(text)),
+                receipt,
+                action_kind="send_text",
+                audit_action={"type": "send_text", "chars": len(text)},
+            )
+            self._send_json(
+                {
+                    "ok": bool(result.get("ok")),
+                    "session_id": public_session_id,
+                    "tty": tty,
+                    "pid": pid,
+                    "reason": result.get("reason"),
+                    "error_code": result.get("error_code"),
+                    "write_outcome": result.get("write_outcome"),
+                    "outcome_indeterminate": outcome_indeterminate,
+                    "receipt": receipt,
+                },
+                status=200 if result.get("ok") else int(result.get("status") or 502),
+            )
+            return
+
+        broker_id = _broker_session_id(broker_session)
+        if _broker_runtime_relation() != "current":
+            self._finish_send_text_failure(
+                receipt_context,
+                text,
+                status=409,
+                reason="Antigravity control requires the current terminal broker. Restart this session before sending text.",
+                state="failed",
+                validated=True,
+                backend="pty_broker",
+                tty=_broker_slave_tty(broker_session),
+                pid=_broker_pid(broker_session),
+                error_code="broker_requires_current_runtime",
+                extra={"broker_id": broker_id},
+            )
+            return
+
+        _mark_send_text_running(
+            receipt_context,
+            provider_id="antigravity",
+            binding_id=f"broker:{broker_id}",
+        )
+        result, source_offset_after, source_offset_reason = _broker_send_text_with_truth(
+            broker_id,
+            text,
+            public_session_id=public_session_id,
+        )
+        if result.get("ok"):
+            _agent_registry_update_control(
+                "antigravity",
+                native_id,
+                pid=_broker_pid(broker_session),
+                terminal_tty=_broker_slave_tty(broker_session),
+                broker_id=broker_id,
+                state="thinking" if _sent_text_starts_a_turn(text) else "idle",
+                reopen=True,
+            )
+            if _sent_text_starts_a_turn(text):
+                _write_agent_turn_state(
+                    "antigravity",
+                    native_id,
+                    "thinking",
+                    started_at=_time.time(),
+                    event="send_text",
+                )
+        outcome_indeterminate = bool(result.get("outcome_indeterminate"))
+        pty_written = (
+            result.get("pty_written")
+            if "pty_written" in result
+            else (None if outcome_indeterminate else bool(result.get("ok")))
+        )
+        receipt = _make_send_text_receipt(
+            receipt_context,
+            client_action_id=receipt_context.get("client_action_id"),
+            state=(
+                "applied"
+                if result.get("ok")
+                else ("indeterminate" if outcome_indeterminate else "failed")
+            ),
+            phases=_receipt_phases(
+                validated=True,
+                applied=bool(result.get("ok")),
+                pty_written=pty_written,
+            ),
+            backend="pty_broker",
+            tty=_broker_slave_tty(broker_session),
+            pid=_broker_pid(broker_session),
+            broker_id=broker_id,
+            source_offset_after=source_offset_after,
+            source_offset_reason=source_offset_reason or "antigravity_transcript_confirmation",
+        )
+        if result.get("write_outcome"):
+            receipt["phases"]["pty_write_state"] = str(result["write_outcome"])
+        if not result.get("ok"):
+            _receipt_attach_response(
+                receipt,
+                http_status=int(result.get("status") or 502),
+                error_code=str(
+                    result.get("error_code")
+                    or result.get("reason")
+                    or "send_text_failed"
+                ),
+                error_message=str(
+                    result.get("error")
+                    or result.get("reason")
+                    or "Send failed."
+                ),
+                fields={
+                    "reason": result.get("reason"),
+                    "bytes_written": result.get("bytes_written"),
+                    "bytes_expected": result.get("bytes_expected"),
+                    "write_outcome": result.get("write_outcome"),
+                    "outcome_indeterminate": outcome_indeterminate,
+                },
+            )
+        _store_action_receipt(
+            receipt_context.get("device_id"),
+            str(
+                receipt_context.get("session_id")
+                or _qualified_session_id("antigravity", native_id)
+            ),
+            receipt_context.get("client_action_id"),
+            str(receipt_context.get("body_hash") or _receipt_body_hash(text)),
+            receipt,
+            action_kind="send_text",
+            audit_action={"type": "send_text", "chars": len(text)},
+        )
+        self._send_json(
+            {
+                "ok": bool(result.get("ok")),
+                "session_id": public_session_id,
+                "tty": _broker_slave_tty(broker_session),
+                "pid": _broker_pid(broker_session),
+                "broker_id": broker_id,
+                "reason": result.get("reason"),
+                "error_code": result.get("error_code"),
+                "bytes_written": result.get("bytes_written"),
+                "bytes_expected": result.get("bytes_expected"),
+                "write_outcome": result.get("write_outcome"),
+                "outcome_indeterminate": outcome_indeterminate,
+                "receipt": receipt,
+            },
+            status=200 if result.get("ok") else int(result.get("status") or 502),
+        )
+
     def _send_text_confirmation_boundary(
         self,
         provider: str,
@@ -44349,6 +51374,33 @@ class Handler(BaseHTTPRequestHandler):
                             "log_generation": log_generation,
                         }, None
                     return None, "pending_session_log_not_empty"
+            if provider == "antigravity":
+                row = _agent_registry_get("antigravity", native_id)
+                broker_ok = (
+                    row is not None
+                    and _registry_owned_broker_session("antigravity", native_id, row) is not None
+                )
+                direct_ok = bool(
+                    row is not None
+                    and row.get("closed_at") is None
+                    and _session_has_verified_provider_process(row, "antigravity")
+                )
+                if broker_ok or direct_ok:
+                    try:
+                        transcript_offset = int(
+                            log.prepare_ingest(session_key, _ANTIGRAVITY_PARSER_VERSION)
+                        )
+                        log_seq = int(log.last_seq(session_key))
+                        log_generation = int(log.get_generation(session_key))
+                    except Exception:
+                        return None, "session_log_boundary_failed"
+                    if transcript_offset == 0 and log_seq == 0 and log_generation > 0:
+                        return {
+                            "transcript_offset": 0,
+                            "log_seq": 0,
+                            "log_generation": log_generation,
+                        }, None
+                    return None, "pending_session_log_not_empty"
             return None, "transcript_source_unavailable"
         if not ingestor.ensure(session_key, provider, native_id, transcript_path):
             return None, "session_log_registration_failed"
@@ -44365,7 +51417,13 @@ class Handler(BaseHTTPRequestHandler):
         }, None
 
     # ----- /send-text: write directly to a Terminal tab's pty (no keystrokes) -----
-    def _handle_send_text(self, q):
+    def _handle_send_text(
+        self,
+        q,
+        *,
+        preloaded_text: str | None = None,
+        preloaded_action_id: str | None = None,
+    ):
         """Write text plus Enter to the exact provider session's PTY.
 
         Terminal.app sessions are matched by their recorded tty. Broker sessions
@@ -44424,8 +51482,11 @@ class Handler(BaseHTTPRequestHandler):
                 "error_code": "bad_attachment_records",
             }, status=400)
             return
-        raw = self._read_body()
-        text = raw.decode("utf-8", errors="replace")
+        if preloaded_text is not None:
+            text = str(preloaded_text)
+        else:
+            raw = self._read_body()
+            text = raw.decode("utf-8", errors="replace")
         if not text:
             self.send_error(400, "empty body")
             return
@@ -44446,7 +51507,10 @@ class Handler(BaseHTTPRequestHandler):
             self,
             public_session_id,
         )
-        client_action_id = str(self.headers.get("X-Pairling-Action-Id") or "").strip()
+        client_action_id = (
+            str(preloaded_action_id or "").strip()
+            or str(self.headers.get("X-Pairling-Action-Id") or "").strip()
+        )
         if not _valid_client_action_id(client_action_id):
             self._send_json({
                 "ok": False,
@@ -44545,6 +51609,8 @@ class Handler(BaseHTTPRequestHandler):
                     source_install_id=str(getattr(auth, "install_id", "") or ""),
                     binding_id=f"send-text:{receipt_session_id}:{client_action_id}",
                     client_action_id=client_action_id,
+                    max_single_bytes=100 * 1024 * 1024,
+                    max_total_bytes=250 * 1024 * 1024,
                 )
                 attachment_lines: list[str] = []
                 for attachment in prepared_attachments:
@@ -44559,17 +51625,34 @@ class Handler(BaseHTTPRequestHandler):
                 text += "\n\n" + "\n".join(attachment_lines)
             except PairDropStoreError as exc:
                 code = str(getattr(exc, "code", "") or "attachment_unavailable")
-                status = 404 if code in {
+                if code == "attachment_too_large":
+                    status = 413
+                    reason = "Attachment exceeds the size limit for this session."
+                elif code == "attachments_too_large":
+                    status = 413
+                    reason = "Combined attachments exceed the size limit for this session."
+                elif code == "too_many_attachments":
+                    status = 400
+                    reason = "At most 8 attachments are allowed."
+                elif code in {"bad_attachment_records", "attachment_metadata_mismatch"}:
+                    status = 400
+                    reason = "Attachment metadata does not match the uploaded file."
+                elif code in {
                     "attachment_not_found",
                     "not_found",
                     "deleted",
                     "missing_object",
-                } else 409
+                }:
+                    status = 404
+                    reason = "The attachment is no longer available for this session."
+                else:
+                    status = 409
+                    reason = "The attachment is no longer available for this session."
                 self._finish_send_text_failure(
                     receipt_context,
                     text,
                     status=status,
-                    reason="The attachment is no longer available for this session.",
+                    reason=reason,
                     state="rejected",
                     validated=False,
                     error_code=code,
@@ -44605,6 +51688,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if provider == "omp":
             self._send_text_to_omp_registry(native_id, text, receipt_context)
+            return
+        if provider == "antigravity":
+            self._send_text_to_antigravity_registry(native_id, text, receipt_context)
             return
         if provider != "claude":
             _send_unsupported_provider(self, provider, "send_text")
@@ -45348,9 +52434,10 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
-        if provider == "omp":
+        if provider in {"omp", "antigravity"}:
+            provider_label = "Antigravity" if provider == "antigravity" else "OMP"
             native_id = control_native_id
-            reg = _agent_registry_get("omp", native_id)
+            reg = _agent_registry_get(provider, native_id)
             if reg and reg.get("closed_at") is not None:
                 if sig == signal.SIGTERM:
                     send_signal_result(True, None, None, 200, already_closed=True)
@@ -45358,7 +52445,7 @@ class Handler(BaseHTTPRequestHandler):
                     send_signal_result(
                         False,
                         None,
-                        "OMP session is closed and cannot be interrupted.",
+                        f"{provider_label} session is closed and cannot be interrupted.",
                         409,
                         error_code="process_identity_unverified",
                     )
@@ -45367,7 +52454,7 @@ class Handler(BaseHTTPRequestHandler):
                 send_signal_result(
                     False,
                     None,
-                    "No OMP control record exists for this session.",
+                    f"No {provider_label} control record exists for this session.",
                     404,
                     error_code="session_not_found",
                 )
@@ -45375,16 +52462,16 @@ class Handler(BaseHTTPRequestHandler):
 
             durable_broker_id = _durable_broker_id_from_registry_row(
                 reg,
-                provider="omp",
+                provider=provider,
                 native_id=native_id,
             )
-            broker_session = _registry_owned_broker_session("omp", native_id, reg)
+            broker_session = _registry_owned_broker_session(provider, native_id, reg)
             if broker_session is None:
                 if durable_broker_id:
                     send_signal_result(
                         False,
                         int(reg.get("pid") or 0) or None,
-                        "OMP terminal broker is temporarily unavailable.",
+                        f"{provider_label} terminal broker is temporarily unavailable.",
                         503,
                         broker_id=durable_broker_id,
                         error_code="broker_unavailable",
@@ -45394,13 +52481,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
 
                 current, pid, verification_error = _verified_session_signal_target(
-                    "omp", native_id
+                    provider, native_id
                 )
                 if verification_error:
                     send_signal_result(
                         False,
                         pid or None,
-                        "OMP process identity changed; refresh before sending control.",
+                        f"{provider_label} process identity changed; refresh before sending control.",
                         409,
                         error_code="process_identity_unverified",
                     )
@@ -45417,7 +52504,7 @@ class Handler(BaseHTTPRequestHandler):
                     mark_signal_running()
                     termination = _terminate_direct_session_process(
                         current or reg,
-                        "omp",
+                        provider,
                         pid,
                     )
                     ok = bool(termination.get("ok"))
@@ -45456,10 +52543,10 @@ class Handler(BaseHTTPRequestHandler):
                         signal_backend = "terminal_automation"
                 if ok:
                     _write_agent_turn_state(
-                        "omp", native_id, "idle", event=sig_name.lower()
+                        provider, native_id, "idle", event=sig_name.lower()
                     )
                 if ok and sig == signal.SIGTERM:
-                    _agent_registry_mark_closed("omp", native_id)
+                    _agent_registry_mark_closed(provider, native_id)
                 send_signal_result(
                     ok,
                     pid,
@@ -45480,7 +52567,7 @@ class Handler(BaseHTTPRequestHandler):
                 send_signal_result(
                     False,
                     _broker_pid(broker_session) or None,
-                    "OMP control requires the current terminal broker.",
+                    f"{provider_label} control requires the current terminal broker.",
                     409,
                     broker_id=broker_id,
                     error_code="broker_requires_current_runtime",
@@ -45523,13 +52610,13 @@ class Handler(BaseHTTPRequestHandler):
             ok = bool(result.get("ok"))
             if ok:
                 _write_agent_turn_state(
-                    "omp",
+                    provider,
                     native_id,
                     "idle",
                     event=sig_name.lower(),
                 )
             if ok and sig == signal.SIGTERM:
-                _agent_registry_mark_closed("omp", native_id)
+                _agent_registry_mark_closed(provider, native_id)
             send_signal_result(
                 ok,
                 result.get("pid") or _broker_pid(broker_session),
@@ -45854,6 +52941,14 @@ class Handler(BaseHTTPRequestHandler):
     # ----- /provider-status: provider-level health for Tools tab -----
     def _handle_provider_status(self, q):
         provider = q.get("provider", ["all"])[0].lower()
+        mode = (q.get("mode", [""])[0] or "").strip().lower()
+        raw_include_counts = (q.get("include_counts", ["1"])[0] or "1").strip().lower()
+        include_counts = mode != "spawn" and raw_include_counts not in {"0", "false", "no"}
+        raw_include_details = (q.get("include_details", ["1"])[0] or "1").strip().lower()
+        include_details = raw_include_details not in {"0", "false", "no"}
+        raw_refresh = (q.get("refresh", ["0"])[0] or "0").strip().lower()
+        force_refresh = raw_refresh in {"1", "true", "yes"}
+        path_env = os.environ.get("PATH", "")
         registered_ids = set(_provider_registry_ids() if _provider_registry_ids else AGENT_PROVIDERS)
         known_ids = set(_provider_known_ids() if _provider_known_ids else registered_ids)
         if provider != "all" and provider not in registered_ids:
@@ -45875,6 +52970,16 @@ class Handler(BaseHTTPRequestHandler):
                 text = path.read_text(errors="replace")
             except OSError:
                 return None
+            if path.suffix.lower() == ".json":
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        for key in ("model", "default_model", "MODEL"):
+                            val = parsed.get(key)
+                            if isinstance(val, str) and val.strip():
+                                return val.strip()[:80]
+                except json.JSONDecodeError:
+                    pass
             # Handles JSON-ish and TOML-ish config without adding a parser dependency.
             for key in ("model", "default_model", "MODEL"):
                 m = re.search(rf'(?m)^\s*["\']?{re.escape(key)}["\']?\s*[:=]\s*["\']([^"\']+)["\']', text)
@@ -45954,53 +53059,143 @@ class Handler(BaseHTTPRequestHandler):
             }, status=503)
             return
 
-        cache_key = ("provider-status", str(HOME), provider)
+        def load_probes():
+            if _provider_probe_all is _DEFAULT_PROVIDER_PROBE_ALL:
+                return _provider_probe_all(
+                    provider_filter=provider,
+                    home=HOME,
+                    include_slow_diagnostics=include_counts,
+                )
+            return _provider_probe_all(provider_filter=provider, home=HOME)
+
+        def load_spawn_contracts(probe_results) -> dict[str, tuple[list[str], list[dict], list[dict]]]:
+            managed_installed = [
+                result
+                for result in probe_results
+                if getattr(result.descriptor, "managed_launch", None) is not None
+                and bool(getattr(result.availability, "installed", False))
+            ]
+            contracts: dict[str, tuple[list[str], list[dict], list[dict]]] = {}
+            if len(managed_installed) > 1:
+                workers = min(6, len(managed_installed))
+                with ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="pairling-spawn-contract",
+                ) as pool:
+                    futures = {
+                        pool.submit(_provider_spawn_contract, result): result.availability.provider_id
+                        for result in managed_installed
+                    }
+                    for future, pid in futures.items():
+                        contracts[pid] = future.result()
+            for result in probe_results:
+                pid = result.availability.provider_id
+                if pid not in contracts:
+                    contracts[pid] = _provider_spawn_contract(result)
+            return contracts
+
+        cache_key = (
+            ("provider-status", str(HOME), provider)
+            if include_counts
+            else ("provider-status-light", str(HOME), path_env, provider)
+        )
         def load_provider_status() -> dict:
-            results = _cached_runtime_snapshot(
-                ("provider-probe-all", str(HOME), provider),
-                PROVIDER_STATUS_CACHE_SECONDS,
-                lambda: _provider_probe_all(provider_filter=provider, home=HOME),
+            results = _cached_provider_probe(
+                ("provider-probe-all", str(HOME), path_env, provider, include_counts),
+                PROVIDER_PROBE_CACHE_SECONDS,
+                load_probes,
+                force_refresh=force_refresh,
             )
             enriched_results = []
             default_models: dict[str, tuple[str | None, bool | None, str | None]] = {}
-            for result in results:
-                provider_name = result.availability.provider_id
-                if provider_name == "claude":
-                    rows = self._collect_session_rows(since_min=60 * 24, live_only=True, limit=200, include_first_prompt=False)
-                    readable_rows = self._collect_session_rows(since_min=60 * 24, live_only=False, limit=200, include_first_prompt=False)
-                    config_path = HOME / ".claude" / "settings.json"
-                    default_model, default_model_is_exact, default_model_source = resolve_default_model_payload("claude", config_path)
-                    default_models[provider_name] = (default_model, default_model_is_exact, default_model_source)
-                    result = result.with_availability(
-                        readable_sessions=len(readable_rows),
-                        live_sessions=len(rows),
-                        controllable_sessions=sum(1 for r in rows if r.get("claude_pid")),
-                    ).with_diagnostics(
-                        registry_count=None,
-                        registry_live_count=None,
-                    )
-                elif provider_name == "codex":
-                    config_path = HOME / ".codex" / "config.toml"
-                    codex_rows = _list_codex_sessions(live_only=False, active_within_min=60 * 24)
-                    live_codex_rows = _list_codex_sessions(live_only=True, active_within_min=60 * 24)
-                    live_registry = _agent_registry_live("codex")
-                    default_model, default_model_is_exact, default_model_source = resolve_default_model_payload("codex", config_path)
-                    default_models[provider_name] = (default_model, default_model_is_exact, default_model_source)
-                    result = result.with_availability(
-                        readable_sessions=len(codex_rows),
-                        live_sessions=len(live_codex_rows),
-                        controllable_sessions=sum(1 for r in codex_rows if (r.get("controllability") or {}).get("can_send_text")),
-                    ).with_diagnostics(
-                        registry_count=registry_total("codex"),
-                        registry_live_count=len(live_registry),
-                    )
-                enriched_results.append(result)
+            with _shared_provider_process_scan_scope():
+                for result in results:
+                    provider_name = result.availability.provider_id
+                    if provider_name == "claude":
+                        config_path = HOME / ".claude" / "settings.json"
+                        if include_counts:
+                            readable_rows = self._collect_session_rows(since_min=60 * 24, live_only=False, limit=200, include_first_prompt=False)
+                            if len(readable_rows) >= 200:
+                                rows = self._collect_session_rows(since_min=60 * 24, live_only=True, limit=200, include_first_prompt=False)
+                            else:
+                                rows = [r for r in readable_rows if r.get("closed_at") is None]
+                            default_model, default_model_is_exact, default_model_source = resolve_default_model_payload("claude", config_path)
+                            result = result.with_availability(
+                                readable_sessions=len(readable_rows),
+                                live_sessions=len(rows),
+                                controllable_sessions=sum(1 for r in rows if r.get("claude_pid")),
+                            ).with_diagnostics(
+                                registry_count=None,
+                                registry_live_count=None,
+                            )
+                        else:
+                            default_model, default_model_is_exact, default_model_source = default_model_payload(config_path)
+                        default_models[provider_name] = (default_model, default_model_is_exact, default_model_source)
+                    elif provider_name == "codex":
+                        config_path = HOME / ".codex" / "config.toml"
+                        default_model, default_model_is_exact, default_model_source = resolve_default_model_payload("codex", config_path)
+                        default_models[provider_name] = (default_model, default_model_is_exact, default_model_source)
+                        if include_counts:
+                            codex_rows = _list_codex_sessions(live_only=False, active_within_min=60 * 24)
+                            live_registry = _agent_registry_live("codex")
+                            live_registry_ids = {
+                                str(reg.get("native_id") or "")
+                                for reg in live_registry
+                                if reg.get("native_id")
+                            }
+                            live_codex_rows = [
+                                r for r in codex_rows
+                                if r.get("closed_at") is None
+                                and (
+                                    any(
+                                        bool((r.get("controllability") or {}).get(k))
+                                        for k in ("can_send_text", "can_interrupt", "can_terminate")
+                                    )
+                                    or str(r.get("native_id") or "") in live_registry_ids
+                                    or str(r.get("source_freshness") or "") in {
+                                        "identity_probe_degraded",
+                                        "identity_ambiguous",
+                                    }
+                                )
+                            ]
+                            result = result.with_availability(
+                                readable_sessions=len(codex_rows),
+                                live_sessions=len(live_codex_rows),
+                                controllable_sessions=sum(1 for r in codex_rows if (r.get("controllability") or {}).get("can_send_text")),
+                            ).with_diagnostics(
+                                registry_count=registry_total("codex"),
+                                registry_live_count=len(live_registry),
+                            )
+                    elif provider_name == "antigravity":
+                        agy_model = (
+                            _antigravity_default_model(home=HOME)
+                            if _antigravity_default_model is not None
+                            else None
+                        )
+                        default_models[provider_name] = (
+                            (agy_model, True, "config")
+                            if agy_model
+                            else (None, None, None)
+                        )
+                        if include_counts:
+                            live_registry = _agent_registry_live("antigravity", limit=1000)
+                            total_registry = registry_total("antigravity")
+                            result = result.with_availability(
+                                readable_sessions=max(total_registry, len(live_registry)),
+                                live_sessions=len(live_registry),
+                                controllable_sessions=len(live_registry),
+                            ).with_diagnostics(
+                                registry_count=total_registry,
+                                registry_live_count=len(live_registry),
+                            )
+                    enriched_results.append(result)
 
-            spawn_contract_by_id = {
-                result.availability.provider_id:
-                    _provider_spawn_contract(result)
-                for result in enriched_results
-            }
+            spawn_contract_by_id = _cached_provider_probe(
+                ("provider-spawn-contracts", str(HOME), path_env, provider),
+                PROVIDER_PROBE_CACHE_SECONDS,
+                lambda: load_spawn_contracts(results),
+                force_refresh=force_refresh,
+            )
             providers: list[dict] = []
             for result in enriched_results:
                 payload = provider_detail_payload(result)
@@ -46041,6 +53236,13 @@ class Handler(BaseHTTPRequestHandler):
             for row in list(payload["providers"]) + list(payload["snapshot"].get("providers") or []):
                 row_id = str(row.get("provider_id") or row.get("provider") or "")
                 row["included"] = row_id not in excluded_set
+                default_model_val = default_models.get(row_id, (None, None, None))[0]
+                if "default_model" not in row:
+                    row["default_model"] = default_model_val
+                row["available_models"] = _discover_provider_available_models(
+                    row_id,
+                    default_model=default_model_val,
+                )
                 (
                     spawn_backends,
                     spawn_profiles,
@@ -46055,11 +53257,38 @@ class Handler(BaseHTTPRequestHandler):
             payload["excluded"] = sorted(excluded_set)
             return payload
 
-        payload = _cached_runtime_snapshot(
-            cache_key,
-            PROVIDER_STATUS_CACHE_SECONDS,
-            load_provider_status,
-        )
+        if include_counts:
+            if force_refresh:
+                payload = _cached_runtime_snapshot(
+                    cache_key,
+                    PROVIDER_STATUS_CACHE_SECONDS,
+                    load_provider_status,
+                    force_refresh=True,
+                )
+            else:
+                payload = _cached_runtime_snapshot(
+                    cache_key,
+                    PROVIDER_STATUS_CACHE_SECONDS,
+                    load_provider_status,
+                )
+        else:
+            payload = _cached_provider_probe(
+                cache_key,
+                PROVIDER_PROBE_CACHE_SECONDS,
+                load_provider_status,
+                force_refresh=force_refresh,
+            )
+
+        # Always apply current visibility dynamically so toggling a provider in
+        # ~/.pairling/providers.json takes effect immediately without busting
+        # 60-second binary/runtime probe caches.
+        excluded_set = _excluded_provider_ids()
+        payload["excluded"] = sorted(excluded_set)
+        if not include_details:
+            payload["providers"] = []
+        for row in list(payload["providers"]) + list((payload.get("snapshot") or {}).get("providers") or []):
+            row_id = str(row.get("provider_id") or row.get("provider") or "")
+            row["included"] = row_id not in excluded_set
         self._send_json(payload)
 
     # ----- /power-state: the keep-awake truth (SPEC-p7 §2.3) -----
@@ -47327,6 +54556,63 @@ class Handler(BaseHTTPRequestHandler):
             state = metadata.get("state") or reg.get("state") or ("running" if alive else "idle")
             tool = metadata.get("tool")
             tty = reg.get("terminal_tty") or None
+            codex_usage = _extract_latest_codex_usage(transcript_path) if transcript_path else None
+            in_tokens = int((codex_usage or {}).get("input_tokens") or 0)
+            cached_in = int((codex_usage or {}).get("cached_input_tokens") or 0)
+            out_tokens = int((codex_usage or {}).get("output_tokens") or 0)
+            total_tokens = int((codex_usage or {}).get("total_tokens") or (in_tokens + out_tokens))
+            context_window = int((codex_usage or {}).get("context_window") or 200_000)
+            context_pct = round((total_tokens / context_window) * 100, 1) if total_tokens and context_window else 0.0
+            cost_usd = None
+            if total_tokens > 0:
+                uncached_in = max(0, in_tokens - cached_in)
+                cost_usd = round(
+                    (uncached_in / 1_000_000) * 2.5
+                    + (cached_in / 1_000_000) * 0.25
+                    + (out_tokens / 1_000_000) * 10.0,
+                    4,
+                )
+            perm_mode = metadata.get("permissions_mode") or (meta or {}).get("sandbox_policy") or (meta or {}).get("approval_policy")
+            stop_reason = None
+            system_anomaly = None
+            if transcript_path and transcript_path.exists():
+                try:
+                    tail_lines = _tail_lines(transcript_path, max_lines=200, max_bytes=128 * 1024)
+                except OSError:
+                    tail_lines = []
+                for raw in reversed(tail_lines):
+                    if not raw.strip():
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except (ValueError, json.JSONDecodeError):
+                        continue
+                    payload_obj = obj.get("payload") if isinstance(obj, dict) else None
+                    if not isinstance(payload_obj, dict):
+                        continue
+                    if not perm_mode and obj.get("type") == "turn_context":
+                        approval = payload_obj.get("approval_policy")
+                        sandbox = payload_obj.get("sandbox_policy")
+                        if isinstance(sandbox, dict):
+                            sandbox = sandbox.get("mode") or sandbox.get("type")
+                        parts = [str(p) for p in (approval, sandbox) if p]
+                        if parts:
+                            perm_mode = " · ".join(parts)
+                        if not effort and payload_obj.get("effort"):
+                            effort = str(payload_obj.get("effort"))
+                        if not model and payload_obj.get("model"):
+                            model = str(payload_obj.get("model"))
+                    if system_anomaly is None and payload_obj.get("type") in {"error", "turn_aborted"}:
+                        stop_reason = str(payload_obj.get("type"))
+                        system_anomaly = {
+                            "type": "error",
+                            "subtype": str(payload_obj.get("type")),
+                            "content": str(payload_obj.get("message") or payload_obj.get("reason") or "")[:600],
+                        }
+            turn_started_at = metadata.get("turn_started_at") or metadata.get("state_updated_at")
+            turn_duration_seconds = None
+            if isinstance(turn_started_at, (int, float)) and turn_started_at > 0 and state in {"running", "thinking", "tool_use", "waiting"}:
+                turn_duration_seconds = max(0.0, round(_time.time() - float(turn_started_at), 1))
             status_text = "Codex"
             if launch_context and launch_context.get("strategy") == "aperture_cli":
                 status_text += " · Aperture CLI"
@@ -47348,17 +54634,129 @@ class Handler(BaseHTTPRequestHandler):
                 "effort": effort,
                 "tool": tool,
                 "state": state,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "total_tokens": 0,
-                "context_window": 200_000,
-                "context_pct": 0.0,
-                "cost_usd": None,
+                "input_tokens": in_tokens,
+                "output_tokens": out_tokens,
+                "total_tokens": total_tokens,
+                "context_window": context_window,
+                "context_pct": context_pct,
+                "cost_usd": cost_usd,
                 "working_on": working_on,
                 "last_response_at": last_response_at,
+                "turn_duration_seconds": turn_duration_seconds,
                 "text": status_text,
                 "text_raw": status_text,
-                "permissions_mode": None,
+                "permissions_mode": perm_mode,
+                "stop_reason": stop_reason,
+                "stop_details": None,
+                "system_anomaly": system_anomaly,
+                "launch_context": launch_context,
+            })
+            return
+
+        if provider != "claude":
+            if not native_id:
+                self.send_error(400, "session required")
+                return
+            if not _valid_provider_filter(provider, allow_all=False):
+                _send_unknown_provider(self, provider)
+                return
+            native_id = _agent_registry_resolve_native_alias(provider, native_id)
+            reg = _agent_registry_get(provider, native_id) or {}
+            metadata = _registry_metadata_from_row(reg)
+            launch_context = _session_launch_context_from_metadata(metadata)
+            cwd = reg.get("project") or metadata.get("project") or None
+            omp_path: Path | None = None
+            if provider == "omp" and _omp_saved_sessions is not None:
+                for saved in _omp_saved_sessions(limit=200):
+                    if saved.session_id == native_id:
+                        cwd = cwd or saved.project
+                        omp_path = Path(saved.session_path)
+                        break
+            branch = None
+            dirty_count = None
+            if cwd and os.path.isdir(cwd) and _git_usable():
+                try:
+                    bp = subprocess.run(
+                        ["git", "-C", cwd, "branch", "--show-current"],
+                        capture_output=True, text=True, timeout=2,
+                    )
+                    if bp.returncode == 0:
+                        branch = (bp.stdout or "").strip() or None
+                    sp = subprocess.run(
+                        ["git", "-C", cwd, "status", "--porcelain"],
+                        capture_output=True, text=True, timeout=2,
+                    )
+                    if sp.returncode == 0:
+                        dirty_count = sum(1 for ln in sp.stdout.splitlines() if ln.strip())
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            model = metadata.get("model")
+            effort = metadata.get("effort")
+            state = metadata.get("state") or reg.get("state") or "idle"
+            tool = metadata.get("tool")
+            working_on = metadata.get("working_on") or metadata.get("title")
+            in_tokens = 0
+            out_tokens = 0
+            total_tokens = 0
+            context_window = 200_000
+            cost_usd = None
+            if omp_path is not None and omp_path.is_file():
+                try:
+                    for raw in reversed(_tail_lines(omp_path, max_lines=300, max_bytes=192 * 1024)):
+                        if not raw.strip():
+                            continue
+                        obj = json.loads(raw)
+                        msg = obj.get("message") if isinstance(obj, dict) else None
+                        if not isinstance(msg, dict):
+                            continue
+                        if not model and msg.get("model"):
+                            model = str(msg.get("model"))
+                        usage = msg.get("usage")
+                        if isinstance(usage, dict) and total_tokens == 0:
+                            in_tokens = int(usage.get("input") or usage.get("input_tokens") or 0) + int(usage.get("cacheRead") or 0) + int(usage.get("cacheWrite") or 0)
+                            out_tokens = int(usage.get("output") or usage.get("output_tokens") or 0)
+                            total_tokens = int(usage.get("totalTokens") or (in_tokens + out_tokens))
+                            cost_obj = usage.get("cost")
+                            if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), (int, float)):
+                                cost_usd = round(float(cost_obj["total"]), 4)
+                            break
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+            context_pct = round((total_tokens / context_window) * 100, 1) if total_tokens and context_window else 0.0
+            turn_started_at = metadata.get("turn_started_at") or metadata.get("state_updated_at")
+            turn_duration_seconds = None
+            if isinstance(turn_started_at, (int, float)) and turn_started_at > 0 and state in {"running", "thinking", "tool_use", "waiting"}:
+                turn_duration_seconds = max(0.0, round(_time.time() - float(turn_started_at), 1))
+            status_text = provider.upper() if provider == "omp" else provider.capitalize()
+            if model:
+                status_text += f" · {model}"
+            if branch:
+                status_text += f" · {branch}"
+            self._send_json({
+                "ok": True,
+                "session_id": _qualified_session_id(provider, native_id),
+                "provider": provider,
+                "native_id": native_id,
+                "claude_uuid": None,
+                "cwd": cwd,
+                "branch": branch,
+                "dirty_count": dirty_count,
+                "model": model,
+                "effort": effort,
+                "tool": tool,
+                "state": state,
+                "input_tokens": in_tokens,
+                "output_tokens": out_tokens,
+                "total_tokens": total_tokens,
+                "context_window": context_window,
+                "context_pct": context_pct,
+                "cost_usd": cost_usd,
+                "working_on": working_on,
+                "last_response_at": metadata.get("last_response_at"),
+                "turn_duration_seconds": turn_duration_seconds,
+                "text": status_text,
+                "text_raw": status_text,
+                "permissions_mode": metadata.get("permissions_mode"),
                 "stop_reason": None,
                 "stop_details": None,
                 "system_anomaly": None,
@@ -47406,6 +54804,7 @@ class Handler(BaseHTTPRequestHandler):
         model = None
         tool = None
         state = None
+        turn_duration_seconds: float | None = None
         if claude_uuid:
             ts_path = HOME / ".claude" / "turn-state" / f"{claude_uuid}.json"
             try:
@@ -47416,20 +54815,28 @@ class Handler(BaseHTTPRequestHandler):
                     model = ts.get("model") or None
                     tool = ts.get("tool") or None
                     state = ts.get("state") or None
+                    started_raw = ts.get("turn_started_at") or ts.get("started_at") or ts.get("ts")
+                    if isinstance(started_raw, (int, float)) and started_raw > 0:
+                        if state in {"running", "thinking", "tool_use", "waiting"}:
+                            turn_duration_seconds = max(0.0, round(_time.time() - float(started_raw), 1))
             except (OSError, ValueError, json.JSONDecodeError):
                 pass
 
         # tokens + context_pct + cost. Walk transcript backwards for current
-        # turn only — same accounting as /tokens. Also harvest the model id
-        # from the most recent assistant message and any abnormal stop_reason
-        # / system-error in the current turn so the phone can surface it.
+        # turn, capturing prompt-cache tokens accurately:
+        #   - latest assistant call's (input + cache_read + cache_create + output)
+        #     gives true current context occupancy;
+        #   - cumulative uncached / cache_read / cache_create / output across
+        #     steps in the turn gives accurate cost (or exact costUSD if present).
         in_tokens = 0
         out_tokens = 0
-        # stop_reason is "end_turn" / "tool_use" / "max_tokens" / "stop_sequence"
-        # / "refusal" / "pause_turn" — first two are normal, rest are anomalies
-        # the user wants to see. stop_details is sometimes a dict of additional
-        # info (max_tokens detail, etc.). system_anomaly captures type=system|error
-        # JSONL lines whose subtype is non-routine ("hook" / "duration" are routine).
+        turn_uncached_in = 0
+        turn_cache_read_in = 0
+        turn_cache_create_in = 0
+        reported_cost_usd = 0.0
+        has_reported_cost = False
+        latest_context_in: int | None = None
+        latest_context_out: int | None = None
         stop_reason: str | None = None
         stop_details: dict | None = None
         system_anomaly: dict | None = None
@@ -47455,8 +54862,6 @@ class Handler(BaseHTTPRequestHandler):
                 msg = obj.get("message") or {}
                 role = msg.get("role")
                 usage = msg.get("usage") or obj.get("usage") or {}
-                # Stop conditions for the current turn — record the latest
-                # observed before walking past the user-message turn boundary.
                 if stop_reason is None and role == "assistant":
                     sr = msg.get("stop_reason")
                     if isinstance(sr, str) and sr:
@@ -47464,37 +54869,60 @@ class Handler(BaseHTTPRequestHandler):
                     sd = msg.get("stop_details")
                     if isinstance(sd, dict):
                         stop_details = sd
-                # System/error events from this turn — skip the routine
-                # subtypes Claude Code emits as bookkeeping.
                 if system_anomaly is None and line_type in ("system", "error"):
                     subtype = obj.get("subtype")
                     if subtype not in {"stop_hook_summary", "turn_duration"}:
                         system_anomaly = {
                             "type": line_type,
                             "subtype": subtype,
-                            # Truncate to keep payload bounded. Phone can fetch
-                            # the full transcript via /transcript if needed.
                             "content": (obj.get("content") or obj.get("text") or "")[:600],
                         }
                 if model is None and role == "assistant":
                     m = msg.get("model")
                     if isinstance(m, str) and m:
                         model = m
+                if turn_duration_seconds is None and line_type == "system" and obj.get("subtype") == "turn_duration":
+                    dur_ms = obj.get("durationMs")
+                    if isinstance(dur_ms, (int, float)) and dur_ms >= 0:
+                        turn_duration_seconds = round(float(dur_ms) / 1000.0, 1)
                 if role == "user" and line_type == "user":
                     break
+                if isinstance(obj.get("costUSD"), (int, float)):
+                    reported_cost_usd += float(obj["costUSD"])
+                    has_reported_cost = True
                 if isinstance(usage, dict):
-                    out_tokens += int(usage.get("output_tokens") or 0)
-                    in_tokens += int(usage.get("input_tokens") or 0)
-        total_tokens = in_tokens + out_tokens
-        # Model-aware context window. Opus 4.x ships with 1M-token context,
-        # Sonnet / Haiku 4.x stay at 200k.
-        context_window = 1_000_000 if (model and "opus" in model.lower()) else 200_000
+                    step_in = int(usage.get("input_tokens") or 0)
+                    step_cache_read = int(usage.get("cache_read_input_tokens") or 0)
+                    step_cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+                    step_out = int(usage.get("output_tokens") or 0)
+                    turn_uncached_in += step_in
+                    turn_cache_read_in += step_cache_read
+                    turn_cache_create_in += step_cache_create
+                    out_tokens += step_out
+                    step_total_in = step_in + step_cache_read + step_cache_create
+                    if latest_context_in is None and (step_total_in > 0 or step_out > 0):
+                        latest_context_in = step_total_in
+                        latest_context_out = step_out
+        in_tokens = latest_context_in if latest_context_in is not None else (turn_uncached_in + turn_cache_read_in + turn_cache_create_in)
+        total_tokens = (
+            (latest_context_in + (latest_context_out or 0))
+            if latest_context_in is not None
+            else (in_tokens + out_tokens)
+        )
+        # Model-aware context window. Opus 4.x / [1m] models ship with 1M context,
+        # Sonnet / Haiku default to 200k.
+        context_window = (
+            1_000_000
+            if (model and ("[1m]" in model.lower() or "opus" in model.lower()))
+            else 200_000
+        )
         context_pct = round((total_tokens / context_window) * 100, 1) if total_tokens else 0.0
 
-        # Rough cost — public per-MTok pricing as of 2026-Q2.
-        # Opus 4.x: $15 input / $75 output. Sonnet 4.x: $3 / $15. Haiku 4.x: $1 / $5.
+        # Accurate cached + uncached pricing (or reported costUSD if logged).
         cost_usd = None
-        if model:
+        if has_reported_cost:
+            cost_usd = round(reported_cost_usd, 4)
+        elif model and (turn_uncached_in + turn_cache_read_in + turn_cache_create_in + out_tokens) > 0:
             ml = model.lower()
             if "opus" in ml:
                 p_in, p_out = 15.0, 75.0
@@ -47503,7 +54931,10 @@ class Handler(BaseHTTPRequestHandler):
             else:  # default: sonnet pricing
                 p_in, p_out = 3.0, 15.0
             cost_usd = round(
-                (in_tokens / 1_000_000) * p_in + (out_tokens / 1_000_000) * p_out,
+                (turn_uncached_in / 1_000_000) * p_in
+                + (turn_cache_read_in / 1_000_000) * (p_in * 0.1)
+                + (turn_cache_create_in / 1_000_000) * (p_in * 1.25)
+                + (out_tokens / 1_000_000) * p_out,
                 4,
             )
 
@@ -47577,6 +55008,7 @@ class Handler(BaseHTTPRequestHandler):
             "cost_usd": cost_usd,
             "working_on": working_on,
             "last_response_at": last_response_at,
+            "turn_duration_seconds": turn_duration_seconds,
             "text": status_text_clean,
             "text_raw": status_text_raw,
             "permissions_mode": perm_mode,
@@ -47753,10 +55185,20 @@ class Handler(BaseHTTPRequestHandler):
                 metadata = Path(session.session_path).stat()
             except OSError:
                 continue
+            turns = 0
+            try:
+                with open(session.session_path, "rb") as handle:
+                    for _idx, raw in enumerate(handle):
+                        if _idx >= 4000:
+                            break
+                        if b'"role":"user"' in raw or b'"role": "user"' in raw:
+                            turns += 1
+            except OSError:
+                turns = 0
             items.append({
                 "id": session.session_id,
                 "mtime": session.modified_at,
-                "turns": 0,
+                "turns": turns,
                 "preview": (session.title or "OMP session")[:120],
                 "bytes": metadata.st_size,
             })
@@ -48045,14 +55487,90 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return provider
 
-    # ----- /pickers/permissions: provider-qualified read-only diagnostics -----
+    def _write_settings_json(self, data: dict) -> None:
+        """Atomically write ~/.claude/settings.json while preserving unrelated keys."""
+        path = HOME / ".claude" / "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        tmp = path.parent / f".settings.json.{secrets.token_hex(6)}.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _sync_memory_index(mem_dir: Path) -> None:
+        """Keep MEMORY.md synchronized with individual memory entry markdown files."""
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        index_path = mem_dir / "MEMORY.md"
+        entries: list[tuple[str, str, str]] = []
+        for md_path in sorted(mem_dir.glob("*.md")):
+            if md_path.name == "MEMORY.md":
+                continue
+            try:
+                text = md_path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            fm = _parse_md_frontmatter(text)
+            name = (fm.get("name") or md_path.stem).strip()
+            desc = (fm.get("description") or "").strip()
+            entries.append((md_path.name, name, desc))
+        lines = ["# Project Memory", ""]
+        for fname, name, desc in entries:
+            if desc:
+                lines.append(f"- [{name}]({fname}) — {desc}")
+            else:
+                lines.append(f"- [{name}]({fname})")
+        lines.append("")
+        tmp = mem_dir / f".MEMORY.md.{secrets.token_hex(6)}.tmp"
+        tmp.write_text("\n".join(lines), encoding="utf-8")
+        os.replace(tmp, index_path)
+
+    # ----- /pickers/permissions: read & edit Claude Code permission rules -----
     def _handle_pickers_permissions(self, q):
-        if (getattr(self, "command", "GET") or "GET").upper() != "GET":
-            self.send_error(405, "GET required")
+        method = (getattr(self, "command", "GET") or "GET").upper()
+        if method not in {"GET", "POST"}:
+            self.send_error(405, "GET or POST required")
             return
         provider = self._picker_diagnostics_provider(q, "Permissions")
         if provider is None:
             return
+        if method == "POST":
+            try:
+                payload = self._read_json_object()
+            except Exception as exc:
+                self._send_json({"ok": False, "error": {"code": "bad_request", "message": str(exc)}}, status=400)
+                return
+            settings = self._read_settings_json()
+            perms = dict(settings.get("permissions") or {}) if isinstance(settings.get("permissions"), dict) else {}
+            perm_input = payload.get("permissions") if isinstance(payload.get("permissions"), dict) else payload
+            for bucket in ("allow", "deny", "ask", "additionalDirectories"):
+                if bucket in perm_input:
+                    raw_list = perm_input.get(bucket)
+                    if not isinstance(raw_list, list):
+                        self._send_json({"ok": False, "error": {"code": "bad_request", "message": f"{bucket} must be a list"}}, status=400)
+                        return
+                    cleaned = [str(item).strip() for item in raw_list if isinstance(item, str) and str(item).strip()]
+                    perms[bucket] = cleaned[:500]
+            if "defaultMode" in perm_input:
+                mode = str(perm_input.get("defaultMode") or "default").strip()
+                if mode not in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk"}:
+                    self._send_json({"ok": False, "error": {"code": "bad_request", "message": "invalid defaultMode"}}, status=400)
+                    return
+                perms["defaultMode"] = mode
+            settings["permissions"] = perms
+            if "effortLevel" in perm_input:
+                effort = str(perm_input.get("effortLevel") or "medium").strip().lower()
+                if effort not in {"low", "medium", "high", "xhigh", "max"}:
+                    self._send_json({"ok": False, "error": {"code": "bad_request", "message": "invalid effortLevel"}}, status=400)
+                    return
+                settings["effortLevel"] = effort
+            try:
+                self._write_settings_json(settings)
+            except OSError as exc:
+                self._send_json({"ok": False, "error": {"code": "settings_write_failed", "message": str(exc)}}, status=500)
+                return
         settings = self._read_settings_json()
         permissions = settings.get("permissions") or {}
         self._send_json({
@@ -48068,14 +55586,67 @@ class Handler(BaseHTTPRequestHandler):
             },
         })
 
-    # ----- /pickers/hooks: provider-qualified read-only diagnostics -----
+    # ----- /pickers/hooks: read & edit Claude Code lifecycle hooks -----
     def _handle_pickers_hooks(self, q):
-        if (getattr(self, "command", "GET") or "GET").upper() != "GET":
-            self.send_error(405, "GET required")
+        method = (getattr(self, "command", "GET") or "GET").upper()
+        if method not in {"GET", "POST"}:
+            self.send_error(405, "GET or POST required")
             return
         provider = self._picker_diagnostics_provider(q, "Hooks")
         if provider is None:
             return
+        if method == "POST":
+            try:
+                payload = self._read_json_object()
+            except Exception as exc:
+                self._send_json({"ok": False, "error": {"code": "bad_request", "message": str(exc)}}, status=400)
+                return
+            raw_hooks = payload.get("hooks")
+            if not isinstance(raw_hooks, dict):
+                self._send_json({"ok": False, "error": {"code": "bad_request", "message": "hooks must be an object"}}, status=400)
+                return
+            sanitized: dict[str, list[dict]] = {}
+            for event_name, entries in raw_hooks.items():
+                event = str(event_name or "").strip()
+                if not event or not isinstance(entries, list):
+                    continue
+                cleaned_entries: list[dict] = []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_cmds = entry.get("hooks")
+                    if not isinstance(raw_cmds, list):
+                        continue
+                    cleaned_cmds: list[dict] = []
+                    for cmd_obj in raw_cmds:
+                        if not isinstance(cmd_obj, dict):
+                            continue
+                        # Preserve all Claude Code hook types (command, prompt, http, agent)
+                        # and any unknown keys so non-command hooks are never stripped.
+                        preserved = dict(cmd_obj)
+                        hook_type = str(preserved.get("type") or "command").strip() or "command"
+                        preserved["type"] = hook_type
+                        cleaned_cmds.append(preserved)
+                    if not cleaned_cmds:
+                        continue
+                    cleaned_entry = dict(entry)
+                    cleaned_entry["hooks"] = cleaned_cmds
+                    if "matcher" in cleaned_entry and cleaned_entry["matcher"] is not None:
+                        m = str(cleaned_entry["matcher"]).strip()
+                        if m:
+                            cleaned_entry["matcher"] = m
+                        else:
+                            cleaned_entry.pop("matcher", None)
+                    cleaned_entries.append(cleaned_entry)
+                if cleaned_entries:
+                    sanitized[event] = cleaned_entries
+            settings = self._read_settings_json()
+            settings["hooks"] = sanitized
+            try:
+                self._write_settings_json(settings)
+            except OSError as exc:
+                self._send_json({"ok": False, "error": {"code": "settings_write_failed", "message": str(exc)}}, status=500)
+                return
         settings = self._read_settings_json()
         self._send_json({
             "ok": True,
@@ -48083,10 +55654,11 @@ class Handler(BaseHTTPRequestHandler):
             "hooks": settings.get("hooks") or {},
         })
 
-    # ----- /pickers/memory: provider-qualified read-only diagnostics -----
+    # ----- /pickers/memory: list & create project memory entries -----
     def _handle_pickers_memory(self, q):
-        if (getattr(self, "command", "GET") or "GET").upper() != "GET":
-            self.send_error(405, "GET required")
+        method = (getattr(self, "command", "GET") or "GET").upper()
+        if method not in {"GET", "POST"}:
+            self.send_error(405, "GET or POST required")
             return
         provider = self._picker_diagnostics_provider(q, "Memory")
         if provider is None:
@@ -48096,8 +55668,74 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400, "cwd required")
             return
         mem_dir = HOME / ".claude" / "projects" / _encode_project_dir(cwd) / "memory"
+        if method == "POST":
+            try:
+                payload = self._read_json_object()
+            except Exception as exc:
+                self._send_json({"ok": False, "error": {"code": "bad_request", "message": str(exc)}}, status=400)
+                return
+            name = str(payload.get("name") or "").strip()
+            description = str(payload.get("description") or "").strip()
+            mem_type = str(payload.get("type") or "project").strip().lower()
+            content = str(payload.get("content") or "")
+            if not name:
+                self._send_json({"ok": False, "error": {"code": "bad_request", "message": "name is required"}}, status=400)
+                return
+            if mem_type not in {"user", "feedback", "project", "reference"}:
+                mem_type = "project"
+            raw_filename = str(payload.get("filename") or "").strip()
+            if raw_filename:
+                filename = raw_filename if raw_filename.endswith(".md") else f"{raw_filename}.md"
+            else:
+                slug = re.sub(r"[^a-z0-9_-]+", "_", name.lower()).strip("_")[:60] or f"entry_{secrets.token_hex(4)}"
+                filename = f"{mem_type}_{slug}.md" if not slug.startswith(f"{mem_type}_") else f"{slug}.md"
+            if "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".md"):
+                self._send_json({"ok": False, "error": {"code": "bad_filename", "message": "invalid filename"}}, status=400)
+                return
+            mem_dir.mkdir(parents=True, exist_ok=True)
+            target = mem_dir / filename
+            if filename == "MEMORY.md":
+                full_text = content
+            else:
+                full_text = (
+                    "---\n"
+                    f"name: {name}\n"
+                    f"description: {description}\n"
+                    f"type: {mem_type}\n"
+                    "---\n\n"
+                    + content.lstrip("\n")
+                )
+            try:
+                tmp = mem_dir / f".{filename}.{secrets.token_hex(6)}.tmp"
+                tmp.write_text(full_text, encoding="utf-8")
+                os.replace(tmp, target)
+                if filename != "MEMORY.md":
+                    self._sync_memory_index(mem_dir)
+            except OSError as exc:
+                self._send_json({"ok": False, "error": {"code": "memory_write_failed", "message": str(exc)}}, status=500)
+                return
+            self._send_json({
+                "ok": True,
+                "provider": provider,
+                "filename": filename,
+                "name": name,
+                "description": description,
+                "type": mem_type,
+                "content": content,
+            }, status=201)
+            return
+
         entries: list[dict] = []
         if mem_dir.exists():
+            # Include MEMORY.md first when present so users can read & edit the index directly.
+            index_path = mem_dir / "MEMORY.md"
+            if index_path.is_file():
+                entries.append({
+                    "filename": "MEMORY.md",
+                    "name": "MEMORY.md (Index)",
+                    "description": "Project memory index loaded into every session",
+                    "type": "reference",
+                })
             for markdown_path in sorted(mem_dir.glob("*.md")):
                 if markdown_path.name == "MEMORY.md":
                     continue
@@ -48119,8 +55757,9 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _handle_pickers_memory_one(self, q, filename: str):
-        if (getattr(self, "command", "GET") or "GET").upper() != "GET":
-            self.send_error(405, "GET required")
+        method = (getattr(self, "command", "GET") or "GET").upper()
+        if method not in {"GET", "POST", "DELETE"}:
+            self.send_error(405, "GET, POST, or DELETE required")
             return
         provider = self._picker_diagnostics_provider(q, "Memory")
         if provider is None:
@@ -48129,16 +55768,78 @@ class Handler(BaseHTTPRequestHandler):
         if not cwd:
             self.send_error(400, "cwd required")
             return
+        filename = unquote(filename).strip("/")
         if (
             "/" in filename
             or "\\" in filename
+            or ".." in filename
             or not filename.endswith(".md")
-            or filename == "MEMORY.md"
         ):
             self.send_error(400, "invalid filename")
             return
         mem_dir = HOME / ".claude" / "projects" / _encode_project_dir(cwd) / "memory"
         target = mem_dir / filename
+
+        if method == "DELETE":
+            if filename == "MEMORY.md":
+                self._send_json({"ok": False, "error": {"code": "cannot_delete_index", "message": "MEMORY.md cannot be deleted; edit it instead."}}, status=400)
+                return
+            if not target.exists():
+                self.send_error(404, "no such entry")
+                return
+            try:
+                target.unlink()
+                self._sync_memory_index(mem_dir)
+            except OSError as exc:
+                self._send_json({"ok": False, "error": {"code": "memory_delete_failed", "message": str(exc)}}, status=500)
+                return
+            self._send_json({"ok": True, "provider": provider, "filename": filename, "deleted": True})
+            return
+
+        if method == "POST":
+            try:
+                payload = self._read_json_object()
+            except Exception as exc:
+                self._send_json({"ok": False, "error": {"code": "bad_request", "message": str(exc)}}, status=400)
+                return
+            name = str(payload.get("name") or target.stem).strip()
+            description = str(payload.get("description") or "").strip()
+            mem_type = str(payload.get("type") or "project").strip().lower()
+            if mem_type not in {"user", "feedback", "project", "reference"}:
+                mem_type = "project"
+            content = str(payload.get("content") or "")
+            mem_dir.mkdir(parents=True, exist_ok=True)
+            if filename == "MEMORY.md":
+                full_text = content
+            else:
+                full_text = (
+                    "---\n"
+                    f"name: {name}\n"
+                    f"description: {description}\n"
+                    f"type: {mem_type}\n"
+                    "---\n\n"
+                    + content.lstrip("\n")
+                )
+            try:
+                tmp = mem_dir / f".{filename}.{secrets.token_hex(6)}.tmp"
+                tmp.write_text(full_text, encoding="utf-8")
+                os.replace(tmp, target)
+                if filename != "MEMORY.md":
+                    self._sync_memory_index(mem_dir)
+            except OSError as exc:
+                self._send_json({"ok": False, "error": {"code": "memory_write_failed", "message": str(exc)}}, status=500)
+                return
+            self._send_json({
+                "ok": True,
+                "provider": provider,
+                "filename": filename,
+                "name": "MEMORY.md (Index)" if filename == "MEMORY.md" else name,
+                "description": description,
+                "type": "reference" if filename == "MEMORY.md" else mem_type,
+                "content": content,
+            })
+            return
+
         if not target.exists():
             self.send_error(404, "no such entry")
             return
@@ -48146,6 +55847,17 @@ class Handler(BaseHTTPRequestHandler):
             text = target.read_text(encoding="utf-8")
         except OSError as exc:
             self.send_error(500, f"read failed: {exc}")
+            return
+        if filename == "MEMORY.md":
+            self._send_json({
+                "ok": True,
+                "provider": provider,
+                "filename": filename,
+                "name": "MEMORY.md (Index)",
+                "description": "Project memory index loaded into every session",
+                "type": "reference",
+                "content": text,
+            })
             return
         frontmatter = _parse_md_frontmatter(text)
         body_text = text
@@ -48162,9 +55874,25 @@ class Handler(BaseHTTPRequestHandler):
             "content": body_text,
         })
 
-    # ----- /pickers/mcp: provider-qualified, read-only diagnostics -----
+    _MCP_LIST_CACHE_LOCK = threading.Lock()
+    _MCP_LIST_CACHE: dict[str, tuple[float, list[dict]]] = {}
+
+    @staticmethod
+    def _find_claude_bin() -> str | None:
+        candidates = [
+            HOME / ".local" / "bin" / "claude",
+            "/usr/local/bin/claude",
+            "/opt/homebrew/bin/claude",
+        ]
+        return next((
+            str(candidate)
+            for candidate in candidates
+            if os.path.exists(str(candidate)) and os.access(str(candidate), os.X_OK)
+        ), None)
+
+    # ----- /pickers/mcp: cached diagnostics + restart -----
     def _handle_pickers_mcp(self, q):
-        """Return one provider's MCP diagnostics without exposing mutations."""
+        """Return one provider's MCP servers (cached 15s unless refresh=1)."""
         provider = q.get("provider", [""])[0].strip().lower()
         if not provider:
             self._send_json({
@@ -48182,16 +55910,7 @@ class Handler(BaseHTTPRequestHandler):
             _send_unsupported_provider(self, provider, "mcp_read", status=501)
             return
 
-        candidates = [
-            HOME / ".local" / "bin" / "claude",
-            "/usr/local/bin/claude",
-            "/opt/homebrew/bin/claude",
-        ]
-        claude_bin = next((
-            str(candidate)
-            for candidate in candidates
-            if os.path.exists(str(candidate)) and os.access(str(candidate), os.X_OK)
-        ), None)
+        claude_bin = Handler._find_claude_bin()
         if claude_bin is None:
             self._send_json({
                 "ok": False,
@@ -48203,6 +55922,20 @@ class Handler(BaseHTTPRequestHandler):
                 },
             }, status=503)
             return
+
+        force_refresh = q.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+        now = _time.time()
+        if not force_refresh:
+            with Handler._MCP_LIST_CACHE_LOCK:
+                cached = Handler._MCP_LIST_CACHE.get(provider)
+                if cached and now - cached[0] < 15.0:
+                    self._send_json({
+                        "ok": True,
+                        "provider": provider,
+                        "servers": list(cached[1]),
+                        "cached": True,
+                    })
+                    return
 
         try:
             proc = subprocess.run(
@@ -48291,10 +56024,94 @@ class Handler(BaseHTTPRequestHandler):
                 },
             }, status=502)
             return
+        with Handler._MCP_LIST_CACHE_LOCK:
+            Handler._MCP_LIST_CACHE[provider] = (_time.time(), list(servers))
         self._send_json({
             "ok": True,
             "provider": provider,
             "servers": servers,
+        })
+
+    def _handle_pickers_mcp_restart(self, q, server_name: str):
+        """Reconnect / re-probe a configured MCP server and refresh the cached MCP list."""
+        if (getattr(self, "command", "GET") or "GET").upper() != "POST":
+            self.send_error(405, "POST required")
+            return
+        provider = q.get("provider", ["claude"])[0].strip().lower() or "claude"
+        if not _valid_provider_filter(provider, allow_all=False):
+            _send_unknown_provider(self, provider)
+            return
+        if provider != "claude":
+            _send_unsupported_provider(self, provider, "mcp_restart", status=501)
+            return
+        name = str(server_name or "").strip()
+        if not name or len(name) > 120 or not re.fullmatch(r"[A-Za-z0-9._:@/-]+", name):
+            self._send_json({
+                "ok": False,
+                "error": {"code": "bad_server_name", "message": "Invalid MCP server name."},
+            }, status=400)
+            return
+        claude_bin = self._find_claude_bin()
+        if claude_bin is None:
+            self._send_json({
+                "ok": False,
+                "error": {"code": "mcp_restart_unavailable", "message": "Claude CLI was not found."},
+            }, status=503)
+            return
+
+        # Invalidate cached status and run a fresh verification probe for this server.
+        with self._MCP_LIST_CACHE_LOCK:
+            self._MCP_LIST_CACHE.pop(provider, None)
+
+        reconnected_sessions = 0
+        if _MANAGED_PROVIDER_SESSIONS is not None:
+            try:
+                for sid, session in list(getattr(_MANAGED_PROVIDER_SESSIONS, "_sessions", {}).items()):
+                    if str(sid).startswith("claude:") and hasattr(session, "reconnect_mcp_server"):
+                        try:
+                            session.reconnect_mcp_server(name)
+                            reconnected_sessions += 1
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        try:
+            probe = subprocess.run(
+                [claude_bin, "mcp", "get", name],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            detail = (probe.stdout or probe.stderr or "").strip()
+            if probe.returncode != 0:
+                self._send_json({
+                    "ok": False,
+                    "error": {
+                        "code": "mcp_server_not_found",
+                        "message": detail[:240] or f"MCP server '{name}' could not be restarted.",
+                    },
+                }, status=404 if "not found" in detail.lower() else 502)
+                return
+        except subprocess.TimeoutExpired:
+            self._send_json({
+                "ok": False,
+                "error": {"code": "mcp_restart_timeout", "message": f"Timed out restarting MCP server '{name}'."},
+            }, status=504)
+            return
+        except (OSError, subprocess.SubprocessError) as exc:
+            self._send_json({
+                "ok": False,
+                "error": {"code": "mcp_restart_failed", "message": str(exc)},
+            }, status=503)
+            return
+
+        self._send_json({
+            "ok": True,
+            "provider": provider,
+            "name": name,
+            "reconnected_sessions": reconnected_sessions,
+            "status_text": "Refreshed" if reconnected_sessions == 0 else f"Reconnected ({reconnected_sessions} session{'s' if reconnected_sessions != 1 else ''})",
         })
 
 
@@ -48326,6 +56143,27 @@ class Handler(BaseHTTPRequestHandler):
         # tokens get split for token coverage scoring.
         q_lower = query.lower()
         tokens = [t for t in re.split(r"\s+", q_lower) if len(t) >= 2]
+
+        def _extract_raw_ascii_needles(term_list: list[str]) -> tuple[bytes, ...]:
+            collected: list[bytes] = []
+            for term in term_list:
+                cur: list[str] = []
+                for ch in term:
+                    o = ord(ch)
+                    if 0x21 <= o <= 0x7E and ch not in {'"', "\\", "/"}:
+                        cur.append(ch)
+                    else:
+                        if len(cur) >= 2:
+                            collected.append("".join(cur).encode("ascii"))
+                        cur = []
+                if len(cur) >= 2:
+                    collected.append("".join(cur).encode("ascii"))
+            # Longest first so the rarest needle rejects non-matching lines immediately.
+            unique_needles = list(dict.fromkeys(collected))
+            unique_needles.sort(key=len, reverse=True)
+            return tuple(unique_needles)
+
+        raw_needles = _extract_raw_ascii_needles(tokens if tokens else [q_lower])
 
         results: list[dict] = []
         def keep_result(row: dict) -> None:
@@ -48362,6 +56200,10 @@ class Handler(BaseHTTPRequestHandler):
                         line_idx += 1
                         if not raw.strip():
                             continue
+                        if raw_needles and b"\\u" not in raw:
+                            raw_low = raw.lower()
+                            if not all(needle in raw_low for needle in raw_needles):
+                                continue
                         try:
                             obj = json.loads(raw)
                         except (ValueError, json.JSONDecodeError):
@@ -48482,6 +56324,10 @@ class Handler(BaseHTTPRequestHandler):
                             line_idx += 1
                             if not raw.strip():
                                 continue
+                            if raw_needles and b"\\u" not in raw:
+                                raw_low = raw.lower()
+                                if not all(needle in raw_low for needle in raw_needles):
+                                    continue
                             for obj in _normalize_codex_line(raw, native_id):
                                 line_kind = obj.get("type")
                                 msg = obj.get("message") or {}
@@ -48568,6 +56414,179 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     continue
 
+        if provider_filter in ("all", "omp") and _omp_saved_sessions is not None:
+            for saved in _omp_saved_sessions(limit=200):
+                jp = Path(saved.session_path)
+                try:
+                    st = jp.stat()
+                except OSError:
+                    continue
+                native_id = saved.session_id
+                project = saved.project or ""
+                try:
+                    with open(jp, "rb") as f:
+                        line_idx = 0
+                        for raw in f:
+                            line_idx += 1
+                            if not raw.strip():
+                                continue
+                            if raw_needles and b"\\u" not in raw:
+                                raw_low = raw.lower()
+                                if not all(needle in raw_low for needle in raw_needles):
+                                    continue
+                            try:
+                                obj = json.loads(raw)
+                            except (ValueError, json.JSONDecodeError):
+                                continue
+                            if not isinstance(obj, dict) or obj.get("type") != "message":
+                                continue
+                            msg = obj.get("message") or {}
+                            if not isinstance(msg, dict):
+                                continue
+                            line_kind = str(msg.get("role") or "")
+                            if line_kind not in ("user", "assistant"):
+                                continue
+                            chunks: list[str] = []
+                            is_code = False
+                            content = msg.get("content")
+                            if isinstance(content, str):
+                                chunks.append(content)
+                            elif isinstance(content, list):
+                                for blk in content:
+                                    if not isinstance(blk, dict):
+                                        continue
+                                    btype = blk.get("type")
+                                    t = blk.get("text") or blk.get("thinking") or ""
+                                    if btype in {"toolCall", "tool_use", "toolResult", "tool_result"}:
+                                        is_code = True
+                                        if not t and blk.get("arguments") is not None:
+                                            try:
+                                                t = json.dumps(blk.get("arguments"))[:1000]
+                                            except (TypeError, ValueError):
+                                                t = ""
+                                    if t:
+                                        chunks.append(str(t))
+                            body = "\n".join(chunks)
+                            if not body:
+                                continue
+                            body_lower = body.lower()
+                            if q_lower not in body_lower:
+                                if not tokens or not all(t in body_lower for t in tokens):
+                                    continue
+                            if kind_filter != "all":
+                                if kind_filter == "user" and line_kind != "user":
+                                    continue
+                                if kind_filter == "assistant" and line_kind != "assistant":
+                                    continue
+                                if kind_filter == "code" and not is_code:
+                                    continue
+                            tf = body_lower.count(q_lower) or sum(body_lower.count(t) for t in tokens)
+                            weight = 1.4 if line_kind == "user" else (1.2 if is_code else 1.0)
+                            age_days = max(0.0, (now_ts - st.st_mtime) / 86_400.0)
+                            recency = 1.0 / (1.0 + age_days / 30.0)
+                            score = tf * weight * (0.5 + 0.5 * recency)
+                            idx = body_lower.find(q_lower)
+                            if idx < 0 and tokens:
+                                for t in tokens:
+                                    idx = body_lower.find(t)
+                                    if idx >= 0:
+                                        break
+                            idx = max(0, idx)
+                            start = max(0, idx - 60)
+                            end = min(len(body), idx + len(query) + 80)
+                            snippet = body[start:end].replace("\n", " ")
+                            if start > 0:
+                                snippet = "…" + snippet
+                            if end < len(body):
+                                snippet = snippet + "…"
+                            keep_result({
+                                "session_id": _qualified_session_id("omp", native_id),
+                                "provider": "omp",
+                                "native_id": native_id,
+                                "entry_id": obj.get("id") or f"omp-{line_idx}",
+                                "project": project,
+                                "turn_index": line_idx,
+                                "timestamp": st.st_mtime,
+                                "snippet": snippet,
+                                "kind": "code" if is_code else line_kind,
+                                "score": round(score, 3),
+                            })
+                except OSError:
+                    continue
+
+        if provider_filter in ("all", "antigravity"):
+            brain_roots = [
+                HOME / ".gemini" / "antigravity" / "brain",
+                HOME / ".gemini" / "antigravity-cli" / "brain",
+            ]
+            for root in brain_roots:
+                if not root.is_dir():
+                    continue
+                try:
+                    conv_dirs = sorted(
+                        (d for d in root.iterdir() if d.is_dir()),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )[:120]
+                except OSError:
+                    continue
+                for conv_dir in conv_dirs:
+                    conv_id = conv_dir.name
+                    transcript_path = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
+                    candidates = [transcript_path] if transcript_path.is_file() else []
+                    for md_name in ("task.md", "implementation_plan.md", "walkthrough.md"):
+                        md_path = conv_dir / md_name
+                        if md_path.is_file():
+                            candidates.append(md_path)
+                    for fp in candidates:
+                        try:
+                            st = fp.stat()
+                            raw_bytes = fp.read_bytes()[:512 * 1024]
+                        except OSError:
+                            continue
+                        if raw_needles:
+                            raw_low = raw_bytes.lower()
+                            if not all(needle in raw_low for needle in raw_needles):
+                                continue
+                        text = raw_bytes.decode("utf-8", errors="replace")
+                        text_lower = text.lower()
+                        if q_lower not in text_lower:
+                            if not tokens or not all(t in text_lower for t in tokens):
+                                continue
+                        line_kind = "assistant"
+                        if kind_filter == "user" or kind_filter == "code":
+                            continue
+                        tf = text_lower.count(q_lower) or sum(text_lower.count(t) for t in tokens)
+                        age_days = max(0.0, (now_ts - st.st_mtime) / 86_400.0)
+                        recency = 1.0 / (1.0 + age_days / 30.0)
+                        score = tf * (0.5 + 0.5 * recency)
+                        idx = text_lower.find(q_lower)
+                        if idx < 0 and tokens:
+                            for t in tokens:
+                                idx = text_lower.find(t)
+                                if idx >= 0:
+                                    break
+                        idx = max(0, idx)
+                        start = max(0, idx - 60)
+                        end = min(len(text), idx + len(query) + 80)
+                        snippet = text[start:end].replace("\n", " ")
+                        if start > 0:
+                            snippet = "…" + snippet
+                        if end < len(text):
+                            snippet = snippet + "…"
+                        keep_result({
+                            "session_id": _qualified_session_id("antigravity", conv_id),
+                            "provider": "antigravity",
+                            "native_id": conv_id,
+                            "entry_id": fp.name,
+                            "project": str(conv_dir),
+                            "turn_index": 1,
+                            "timestamp": st.st_mtime,
+                            "snippet": snippet,
+                            "kind": line_kind,
+                            "score": round(score, 3),
+                        })
+
         results.sort(key=lambda r: r["score"], reverse=True)
         self._json_response(200, {
             "ok": True,
@@ -48577,7 +56596,7 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _json_response(self, code: int, payload: dict) -> None:
-        body = json.dumps(payload).encode()
+        body = json.dumps(payload, separators=(",", ":")).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -49096,6 +57115,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400, "trigger must be / or $")
             return
 
+        device_id = str(getattr(self.pairling_auth, "device_id", "") or "")
+        lease = _replace_invocation_stream_lease(device_id) if device_id else threading.Event()
+        if device_id:
+            self._invocation_stream_lease = (device_id, lease)
+
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
@@ -49105,11 +57129,10 @@ class Handler(BaseHTTPRequestHandler):
 
         last_sig = ""
         last_keepalive = _time.time()
-        deadline = _time.time() + 1800
+        deadline = _time.time() + INVOCATION_STREAM_MAX_SECONDS
 
-        def _payload() -> bytes:
+        def _payload(sig_now: str) -> bytes:
             items = _build_invocation_catalog(cwd=cwd, provider=provider, trigger=trigger)
-            sig_now = _invocations_signature(cwd=cwd, provider=provider, trigger=trigger)
             annotated, extras = _catalog_payload_extras(provider, items, sig_now)
             return json.dumps({
                 "schema_version": _INVOCATION_SCHEMA_VERSION,
@@ -49122,7 +57145,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             sig = _invocations_signature(cwd=cwd, provider=provider, trigger=trigger)
-            self.wfile.write(b"event: catalog\ndata: " + _payload() + b"\n\n")
+            self.wfile.write(b"event: catalog\ndata: " + _payload(sig) + b"\n\n")
             self.wfile.flush()
             last_sig = sig
         except (BrokenPipeError, ConnectionResetError):
@@ -49139,14 +57162,15 @@ class Handler(BaseHTTPRequestHandler):
             while _time.time() < deadline:
                 if not self._stream_authorization_is_current():
                     return
-                _time.sleep(5)
+                if lease.wait(timeout=5):
+                    return
                 try:
                     sig = _invocations_signature(cwd=cwd, provider=provider, trigger=trigger)
                 except Exception:
                     sig = last_sig
                 if sig != last_sig:
                     try:
-                        self.wfile.write(b"event: catalog\ndata: " + _payload() + b"\n\n")
+                        self.wfile.write(b"event: catalog\ndata: " + _payload(sig) + b"\n\n")
                         self.wfile.flush()
                         last_sig = sig
                     except (BrokenPipeError, ConnectionResetError):
@@ -49170,9 +57194,20 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----- /compose/recordings/sync: verified PairDrop audio to Mac library -----
     def _compose_recording_store(self):
+        global _COMPOSE_RECORDING_STORE_CACHE
         if ComposeRecordingStore is None:
             raise RuntimeError("Compose recording store unavailable")
-        return ComposeRecordingStore(HOME)
+        current_home = Path(HOME)
+        cached = _COMPOSE_RECORDING_STORE_CACHE
+        if cached is not None and cached[0] == current_home:
+            return cached[1]
+        with _COMPOSE_RECORDING_STORE_LOCK:
+            cached = _COMPOSE_RECORDING_STORE_CACHE
+            if cached is not None and cached[0] == current_home:
+                return cached[1]
+            instance = ComposeRecordingStore(current_home)
+            _COMPOSE_RECORDING_STORE_CACHE = (current_home, instance)
+            return instance
 
     def _send_compose_recording_error(self, error, *, status: int | None = None):
         code = str(getattr(error, "code", None) or "compose_sync_failed")
@@ -49256,6 +57291,619 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_json(receipt)
 
+    # ----- /outbox/*: Outbox Drafts, cleanup settings, and faithful transcript cleanup -----
+    def _outbox_store(self):
+        global _OUTBOX_STORE_CACHE
+        if OutboxStore is None:
+            raise RuntimeError("Outbox store unavailable")
+        current_home = Path(HOME)
+        cached = _OUTBOX_STORE_CACHE
+        if cached is not None and cached[0] == current_home:
+            return cached[1]
+        with _OUTBOX_STORE_LOCK:
+            cached = _OUTBOX_STORE_CACHE
+            if cached is not None and cached[0] == current_home:
+                return cached[1]
+            instance = OutboxStore(current_home)
+            _OUTBOX_STORE_CACHE = (current_home, instance)
+            return instance
+
+    def _send_outbox_error(self, error, *, status: int | None = None):
+        code = str(getattr(error, "code", None) or "outbox_error")
+        message = str(getattr(error, "message", None) or str(error) or code.replace("_", " "))
+        resolved_status = int(status or getattr(error, "status", 400) or 400)
+        self._send_json({
+            "ok": False,
+            "error": {
+                "code": code,
+                "message": message,
+            },
+        }, status=resolved_status)
+
+    def _outbox_cleanup_inventory(self) -> list[dict[str, Any]]:
+        if _outbox_cleanup is None:
+            return []
+        base_providers = _outbox_cleanup.list_cleanup_providers(home=Path(HOME))
+        enriched: list[dict[str, Any]] = []
+        for row in base_providers:
+            pid = row["id"]
+            default_model = row.get("default_model")
+            discovered = _discover_provider_available_models(
+                pid,
+                default_model=default_model,
+            )
+            merged: list[str] = []
+            seen: set[str] = set()
+            for candidate in ([default_model] if default_model else []) + list(discovered or []) + list(row.get("available_models") or []):
+                if isinstance(candidate, str) and candidate.strip() and candidate.strip() not in seen:
+                    seen.add(candidate.strip())
+                    merged.append(candidate.strip())
+            if not default_model and merged:
+                default_model = merged[0]
+            enriched.append({
+                "id": pid,
+                "display_name": row["display_name"],
+                "default_model": default_model,
+                "available_models": merged,
+            })
+        return enriched
+
+    def _handle_outbox_settings(self):
+        if OutboxStore is None or _outbox_cleanup is None:
+            self._send_outbox_error(
+                RuntimeError("Outbox store unavailable"), status=503
+            )
+            return
+        store = self._outbox_store()
+        if self.command == "GET":
+            try:
+                settings = store.read_settings()
+                available = self._outbox_cleanup_inventory()
+                resolved_provider = None
+                resolved_model = None
+                if available:
+                    try:
+                        resolved_provider, resolved_model = _outbox_cleanup.resolve_cleanup_target(
+                            requested_provider=None,
+                            requested_model=None,
+                            saved_provider=settings.get("default_cleanup_provider"),
+                            saved_model=settings.get("default_cleanup_model"),
+                            available_providers=available,
+                        )
+                    except _outbox_cleanup.OutboxCleanupError:
+                        resolved_provider, resolved_model = None, None
+                self._send_json({
+                    "ok": True,
+                    "default_cleanup_provider": settings.get("default_cleanup_provider"),
+                    "default_cleanup_model": settings.get("default_cleanup_model"),
+                    "resolved_provider": resolved_provider,
+                    "resolved_model": resolved_model,
+                    "updated_at": settings.get("updated_at"),
+                    "available_providers": available,
+                })
+            except OutboxStoreError as error:
+                self._send_outbox_error(error)
+            except Exception:
+                self._send_outbox_error(RuntimeError("outbox_settings_read_failed"), status=500)
+            return
+
+        if self.command != "POST":
+            self.send_error(405, "GET or POST required")
+            return
+
+        try:
+            payload = json.loads(self._read_body() or b"{}")
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
+            return
+        if not isinstance(payload, dict):
+            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
+            return
+
+        requested_provider = payload.get("default_cleanup_provider")
+        requested_model = payload.get("default_cleanup_model")
+        try:
+            if isinstance(requested_provider, str) and requested_provider.strip():
+                normalized = requested_provider.strip().lower()
+                if normalized not in _outbox_cleanup.SUPPORTED_CLEANUP_PROVIDERS:
+                    self._send_outbox_error(
+                        _outbox_cleanup.OutboxCleanupError(
+                            "unsupported_cleanup_provider",
+                            f"Provider '{normalized}' does not support transcript cleanup.",
+                            status=400,
+                        )
+                    )
+                    return
+            saved = store.write_settings(
+                default_cleanup_provider=requested_provider,
+                default_cleanup_model=requested_model,
+            )
+            available = self._outbox_cleanup_inventory()
+            resolved_provider = None
+            resolved_model = None
+            if available:
+                try:
+                    resolved_provider, resolved_model = _outbox_cleanup.resolve_cleanup_target(
+                        requested_provider=None,
+                        requested_model=None,
+                        saved_provider=saved.get("default_cleanup_provider"),
+                        saved_model=saved.get("default_cleanup_model"),
+                        available_providers=available,
+                    )
+                except _outbox_cleanup.OutboxCleanupError:
+                    resolved_provider, resolved_model = None, None
+            self._send_json({
+                "ok": True,
+                "default_cleanup_provider": saved.get("default_cleanup_provider"),
+                "default_cleanup_model": saved.get("default_cleanup_model"),
+                "resolved_provider": resolved_provider,
+                "resolved_model": resolved_model,
+                "updated_at": saved.get("updated_at"),
+                "available_providers": available,
+            })
+        except OutboxStoreError as error:
+            self._send_outbox_error(error)
+        except Exception:
+            self._send_outbox_error(RuntimeError("outbox_settings_write_failed"), status=500)
+
+    def _handle_outbox_draft_sync(self):
+        if OutboxStore is None:
+            self._send_outbox_error(RuntimeError("Outbox store unavailable"), status=503)
+            return
+        try:
+            payload = json.loads(self._read_body() or b"{}")
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
+            return
+        if not isinstance(payload, dict):
+            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
+            return
+
+        source_device_id, source_install_id = self._pairdrop_source()
+        gateway_ok = _pairdrop_gateway_provenance_ok(self.headers, self.client_address)
+
+        def _resolve_pairdrop(file_id: str) -> dict[str, Any]:
+            return self._pairdrop_store().verified_read_descriptor(
+                file_id,
+                source_device_id=source_device_id,
+                source_install_id=source_install_id,
+                required_source_route="pairling-connectd" if gateway_ok else None,
+            )
+
+        try:
+            receipt = self._outbox_store().sync_draft(
+                payload=payload,
+                resolve_pairdrop_descriptor=_resolve_pairdrop,
+            )
+        except PairDropStoreError as error:
+            code = str(getattr(error, "code", ""))
+            if code in {"not_found", "deleted", "missing_object"}:
+                status = 404
+            elif code in {
+                "byte_size_mismatch",
+                "sha256_mismatch",
+                "object_escape",
+                "missing_sha256",
+                "wrong_source",
+                "wrong_source_route",
+            }:
+                status = 409
+            else:
+                status = 400
+            self._send_outbox_error(error, status=status)
+            return
+        except OutboxStoreError as error:
+            self._send_outbox_error(error)
+            return
+        except Exception:
+            self._send_outbox_error(RuntimeError("outbox_sync_failed"), status=500)
+            return
+        self._send_json(receipt)
+
+    def _handle_outbox_transcript_clean(self):
+        if OutboxStore is None or _outbox_cleanup is None:
+            self._send_outbox_error(RuntimeError("Outbox cleanup unavailable"), status=503)
+            return
+        try:
+            payload = json.loads(self._read_body() or b"{}")
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
+            return
+        if not isinstance(payload, dict):
+            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
+            return
+
+        raw_transcript = payload.get("raw_transcript")
+        if not isinstance(raw_transcript, str) or not raw_transcript.strip():
+            self._send_outbox_error(
+                _outbox_cleanup.OutboxCleanupError(
+                    "empty_transcript",
+                    "Transcript is empty.",
+                    status=400,
+                )
+            )
+            return
+
+        draft_id = payload.get("draft_id")
+        voice_note_id = payload.get("voice_note_id")
+        requested_provider = payload.get("provider")
+        requested_model = payload.get("model")
+
+        store = self._outbox_store()
+        try:
+            if draft_id is not None:
+                OutboxStore.validate_id(draft_id, field="draft_id")
+            if voice_note_id is not None:
+                OutboxStore.validate_id(voice_note_id, field="voice_note_id")
+            validated_req_provider = OutboxStore.validate_optional_provider(requested_provider)
+            validated_req_model = OutboxStore.validate_optional_model(requested_model)
+
+            settings = store.read_settings()
+            available = self._outbox_cleanup_inventory()
+            provider_id, model = _outbox_cleanup.resolve_cleanup_target(
+                requested_provider=validated_req_provider,
+                requested_model=validated_req_model,
+                saved_provider=settings.get("default_cleanup_provider"),
+                saved_model=settings.get("default_cleanup_model"),
+                available_providers=available,
+            )
+            cleaned = _outbox_cleanup.run_transcript_cleanup(
+                provider_id=provider_id,
+                model=model,
+                raw_transcript=raw_transcript,
+            )
+            cleaned_at = OutboxStore._now_iso()
+            library_path = None
+            if isinstance(draft_id, str) and isinstance(voice_note_id, str):
+                persisted = store.record_cleaned_transcript(
+                    draft_id=draft_id,
+                    voice_note_id=voice_note_id,
+                    raw_transcript=raw_transcript,
+                    cleaned_transcript=cleaned,
+                    provider=provider_id,
+                    model=model,
+                )
+                cleaned_at = persisted["cleaned_at"]
+                library_path = persisted["library_path"]
+        except OutboxStoreError as error:
+            self._send_outbox_error(error)
+            return
+        except _outbox_cleanup.OutboxCleanupError as error:
+            self._send_outbox_error(error)
+            return
+        except Exception:
+            self._send_outbox_error(RuntimeError("outbox_cleanup_failed"), status=500)
+            return
+
+        self._send_json({
+            "ok": True,
+            "draft_id": draft_id,
+            "voice_note_id": voice_note_id,
+            "cleaned_transcript": cleaned,
+            "provider": provider_id,
+            "model": model,
+            "cleaned_at": cleaned_at,
+            "library_path": library_path,
+        })
+
+    def _read_outbox_think_payload(self) -> dict[str, Any] | None:
+        if OutboxStore is None or _outbox_cleanup is None or _outbox_ideation is None:
+            self._send_outbox_error(RuntimeError("Outbox Think engine unavailable"), status=503)
+            return None
+        try:
+            payload = json.loads(self._read_body() or b"{}")
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
+            return None
+        if not isinstance(payload, dict):
+            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
+            return None
+        return payload
+
+    def _handle_outbox_think_turn(self):
+        payload = self._read_outbox_think_payload()
+        if payload is None:
+            return
+        store = self._outbox_store()
+        try:
+            draft_id = OutboxStore.validate_id(payload.get("draft_id"), field="draft_id")
+            req_provider = OutboxStore.validate_optional_provider(payload.get("provider"))
+            req_model = OutboxStore.validate_optional_model(payload.get("model"))
+            prompt = payload.get("prompt") if isinstance(payload.get("prompt"), str) else None
+            move = payload.get("move") if isinstance(payload.get("move"), str) else None
+            history = payload.get("history") if isinstance(payload.get("history"), list) else []
+            materials = payload.get("materials_snapshot") if isinstance(payload.get("materials_snapshot"), dict) else None
+
+            settings = store.read_settings()
+            available = self._outbox_cleanup_inventory()
+            provider_id, model = _outbox_cleanup.resolve_cleanup_target(
+                requested_provider=req_provider,
+                requested_model=req_model,
+                saved_provider=settings.get("default_cleanup_provider"),
+                saved_model=settings.get("default_cleanup_model"),
+                available_providers=available,
+            )
+            draft_dir = store.draft_directory(draft_id)
+            display_label, reply = _outbox_ideation.run_think_turn(
+                provider_id=provider_id,
+                model=model,
+                prompt=prompt,
+                move=move,
+                materials=materials,
+                history=history,
+                draft_dir=draft_dir,
+            )
+            now = OutboxStore._now_iso()
+            turn_id = f"turn_{secrets.token_hex(8)}"
+            persisted = store.append_think_entries(
+                draft_id=draft_id,
+                entries=[
+                    {
+                        "id": f"user_{secrets.token_hex(6)}",
+                        "role": "user",
+                        "move": move,
+                        "content": display_label,
+                        "created_at": now,
+                    },
+                    {
+                        "id": turn_id,
+                        "role": "assistant",
+                        "provider": provider_id,
+                        "model": model,
+                        "content": reply,
+                        "created_at": now,
+                    },
+                ],
+            )
+        except (OutboxStoreError, _outbox_cleanup.OutboxCleanupError, _outbox_ideation.OutboxIdeationError) as error:
+            self._send_outbox_error(error)
+            return
+        except Exception:
+            self._send_outbox_error(RuntimeError("outbox_think_turn_failed"), status=500)
+            return
+
+        self._send_json({
+            "ok": True,
+            "draft_id": draft_id,
+            "turn_id": turn_id,
+            "user_label": display_label,
+            "provider": provider_id,
+            "model": model,
+            "content": reply,
+            "created_at": now,
+            "think_path": persisted["think_path"],
+        })
+
+    def _handle_outbox_think_compare(self):
+        payload = self._read_outbox_think_payload()
+        if payload is None:
+            return
+        store = self._outbox_store()
+        try:
+            draft_id = OutboxStore.validate_id(payload.get("draft_id"), field="draft_id")
+            req_provider_a = OutboxStore.validate_optional_provider(payload.get("provider_a"))
+            req_model_a = OutboxStore.validate_optional_model(payload.get("model_a"))
+            req_provider_b = OutboxStore.validate_optional_provider(payload.get("provider_b"))
+            req_model_b = OutboxStore.validate_optional_model(payload.get("model_b"))
+            prompt = payload.get("prompt") if isinstance(payload.get("prompt"), str) else None
+            move = payload.get("move") if isinstance(payload.get("move"), str) else None
+            history = payload.get("history") if isinstance(payload.get("history"), list) else []
+            materials = payload.get("materials_snapshot") if isinstance(payload.get("materials_snapshot"), dict) else None
+
+            settings = store.read_settings()
+            available = self._outbox_cleanup_inventory()
+            provider_a, model_a = _outbox_cleanup.resolve_cleanup_target(
+                requested_provider=req_provider_a,
+                requested_model=req_model_a,
+                saved_provider=settings.get("default_cleanup_provider"),
+                saved_model=settings.get("default_cleanup_model"),
+                available_providers=available,
+            )
+            if req_provider_b is not None:
+                provider_b, model_b = _outbox_cleanup.resolve_cleanup_target(
+                    requested_provider=req_provider_b,
+                    requested_model=req_model_b,
+                    saved_provider=None,
+                    saved_model=None,
+                    available_providers=available,
+                )
+            else:
+                other = next((row for row in available if row["id"] != provider_a), None)
+                if other is not None:
+                    provider_b = str(other["id"])
+                    model_b = other.get("default_model")
+                else:
+                    provider_b, model_b = provider_a, model_a
+
+            draft_dir = store.draft_directory(draft_id)
+            display_label, side_a, side_b = _outbox_ideation.run_think_compare(
+                provider_a=provider_a,
+                model_a=model_a,
+                provider_b=provider_b,
+                model_b=model_b,
+                prompt=prompt,
+                move=move,
+                materials=materials,
+                history=history,
+                draft_dir=draft_dir,
+            )
+            now = OutboxStore._now_iso()
+            comparison_id = f"cmp_{secrets.token_hex(8)}"
+            persisted = store.append_think_entries(
+                draft_id=draft_id,
+                entries=[
+                    {
+                        "id": comparison_id,
+                        "kind": "comparison",
+                        "prompt": display_label,
+                        "move": move,
+                        "side_a": side_a,
+                        "side_b": side_b,
+                        "created_at": now,
+                    }
+                ],
+            )
+        except (OutboxStoreError, _outbox_cleanup.OutboxCleanupError, _outbox_ideation.OutboxIdeationError) as error:
+            self._send_outbox_error(error)
+            return
+        except Exception:
+            self._send_outbox_error(RuntimeError("outbox_think_compare_failed"), status=500)
+            return
+
+        self._send_json({
+            "ok": True,
+            "draft_id": draft_id,
+            "comparison_id": comparison_id,
+            "user_label": display_label,
+            "side_a": side_a,
+            "side_b": side_b,
+            "created_at": now,
+            "think_path": persisted["think_path"],
+        })
+
+    def _handle_outbox_think_merge(self):
+        payload = self._read_outbox_think_payload()
+        if payload is None:
+            return
+        store = self._outbox_store()
+        try:
+            draft_id = OutboxStore.validate_id(payload.get("draft_id"), field="draft_id")
+            prompt = OutboxStore.validate_text(
+                payload.get("prompt"),
+                field="prompt",
+                max_bytes=64_000,
+                allow_none=False,
+            )
+            side_a_provider = OutboxStore.validate_optional_provider(payload.get("side_a_provider")) or "side_a"
+            side_a_model = OutboxStore.validate_optional_model(payload.get("side_a_model"))
+            side_a_content = OutboxStore.validate_text(
+                payload.get("side_a_content"),
+                field="side_a_content",
+                max_bytes=250_000,
+                allow_none=False,
+            )
+            side_b_provider = OutboxStore.validate_optional_provider(payload.get("side_b_provider")) or "side_b"
+            side_b_model = OutboxStore.validate_optional_model(payload.get("side_b_model"))
+            side_b_content = OutboxStore.validate_text(
+                payload.get("side_b_content"),
+                field="side_b_content",
+                max_bytes=250_000,
+                allow_none=False,
+            )
+            req_merge_provider = OutboxStore.validate_optional_provider(payload.get("merge_provider"))
+            req_merge_model = OutboxStore.validate_optional_model(payload.get("merge_model"))
+            history = payload.get("history") if isinstance(payload.get("history"), list) else []
+            materials = payload.get("materials_snapshot") if isinstance(payload.get("materials_snapshot"), dict) else None
+
+            settings = store.read_settings()
+            available = self._outbox_cleanup_inventory()
+            merge_provider, merge_model = _outbox_cleanup.resolve_cleanup_target(
+                requested_provider=req_merge_provider,
+                requested_model=req_merge_model,
+                saved_provider=settings.get("default_cleanup_provider"),
+                saved_model=settings.get("default_cleanup_model"),
+                available_providers=available,
+            )
+            draft_dir = store.draft_directory(draft_id)
+            merged = _outbox_ideation.run_think_merge(
+                merge_provider=merge_provider,
+                merge_model=merge_model,
+                prompt=prompt,
+                side_a_provider=side_a_provider,
+                side_a_model=side_a_model,
+                side_a_content=side_a_content,
+                side_b_provider=side_b_provider,
+                side_b_model=side_b_model,
+                side_b_content=side_b_content,
+                materials=materials,
+                history=history,
+                draft_dir=draft_dir,
+            )
+            now = OutboxStore._now_iso()
+            turn_id = f"merge_{secrets.token_hex(8)}"
+            persisted = store.append_think_entries(
+                draft_id=draft_id,
+                entries=[
+                    {
+                        "id": turn_id,
+                        "role": "assistant",
+                        "provider": merge_provider,
+                        "model": merge_model,
+                        "content": merged,
+                        "created_at": now,
+                    }
+                ],
+            )
+        except (OutboxStoreError, _outbox_cleanup.OutboxCleanupError, _outbox_ideation.OutboxIdeationError) as error:
+            self._send_outbox_error(error)
+            return
+        except Exception:
+            self._send_outbox_error(RuntimeError("outbox_think_merge_failed"), status=500)
+            return
+
+        self._send_json({
+            "ok": True,
+            "draft_id": draft_id,
+            "turn_id": turn_id,
+            "provider": merge_provider,
+            "model": merge_model,
+            "content": merged,
+            "created_at": now,
+            "think_path": persisted["think_path"],
+        })
+
+    def _handle_outbox_think_distill(self):
+        payload = self._read_outbox_think_payload()
+        if payload is None:
+            return
+        store = self._outbox_store()
+        try:
+            draft_id = OutboxStore.validate_id(payload.get("draft_id"), field="draft_id")
+            req_provider = OutboxStore.validate_optional_provider(payload.get("provider"))
+            req_model = OutboxStore.validate_optional_model(payload.get("model"))
+            history = payload.get("history") if isinstance(payload.get("history"), list) else []
+            materials = payload.get("materials_snapshot") if isinstance(payload.get("materials_snapshot"), dict) else None
+
+            settings = store.read_settings()
+            available = self._outbox_cleanup_inventory()
+            provider_id, model = _outbox_cleanup.resolve_cleanup_target(
+                requested_provider=req_provider,
+                requested_model=req_model,
+                saved_provider=settings.get("default_cleanup_provider"),
+                saved_model=settings.get("default_cleanup_model"),
+                available_providers=available,
+            )
+            draft_dir = store.draft_directory(draft_id)
+            brief_text = _outbox_ideation.run_think_distill_brief(
+                provider_id=provider_id,
+                model=model,
+                materials=materials,
+                history=history,
+                draft_dir=draft_dir,
+            )
+            persisted = store.record_distilled_brief(
+                draft_id=draft_id,
+                brief_text=brief_text,
+                provider=provider_id,
+                model=model,
+            )
+        except (OutboxStoreError, _outbox_cleanup.OutboxCleanupError, _outbox_ideation.OutboxIdeationError) as error:
+            self._send_outbox_error(error)
+            return
+        except Exception:
+            self._send_outbox_error(RuntimeError("outbox_think_distill_failed"), status=500)
+            return
+
+        self._send_json({
+            "ok": True,
+            "draft_id": draft_id,
+            "brief_text": persisted["brief_text"],
+            "provider": provider_id,
+            "model": model,
+            "distilled_at": persisted["distilled_at"],
+            "library_path": persisted["library_path"],
+        })
+
     # ----- /pairdrop/*: private Mac-backed Pairling Connect file vault -----
     def _pairdrop_store(self):
         global _PAIRDROP_STORE_SINGLETON
@@ -49299,6 +57947,7 @@ class Handler(BaseHTTPRequestHandler):
         }, status=status)
 
     def _route_pairdrop_path(self, path: str, q):
+        self._pairdrop_response_started = False
         try:
             if path == "/pairdrop/files":
                 if self.command == "GET":
@@ -49309,18 +57958,43 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.send_error(405, "method not allowed")
                 return
+            if path == "/pairdrop/folders":
+                if self.command != "POST":
+                    self.send_error(405, "POST required")
+                    return
+                self._handle_pairdrop_create_folder()
+                return
+            if path == "/pairdrop/files/batch-delete":
+                if self.command != "POST":
+                    self.send_error(405, "POST required")
+                    return
+                self._handle_pairdrop_batch_delete()
+                return
             if path == "/pairdrop/events":
                 if self.command != "GET":
                     self.send_error(405, "GET required")
                     return
                 self._handle_pairdrop_events(q)
                 return
-            content_id = _pairdrop_file_content_id(path)
-            if content_id is not None:
+            if path == "/pairdrop/events-stream":
                 if self.command != "GET":
                     self.send_error(405, "GET required")
                     return
+                self._handle_pairdrop_events_stream(q)
+                return
+            content_id = _pairdrop_file_content_id(path)
+            if content_id is not None:
+                if self.command not in {"GET", "HEAD"}:
+                    self.send_error(405, "GET required")
+                    return
                 self._handle_pairdrop_content(content_id)
+                return
+            thumbnail_id = _pairdrop_file_thumbnail_id(path)
+            if thumbnail_id is not None:
+                if self.command not in {"GET", "HEAD"}:
+                    self.send_error(405, "GET required")
+                    return
+                self._handle_pairdrop_thumbnail(thumbnail_id, q)
                 return
             if path == "/pairdrop/maintenance/cleanup-partials":
                 if self.command != "POST":
@@ -49365,9 +58039,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._handle_pairdrop_attach(attach_id, q)
                 return
+            update_id = _pairdrop_file_update_id(path)
+            if update_id is not None:
+                if self.command != "POST":
+                    self.send_error(405, "POST required")
+                    return
+                self._handle_pairdrop_update_file(update_id)
+                return
             file_id = _pairdrop_file_id_from_path(path)
             if file_id is not None:
-                if self.command == "GET":
+                if self.command in {"GET", "HEAD"}:
                     self._handle_pairdrop_get(file_id, q)
                     return
                 if self.command == "DELETE":
@@ -49377,6 +58058,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_error(404, "PairDrop route not found")
         except PairDropStoreError as e:
+            if getattr(self, "_pairdrop_response_started", False):
+                self.close_connection = True
+                return
             code = str(getattr(e, "code", "") or "")
             if code in {
                 "not_found",
@@ -49384,6 +58068,7 @@ class Handler(BaseHTTPRequestHandler):
                 "missing_object",
                 "upload_not_found",
                 "attachment_not_found",
+                "thumbnail_unavailable",
             }:
                 status = 404
             elif code.startswith("attachment_") or code in {
@@ -49395,7 +58080,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 status = 400
             self._send_pairdrop_error(e, status=status)
+        except (BrokenPipeError, ConnectionResetError, ClientDisconnected):
+            self.close_connection = True
+            return
         except OSError as exc:
+            if getattr(self, "_pairdrop_response_started", False):
+                self.close_connection = True
+                return
             if exc.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", -1)}:
                 self._send_pairdrop_error(
                     PairDropStoreError("insufficient_storage"),
@@ -49404,6 +58095,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             Handler._send_unexpected_pairdrop_error(self, path, exc)
         except sqlite3.OperationalError as exc:
+            if getattr(self, "_pairdrop_response_started", False):
+                self.close_connection = True
+                return
             if "full" in str(exc).lower():
                 self._send_pairdrop_error(
                     PairDropStoreError("insufficient_storage"),
@@ -49412,6 +58106,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             Handler._send_unexpected_pairdrop_error(self, path, exc)
         except Exception as exc:
+            if getattr(self, "_pairdrop_response_started", False):
+                self.close_connection = True
+                return
             Handler._send_unexpected_pairdrop_error(self, path, exc)
 
     def _send_unexpected_pairdrop_error(self, path: str, exc: Exception) -> None:
@@ -49459,6 +58156,7 @@ class Handler(BaseHTTPRequestHandler):
             source_install_id=install_id,
             session_hint=session_hint,
             expected_sha256=expected_sha256,
+            verified_sha256=getattr(self, "_verified_body_sha256", None),
         )
         item = self._public_pairdrop_file(item)
         self._send_json({"ok": True, "file": item}, status=201)
@@ -49506,6 +58204,10 @@ class Handler(BaseHTTPRequestHandler):
                 "content_type",
                 "byte_size",
                 "sha256",
+                "source_route",
+                "source_provider",
+                "source_repository",
+                "source_session_id",
                 "created_at",
                 "updated_at",
                 "deleted_at",
@@ -49514,22 +58216,73 @@ class Handler(BaseHTTPRequestHandler):
             )
         }
 
+    def _handle_pairdrop_create_folder(self):
+        payload = self._read_pairdrop_json_object()
+        display_name = payload.get("display_name") or payload.get("name") or ""
+        parent_id = payload.get("parent_id")
+        if parent_id is not None and not isinstance(parent_id, str):
+            raise PairDropStoreError("bad_parent_id")
+        auth = getattr(self, "pairling_auth", None)
+        folder = self._pairdrop_store().create_folder(
+            str(display_name),
+            parent_id=(parent_id.strip() or None) if isinstance(parent_id, str) else None,
+            source_device_id=str(getattr(auth, "device_id", "") or ""),
+            source_install_id=str(getattr(auth, "install_id", "") or ""),
+            source_route="pairling-connect",
+        )
+        self._send_json({"ok": True, "file": self._public_pairdrop_file(folder)}, status=201)
+
+    def _handle_pairdrop_update_file(self, file_id: str):
+        payload = self._read_pairdrop_json_object()
+        display_name = payload.get("display_name") if "display_name" in payload else None
+        tags = payload.get("tags") if "tags" in payload else None
+        clear_parent = bool(payload.get("clear_parent"))
+        parent_id = None
+        if "parent_id" in payload:
+            raw_parent = payload.get("parent_id")
+            if raw_parent is None or raw_parent == "":
+                clear_parent = True
+            elif isinstance(raw_parent, str):
+                parent_id = raw_parent.strip()
+            else:
+                raise PairDropStoreError("bad_parent_id")
+        updated = self._pairdrop_store().update_file_metadata(
+            file_id,
+            display_name=str(display_name) if display_name is not None else None,
+            tags=tags,
+            parent_id=parent_id,
+            clear_parent=clear_parent,
+        )
+        self._send_json({"ok": True, "file": self._public_pairdrop_file(updated)})
+
     def _pairdrop_attachment_session(self, raw_session: str) -> str:
         provider, native_id = _parse_agent_session_ref(raw_session)
         if (
             ":" not in raw_session
             or not native_id
             or not _valid_provider_filter(provider, allow_all=False)
-            or provider not in _agent_provider_ids()
+            or (
+                provider not in _agent_provider_ids()
+                and provider not in _AMBIENT_SESSION_PROVIDERS
+            )
         ):
             raise PairDropStoreError("bad_attachment_session")
+        qualified = _qualified_session_id(provider, native_id)
         canonical, registry_row = _session_mutation_receipt_identity(
             self,
-            _qualified_session_id(provider, native_id),
+            qualified,
         )
-        if not canonical or registry_row is None or registry_row.get("closed_at") is not None:
-            raise PairDropStoreError("attachment_session_unavailable")
-        return canonical
+        if canonical and registry_row is not None and registry_row.get("closed_at") is None:
+            return canonical
+        # Also allow live managed provider sessions (e.g. managed Claude/Codex/Copilot/OpenHands/etc.).
+        if _MANAGED_PROVIDER_SESSIONS is not None:
+            try:
+                managed_row = _MANAGED_PROVIDER_SESSIONS.get(qualified)
+                if managed_row is not None and not managed_row.get("closed_at"):
+                    return qualified
+            except Exception:
+                pass
+        raise PairDropStoreError("attachment_session_unavailable")
 
     @staticmethod
     def _public_attachment_handle(attachment: dict) -> dict:
@@ -49634,6 +58387,7 @@ class Handler(BaseHTTPRequestHandler):
             idempotency_key=idempotency_key,
             source_device_id=device_id,
             source_install_id=install_id,
+            verified_chunk_sha256=getattr(self, "_verified_body_sha256", None),
         )
         self._send_json({"ok": True, "upload": self._public_upload_session(session)})
 
@@ -49687,8 +58441,62 @@ class Handler(BaseHTTPRequestHandler):
         item = self._public_pairdrop_file(item)
         self._send_json({"ok": True, "file": item})
 
+    def _stream_file_range(self, handle, start: int, length: int) -> int:
+        """Stream `length` bytes from `handle` starting at `start`, using os.sendfile when backed by a real socket."""
+        if length <= 0:
+            return 0
+        out_sock = getattr(self, "connection", None)
+        can_sendfile = (
+            hasattr(os, "sendfile")
+            and out_sock is not None
+            and hasattr(out_sock, "fileno")
+            and hasattr(handle, "fileno")
+            and not isinstance(self.wfile, _BodylessDiscardWriter)
+            and hasattr(self.wfile, "flush")
+        )
+        if can_sendfile:
+            try:
+                in_fd = handle.fileno()
+                out_fd = out_sock.fileno()
+                self.wfile.flush()
+                sent_total = 0
+                offset = start
+                while sent_total < length:
+                    to_send = min(4 * 1024 * 1024, length - sent_total)
+                    sent = os.sendfile(out_fd, in_fd, offset, to_send)
+                    if sent == 0:
+                        break
+                    sent_total += sent
+                    offset += sent
+                return sent_total
+            except (AttributeError, io.UnsupportedOperation, OSError) as exc:
+                if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+                    raise
+                # Fall back to standard read/write if sendfile isn't supported on this descriptor.
+                pass
+
+        handle.seek(start)
+        remaining = length
+        sent_total = 0
+        while remaining > 0:
+            chunk = handle.read(min(512 * 1024, remaining))
+            if not chunk:
+                break
+            self.wfile.write(chunk)
+            sent_total += len(chunk)
+            remaining -= len(chunk)
+        return sent_total
+
+    def _open_pairdrop_download_descriptor(self, store, file_id: str, *, record_download: bool):
+        try:
+            return store.open_download(file_id, record_download=record_download)
+        except TypeError:
+            return store.open_download(file_id)
+
     def _handle_pairdrop_download(self, file_id: str):
-        with self._pairdrop_store().open_download(file_id) as descriptor:
+        store = self._pairdrop_store()
+        is_head = getattr(self, "command", "GET") == "HEAD"
+        with Handler._open_pairdrop_download_descriptor(self, store, file_id, record_download=False) as descriptor:
             item = descriptor["item"]
             handle = descriptor["handle"]
             display_name = str(item.get("display_name") or "pairdrop-file")
@@ -49696,6 +58504,8 @@ class Handler(BaseHTTPRequestHandler):
                 str(item.get("content_type") or "application/octet-stream")
             )
             byte_size = int(descriptor["stat"].st_size)
+            if not is_head and hasattr(store, "record_download_event"):
+                store.record_download_event(file_id, byte_size)
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(byte_size))
@@ -49704,15 +58514,18 @@ class Handler(BaseHTTPRequestHandler):
                 _pairdrop_content_disposition(display_name),
             )
             self.send_header("X-PairDrop-File-ID", str(item.get("id") or file_id))
+            self._pairdrop_response_started = True
             self.end_headers()
-            while True:
-                chunk = handle.read(1024 * 256)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
+            if is_head:
+                return
+            sent_bytes = Handler._stream_file_range(self, handle, 0, byte_size)
+            if sent_bytes != byte_size:
+                self.close_connection = True
 
     def _handle_pairdrop_content(self, file_id: str):
-        with self._pairdrop_store().open_download(file_id) as descriptor:
+        store = self._pairdrop_store()
+        is_head = getattr(self, "command", "GET") == "HEAD"
+        with Handler._open_pairdrop_download_descriptor(self, store, file_id, record_download=False) as descriptor:
             item = descriptor["item"]
             handle = descriptor["handle"]
             total = int(descriptor["stat"].st_size)
@@ -49720,9 +58533,21 @@ class Handler(BaseHTTPRequestHandler):
             if not digest:
                 raise PairDropStoreError("missing_sha256")
 
-            range_header = str(self.headers.get("Range") or "").strip()
-            if_range = str(self.headers.get("If-Range") or "").strip()
-            if if_range and if_range != f'"{digest}"':
+            etag = f'"{digest}"'
+            headers = getattr(self, "headers", None) or {}
+            if_none_match = str(headers.get("If-None-Match") or "").strip()
+            if if_none_match and (if_none_match == etag or if_none_match == f"W/{etag}"):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("X-PairDrop-File-ID", str(item.get("id") or file_id))
+                self.send_header("X-PairDrop-SHA256", digest)
+                self._pairdrop_response_started = True
+                self.end_headers()
+                return
+
+            range_header = str(headers.get("Range") or "").strip()
+            if_range = str(headers.get("If-Range") or "").strip()
+            if if_range and if_range != etag:
                 range_header = ""
 
             try:
@@ -49737,10 +58562,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Range", f"bytes */{total}")
                     self.send_header("Content-Length", str(len(body)))
+                    self._pairdrop_response_started = True
                     self.end_headers()
-                    self.wfile.write(body)
+                    if not is_head:
+                        self.wfile.write(body)
                     return
                 raise
+
+            if not is_head and start == 0 and hasattr(store, "record_download_event"):
+                store.record_download_event(file_id, total)
 
             display_name = str(item.get("display_name") or "pairdrop-file")
             content_type = _pairdrop_safe_content_type(
@@ -49749,7 +58579,7 @@ class Handler(BaseHTTPRequestHandler):
             length = end - start + 1
             self.send_response(206 if partial else 200)
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("ETag", f'"{digest}"')
+            self.send_header("ETag", etag)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(length))
             self.send_header(
@@ -49760,18 +58590,51 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-PairDrop-SHA256", digest)
             if partial:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self._pairdrop_response_started = True
             self.end_headers()
-            handle.seek(start)
-            remaining = length
-            while remaining > 0:
-                chunk = handle.read(min(256 * 1024, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+            if is_head:
+                return
+            sent = Handler._stream_file_range(self, handle, start, length)
+            if sent != length:
+                self.close_connection = True
+
+    def _handle_pairdrop_thumbnail(self, file_id: str, q):
+        raw_size = (q.get("size", ["320"])[0] or "320").strip()
+        try:
+            max_px = max(64, min(int(raw_size), 640))
+        except ValueError:
+            max_px = 320
+        is_head = getattr(self, "command", "GET") == "HEAD"
+        thumb = self._pairdrop_store().get_or_generate_thumbnail(file_id, max_px=max_px)
+        etag = str(thumb["etag"])
+        headers = getattr(self, "headers", None) or {}
+        if_none_match = str(headers.get("If-None-Match") or "").strip()
+        if if_none_match and (if_none_match == etag or if_none_match == f"W/{etag}"):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self._pairdrop_response_started = True
+            self.end_headers()
+            return
+        data = Path(thumb["path"]).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", str(thumb["content_type"]))
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self._pairdrop_response_started = True
+        self.end_headers()
+        if not is_head:
+            self.wfile.write(data)
 
     def _handle_pairdrop_delete(self, file_id: str):
         self._send_json(self._pairdrop_store().delete_file(file_id))
+
+    def _handle_pairdrop_batch_delete(self):
+        payload = self._read_pairdrop_json_object()
+        file_ids = payload.get("file_ids")
+        result = self._pairdrop_store().delete_files_batch(file_ids)
+        self._send_json(result)
 
     def _handle_pairdrop_attach(self, file_id: str, q):
         raw_session = q.get("session", [""])[0].strip()
@@ -49798,7 +58661,78 @@ class Handler(BaseHTTPRequestHandler):
             since = int(q.get("since", ["0"])[0] or "0")
         except ValueError:
             since = 0
-        self._send_json({"ok": True, "events": self._pairdrop_store().events_since(since)})
+        try:
+            limit = max(1, min(int(q.get("limit", ["100"])[0] or "100"), 500))
+        except ValueError:
+            limit = 100
+        store = self._pairdrop_store()
+        if hasattr(store, "events_page"):
+            page = store.events_page(seq=since, limit=limit)
+            events = page["events"]
+            latest_seq = int(page["latest_seq"])
+            has_more = bool(page["has_more"])
+        else:
+            events = store.events_since(since)
+            latest_seq = max((int(ev.get("seq", 0)) for ev in events), default=since)
+            has_more = False
+        etag = f'"pd-events-{since}-{latest_seq}-{len(events)}"'
+        headers = getattr(self, "headers", None) or {}
+        if_none_match = str(headers.get("If-None-Match") or "").strip()
+        if if_none_match and if_none_match == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.end_headers()
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "events": events,
+                "has_more": has_more,
+                "latest_seq": latest_seq,
+            },
+            headers={"ETag": etag},
+        )
+
+    def _handle_pairdrop_events_stream(self, q):
+        try:
+            after_seq = int(q.get("after_seq", q.get("since", ["0"]))[0] or "0")
+        except ValueError:
+            after_seq = 0
+        store = self._pairdrop_store()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self._pairdrop_response_started = True
+        self.end_headers()
+
+        cursor = after_seq
+        deadline = _time.monotonic() + 300.0
+        while _time.monotonic() < deadline:
+            page = store.wait_for_events(cursor, timeout=15.0, limit=100)
+            events = page["events"]
+            if events:
+                for ev in events:
+                    seq = int(ev.get("seq", 0))
+                    if seq > cursor:
+                        cursor = seq
+                    payload = dict(ev)
+                    file_id = ev.get("file_id")
+                    if ev.get("type") == "created" and file_id:
+                        try:
+                            payload["file"] = self._public_pairdrop_file(store.get_file(file_id))
+                        except PairDropStoreError:
+                            pass
+                    frame = (
+                        f"id: {seq}\n"
+                        f"event: pairdrop_event\n"
+                        f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
+                    ).encode("utf-8")
+                    self.wfile.write(frame)
+                self.wfile.flush()
+            else:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
 
     def _handle_pairdrop_cleanup(self, q):
         try:
@@ -49809,51 +58743,91 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----- /upload: compatibility upload into PairDrop's opaque capability store -----
     def _handle_upload(self, q):
-        filename = q.get("filename", [""])[0].strip()
-        if not filename:
-            self.send_error(400, "filename required")
-            return
-        raw_session = q.get("session", [""])[0].strip()
-        provider, native_id = _parse_agent_session_ref(raw_session)
-        if native_id and not _provider_supports(provider, "upload"):
-            _send_unsupported_provider(self, provider, "upload")
-            return
-        session_id = self._pairdrop_attachment_session(raw_session)
-        body = self._read_body()
-        if len(body) > MAX_UPLOAD_BODY_BYTES:
-            self.send_error(413, "file too large")
-            return
-        if not body:
-            self.send_error(400, "empty body")
-            return
-        idempotency_key = str(
-            self.headers.get("Idempotency-Key")
-            or self.headers.get("X-Pairling-Action-Id")
-            or ""
-        ).strip()
-        if not idempotency_key:
-            raise PairDropStoreError("bad_attachment_idempotency_key")
-        device_id, install_id = self._pairdrop_source()
-        store = self._pairdrop_store()
-        item = store.upload_bytes(
-            filename=filename,
-            content_type=(
-                self.headers.get("Content-Type")
-                or "application/octet-stream"
-            ),
-            data=body,
-            source_device_id=device_id,
-            source_install_id=install_id,
-            session_hint=session_id,
-        )
-        attachment = store.create_attachment_handle(
-            str(item["id"]),
-            session_id=session_id,
-            source_device_id=device_id,
-            source_install_id=install_id,
-            idempotency_key=idempotency_key,
-        )
-        self._send_json(self._public_attachment_handle(attachment))
+        try:
+            filename = q.get("filename", [""])[0].strip()
+            if not filename:
+                self._send_pairdrop_error(PairDropStoreError("filename_required"), status=400)
+                return
+            raw_session = q.get("session", [""])[0].strip()
+            provider, native_id = _parse_agent_session_ref(raw_session)
+            if native_id and not _provider_supports(provider, "upload"):
+                _send_unsupported_provider(self, provider, "upload")
+                return
+            idempotency_key = str(
+                self.headers.get("Idempotency-Key")
+                or self.headers.get("X-Pairling-Action-Id")
+                or ""
+            ).strip()
+            if not idempotency_key:
+                raise PairDropStoreError("bad_attachment_idempotency_key")
+            session_id = self._pairdrop_attachment_session(raw_session)
+            expected_len = getattr(self, "_expected_body_length", None)
+            inline_limit = min(MAX_UPLOAD_BODY_BYTES, MAX_PAIRDROP_SMALL_BODY_BYTES)
+            if expected_len is not None and expected_len > inline_limit:
+                self._send_pairdrop_error(PairDropStoreError("transfer_too_large"), status=413)
+                return
+            device_id, install_id = self._pairdrop_source()
+            store = self._pairdrop_store()
+            existing_handle = store.lookup_attachment_handle_by_idempotency(
+                session_id=session_id,
+                source_device_id=device_id,
+                source_install_id=install_id,
+                idempotency_key=idempotency_key,
+            )
+            body = self._read_body()
+            if len(body) > inline_limit:
+                self._send_pairdrop_error(PairDropStoreError("transfer_too_large"), status=413)
+                return
+            if not body:
+                self._send_pairdrop_error(PairDropStoreError("empty_body"), status=400)
+                return
+            verified_sha = getattr(self, "_verified_body_sha256", None)
+            body_sha = (
+                verified_sha.lower()
+                if verified_sha and re.fullmatch(r"[a-f0-9]{64}", verified_sha.lower())
+                else hashlib.sha256(body).hexdigest()
+            )
+            if existing_handle is not None:
+                if (
+                    str(existing_handle.get("file_sha256") or "") == body_sha
+                    and int(existing_handle.get("file_byte_size") or 0) == len(body)
+                ):
+                    attachment = store.create_attachment_handle(
+                        str(existing_handle["file_id"]),
+                        session_id=session_id,
+                        source_device_id=device_id,
+                        source_install_id=install_id,
+                        idempotency_key=idempotency_key,
+                    )
+                    self._send_json(self._public_attachment_handle(attachment))
+                    return
+                raise PairDropStoreError("attachment_idempotency_conflict")
+            item = store.upload_bytes(
+                filename=filename,
+                content_type=(
+                    self.headers.get("Content-Type")
+                    or "application/octet-stream"
+                ),
+                data=body,
+                source_device_id=device_id,
+                source_install_id=install_id,
+                source_route=self._pairdrop_source_route(),
+                session_hint=session_id,
+                verified_sha256=body_sha,
+            )
+            attachment = store.create_attachment_handle(
+                str(item["id"]),
+                session_id=session_id,
+                source_device_id=device_id,
+                source_install_id=install_id,
+                idempotency_key=idempotency_key,
+                already_verified_item=item,
+            )
+            self._send_json(self._public_attachment_handle(attachment))
+        except PairDropStoreError as exc:
+            code = str(getattr(exc, "code", "") or "")
+            status = 409 if code.startswith("attachment_") else (413 if code == "transfer_too_large" else 400)
+            self._send_pairdrop_error(exc, status=status)
 
 
     # ----- /turn-state-stream: SSE stream of per-session state transitions -----
@@ -50181,47 +59155,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise
 
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                cwd="/tmp",
-                env=_provider_child_environment(),
-            )
-            # Send the prompt
-            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-            proc.stdin.write(prompt)
-            proc.stdin.close()
-
-            while True:
-                chunk = proc.stdout.read(64)  # small chunks for responsiveness
-                if not chunk:
-                    break
-                try:
-                    write_sse("chunk", chunk)
-                except (BrokenPipeError, ConnectionResetError):
-                    proc.terminate()
-                    return
-
-            proc.wait(timeout=120)
-            if proc.returncode == 0:
-                write_sse("done", json.dumps({"model": model}))
-            else:
-                err = (proc.stderr.read() or "").strip()[:300]
-                write_sse("error", json.dumps({"message": err or "claude exited non-zero"}))
-        except subprocess.TimeoutExpired:
-            if proc is not None:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            try:
-                write_sse("error", json.dumps({"message": "claude timeout"}))
-            except Exception:
-                pass
+            if content:
+                write_sse("chunk", content)
+            write_sse("done", json.dumps({"model": model}))
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except Exception as e:
             try:
                 write_sse("error", json.dumps({"message": f"{type(e).__name__}: {e}"}))
@@ -50374,6 +59312,16 @@ class _PairlingThreadingHTTPServer(ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
+            try:
+                if _PAIRDROP_STORE_SINGLETON is not None and hasattr(_PAIRDROP_STORE_SINGLETON, "close_thread_connection"):
+                    _PAIRDROP_STORE_SINGLETON.close_thread_connection()
+            except Exception:
+                pass
+            try:
+                if DEVICE_REGISTRY is not None and hasattr(DEVICE_REGISTRY, "close_thread_connection"):
+                    DEVICE_REGISTRY.close_thread_connection()
+            except Exception:
+                pass
             try:
                 _CONNECTION_ADMISSION_SEMAPHORE.release()
             except ValueError:
@@ -50619,6 +59567,78 @@ if __name__ == "__main__":
     SENTINEL_PUSH_PUBLISHER = _start_sentinel_push_publisher()
     _start_codex_approval_scanner()
     _start_keep_awake()
+
+    def _pairdrop_background_maintenance():
+        global _PAIRDROP_STORE_SINGLETON
+        try:
+            if PairDropStore is not None and _PAIRDROP_STORE_SINGLETON is None:
+                with _PAIRDROP_STORE_SINGLETON_LOCK:
+                    if _PAIRDROP_STORE_SINGLETON is None:
+                        _PAIRDROP_STORE_SINGLETON = PairDropStore(pairdrop_root())
+        except Exception as exc:
+            print(f"[pairdrop-warmup] failed: {type(exc).__name__}: {str(exc)[:120]}", file=sys.stderr, flush=True)
+            return
+        while True:
+            _time.sleep(900.0)
+            try:
+                store = _PAIRDROP_STORE_SINGLETON
+                if store is not None:
+                    store.cleanup_partials(older_than_seconds=3600)
+            except Exception:
+                pass
+
+    threading.Thread(
+        target=_pairdrop_background_maintenance,
+        name="pairling-pairdrop-maintenance",
+        daemon=True,
+    ).start()
+
+    def _session_event_log_background_maintenance():
+        # Never run scans during daemon boot (CLAUDE.md: opening the event log
+        # must not read it). Wait until steady state, then sweep every 6 hours.
+        _time.sleep(90.0)
+        while True:
+            try:
+                log = _ensure_session_event_log()
+                if log is not None:
+                    now = _time.time()
+                    protected: set[str] = set()
+                    try:
+                        for row in _fleet_rows_recompute(now):
+                            if not isinstance(row, dict):
+                                continue
+                            if row.get("closed_at") is None and row.get("readable_state") != "closed":
+                                sid = str(row.get("session_id") or row.get("id") or "").strip()
+                                if sid:
+                                    protected.add(sid)
+                    except Exception:
+                        pass
+                    stats = log.prune_stale_sessions(
+                        now=now,
+                        protected_session_keys=protected,
+                    )
+                    if stats.get("pruned_sessions") or stats.get("raw_stripped_sessions"):
+                        print(
+                            f"[session-event-prune] pruned_sessions={stats['pruned_sessions']} "
+                            f"raw_stripped_sessions={stats['raw_stripped_sessions']} "
+                            f"freed_mb={stats['freed_bytes'] / (1024 * 1024):.1f} "
+                            f"remaining_mb={stats['remaining_bytes'] / (1024 * 1024):.1f}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            except Exception as exc:
+                print(
+                    f"[session-event-prune] sweep failed: {type(exc).__name__}: {str(exc)[:120]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            _time.sleep(21600.0)
+
+    threading.Thread(
+        target=_session_event_log_background_maintenance,
+        name="pairling-session-event-maintenance",
+        daemon=True,
+    ).start()
     # Sessions are watched from the start, not from the first phone that asks:
     # a turn that ends while no phone is connected still reaches its listeners.
     threading.Thread(

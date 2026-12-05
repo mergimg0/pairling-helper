@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import threading
 import time
+import weakref
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -777,6 +778,109 @@ def pair_activation_canonical(
     ).encode("utf-8")
 
 
+_DEVICE_SCHEMA_LOCK = threading.Lock()
+_DEVICE_SCHEMA_BOOTSTRAPPED: set[tuple[str, int]] = set()
+_DEVICE_MUTATION_LOCK = threading.Lock()
+_DEVICE_GLOBAL_MUTATION_GENERATION = 0
+
+
+class _DeviceConnectionProxy:
+    """Lightweight connection wrapper over a thread-local sqlite3.Connection."""
+
+    def __init__(
+        self,
+        registry: DeviceRegistry,
+        raw: sqlite3.Connection,
+        *,
+        immediate: bool = False,
+        ephemeral: bool = False,
+    ) -> None:
+        self._registry = registry
+        self._raw = raw
+        self._ephemeral = ephemeral
+        self._released = False
+        self._enter_depth = 0
+        if not ephemeral and raw.in_transaction:
+            raw.rollback()
+        self._initial_changes = raw.total_changes
+        if immediate:
+            try:
+                raw.execute("BEGIN IMMEDIATE")
+            except BaseException:
+                self._release()
+                raise
+
+    def _release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        if self._ephemeral:
+            try:
+                self._raw.close()
+            except sqlite3.Error:
+                pass
+        else:
+            self._registry._release_thread_connection(self._raw)
+
+    def _finalize_commit(self) -> None:
+        changed = self._raw.total_changes != self._initial_changes
+        if self._raw.in_transaction:
+            self._raw.commit()
+        if changed:
+            self._registry._bump_mutation_generation()
+            self._initial_changes = self._raw.total_changes
+
+    def __enter__(self) -> _DeviceConnectionProxy:
+        self._enter_depth += 1
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self._enter_depth = max(0, self._enter_depth - 1)
+        if exc_type is not None:
+            try:
+                if self._raw.in_transaction:
+                    self._raw.rollback()
+            finally:
+                if self._enter_depth == 0:
+                    self._release()
+            return False
+        if self._enter_depth == 0:
+            try:
+                self._finalize_commit()
+            except BaseException:
+                if self._raw.in_transaction:
+                    try:
+                        self._raw.rollback()
+                    except sqlite3.Error:
+                        pass
+                raise
+            finally:
+                self._release()
+        return False
+
+    def commit(self) -> None:
+        self._finalize_commit()
+
+    def rollback(self) -> None:
+        if self._raw.in_transaction:
+            self._raw.rollback()
+        self._initial_changes = self._raw.total_changes
+
+    def close(self) -> None:
+        if self._released:
+            return
+        try:
+            if self._raw.in_transaction:
+                self._raw.rollback()
+        except sqlite3.Error:
+            pass
+        finally:
+            self._release()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
 class DeviceRegistry:
     def __init__(self, db_path: Path | None = None, audit_path: Path | None = None):
         self.db_path = db_path or devices_db_path()
@@ -784,36 +888,174 @@ class DeviceRegistry:
         self._last_seen_lock = threading.Lock()
         self._last_seen_marks: dict[str, float] = {}
         self._flushed_marks: dict[str, float] = {}
+        self._local = threading.local()
+        self._connections_lock = threading.Lock()
+        self._open_connections: set[sqlite3.Connection] = set()
+        self._local_mutation_generation = 0
+        self._last_disk_signature: tuple[int, ...] | None = None
 
-    @contextmanager
-    def connect(self, *, immediate: bool = False):
+    def _disk_signature(self) -> tuple[int, ...]:
+        parts: list[int] = []
+        for candidate in (self.db_path, Path(f"{self.db_path}-wal")):
+            try:
+                st = os.stat(candidate)
+                parts.extend((int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)))
+            except OSError:
+                parts.extend((0, 0, 0))
+        return tuple(parts)
+
+    def _bump_mutation_generation(self) -> int:
+        global _DEVICE_GLOBAL_MUTATION_GENERATION
+        disk_sig = self._disk_signature()
+        with _DEVICE_MUTATION_LOCK:
+            _DEVICE_GLOBAL_MUTATION_GENERATION += 1
+            self._local_mutation_generation = max(
+                self._local_mutation_generation + 1,
+                _DEVICE_GLOBAL_MUTATION_GENERATION,
+            )
+            self._last_disk_signature = disk_sig
+            return self._local_mutation_generation
+
+    @property
+    def mutation_generation(self) -> int:
+        global _DEVICE_GLOBAL_MUTATION_GENERATION
+        disk_sig = self._disk_signature()
+        with _DEVICE_MUTATION_LOCK:
+            if self._last_disk_signature is None:
+                self._last_disk_signature = disk_sig
+            elif disk_sig != self._last_disk_signature:
+                _DEVICE_GLOBAL_MUTATION_GENERATION += 1
+                self._local_mutation_generation = max(
+                    self._local_mutation_generation + 1,
+                    _DEVICE_GLOBAL_MUTATION_GENERATION,
+                )
+                self._last_disk_signature = disk_sig
+            return max(self._local_mutation_generation, _DEVICE_GLOBAL_MUTATION_GENERATION)
+
+    def registry_revision(self) -> int:
+        return self.mutation_generation
+
+    def _open_configured_connection(self, resolved_path: str) -> tuple[sqlite3.Connection, int]:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.db_path.parent, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
         except OSError:
             pass
+        busy_ms = max(SQLITE_BUSY_TIMEOUT_MS, 1)
         conn = sqlite3.connect(
             str(self.db_path),
-            timeout=max(SQLITE_BUSY_TIMEOUT_MS, 1) / 1000,
+            timeout=busy_ms / 1000,
+            check_same_thread=False,
         )
         try:
             conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={busy_ms}")
             conn.execute("PRAGMA journal_mode=WAL")
-            self._ensure_schema(conn)
-            conn.commit()
-            if immediate:
-                conn.execute("BEGIN IMMEDIATE")
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
+            conn.execute("PRAGMA synchronous=NORMAL")
+            st = os.stat(self.db_path)
+            inode = int(st.st_ino)
+            inode_key = (resolved_path, inode)
+            if inode_key not in _DEVICE_SCHEMA_BOOTSTRAPPED:
+                with _DEVICE_SCHEMA_LOCK:
+                    if inode_key not in _DEVICE_SCHEMA_BOOTSTRAPPED:
+                        self._ensure_schema(conn)
+                        conn.commit()
+                        try:
+                            os.chmod(self.db_path, 0o600)
+                        except OSError:
+                            pass
+                        if len(_DEVICE_SCHEMA_BOOTSTRAPPED) >= 256:
+                            _DEVICE_SCHEMA_BOOTSTRAPPED.clear()
+                        _DEVICE_SCHEMA_BOOTSTRAPPED.add(inode_key)
+            return conn, inode
+        except BaseException:
             conn.close()
+            raise
+
+    def _release_thread_connection(self, raw: sqlite3.Connection) -> None:
+        if getattr(self._local, "conn", None) is raw:
+            self._local.in_use = False
+
+    def close_thread_connection(self) -> None:
+        cached_conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        self._local.conn = None
+        self._local.conn_key = None
+        self._local.in_use = False
+        if cached_conn is not None:
+            with self._connections_lock:
+                self._open_connections.discard(cached_conn)
+            try:
+                cached_conn.close()
+            except sqlite3.Error:
+                pass
+
+    def close_all(self) -> None:
+        self._local.conn = None
+        self._local.conn_key = None
+        self._local.in_use = False
+        with self._connections_lock:
+            conns = list(self._open_connections)
+            self._open_connections.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def __del__(self) -> None:
         try:
-            os.chmod(self.db_path, 0o600)
-        except OSError:
+            self.close_all()
+        except Exception:
             pass
+
+    def connect(self, *, immediate: bool = False) -> _DeviceConnectionProxy:
+        resolved_path = str(self.db_path.resolve(strict=False))
+        try:
+            current_ino: int | None = int(os.stat(self.db_path).st_ino)
+        except OSError:
+            current_ino = None
+
+        cached_conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        cached_key: tuple[str, int] | None = getattr(self._local, "conn_key", None)
+        in_use = bool(getattr(self._local, "in_use", False))
+
+        if in_use:
+            ephemeral_conn, _ = self._open_configured_connection(resolved_path)
+            return _DeviceConnectionProxy(
+                self,
+                ephemeral_conn,
+                immediate=immediate,
+                ephemeral=True,
+            )
+
+        if (
+            cached_conn is not None
+            and cached_key is not None
+            and current_ino is not None
+            and cached_key == (resolved_path, current_ino)
+            and (resolved_path, current_ino) in _DEVICE_SCHEMA_BOOTSTRAPPED
+        ):
+            self._local.in_use = True
+            return _DeviceConnectionProxy(self, cached_conn, immediate=immediate)
+
+        if cached_conn is not None:
+            self._local.conn = None
+            self._local.conn_key = None
+            with self._connections_lock:
+                self._open_connections.discard(cached_conn)
+            try:
+                cached_conn.close()
+            except sqlite3.Error:
+                pass
+
+        fresh_conn, inode = self._open_configured_connection(resolved_path)
+        weakref.finalize(self, lambda c=fresh_conn: c.close())
+        self._local.conn = fresh_conn
+        self._local.conn_key = (resolved_path, inode)
+        self._local.in_use = True
+        with self._connections_lock:
+            self._open_connections.add(fresh_conn)
+        return _DeviceConnectionProxy(self, fresh_conn, immediate=immediate)
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute(
@@ -1868,6 +2110,23 @@ class DeviceRegistry:
             ),
         }
 
+    def authorization_for_notification_control(self, device_id: str) -> dict[str, Any] | None:
+        """Return authorization plus per-device proof secret for signed push controls."""
+        auth = self.authorization_for_device(device_id)
+        if auth is None:
+            return None
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT proof_secret FROM devices WHERE device_id = ?",
+                (auth["device_id"],),
+            ).fetchone()
+        if row is None:
+            return None
+        proof_secret = str(row["proof_secret"] or "")
+        if proof_secret:
+            auth["proof_secret"] = proof_secret
+        return auth
+
     def authenticate(
         self,
         token: str | None,
@@ -2635,7 +2894,10 @@ class DeviceRegistry:
                 """,
                 (utc_epoch(), event, device_id, outcome, path, payload),
             )
-        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+        audit_parent = self.audit_path.parent
+        if not getattr(self, "_audit_parent_ready", False):
+            audit_parent.mkdir(parents=True, exist_ok=True)
+            self._audit_parent_ready = True
         line = json.dumps({
             "ts": utc_epoch(),
             "event": event,
@@ -2643,13 +2905,38 @@ class DeviceRegistry:
             "outcome": outcome,
             "path": path,
             "detail": audit_detail,
-        }, sort_keys=True)
-        with self.audit_path.open("a") as fh:
-            fh.write(line + "\n")
+        }, sort_keys=True, separators=(",", ":"))
+        audit_max_bytes = 10 * 1024 * 1024
         try:
-            os.chmod(self.audit_path, 0o600)
+            current_size = self.audit_path.stat().st_size
+        except FileNotFoundError:
+            current_size = -1
         except OSError:
-            pass
+            current_size = 0
+        if current_size >= audit_max_bytes:
+            backup2 = self.audit_path.with_name(self.audit_path.name + ".2")
+            backup1 = self.audit_path.with_name(self.audit_path.name + ".1")
+            try:
+                if backup1.exists():
+                    os.replace(backup1, backup2)
+                os.replace(self.audit_path, backup1)
+                current_size = -1
+            except OSError:
+                pass
+        created_new = current_size < 0
+        try:
+            with self.audit_path.open("a") as fh:
+                fh.write(line + "\n")
+        except FileNotFoundError:
+            audit_parent.mkdir(parents=True, exist_ok=True)
+            with self.audit_path.open("a") as fh:
+                fh.write(line + "\n")
+            created_new = True
+        if created_new:
+            try:
+                os.chmod(self.audit_path, 0o600)
+            except OSError:
+                pass
 
     def recent_phone_tool_activity(
         self,

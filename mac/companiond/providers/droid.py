@@ -132,7 +132,7 @@ class FactoryDroidProviderAdapter:
             usable=installed and compatible and auth,
             launchable=installed,
             auth_state="configured" if auth else ("missing_cli" if not installed else "missing"),
-            config_state="ready" if compatible else "unavailable",
+            config_state="compatible" if compatible else "unavailable",
             readable_sessions=0,
             live_sessions=0,
             controllable_sessions=0,

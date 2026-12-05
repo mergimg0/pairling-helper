@@ -26,10 +26,33 @@ PROMPT_PRESET_MAX_BYTES = 8 * 1024
 _SLUG_RE = re.compile(r"^[a-z0-9-]{1,64}$")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 _PROCESS_LOCK = threading.RLock()
+_READ_CACHE_LOCK = threading.Lock()
+_READ_CACHE: dict[tuple[str, int, int, int, int, int], dict] = {}
+_READ_CACHE_MAX = 256
+_RENAMEX_INIT_LOCK = threading.Lock()
+_RENAMEX_NP: object = None
+_RENAMEX_INITIALIZED = False
 _RENAME_SWAP = 0x00000002
 _RENAME_EXCL = 0x00000004
 _TRANSACTION_DIR_NAME = ".prompt-preset-transactions"
 _CONFLICT_DIR_NAME = "Pairling Prompt Preset Conflicts"
+
+
+def _get_renamex_np():
+    global _RENAMEX_NP, _RENAMEX_INITIALIZED
+    if _RENAMEX_INITIALIZED:
+        return _RENAMEX_NP
+    with _RENAMEX_INIT_LOCK:
+        if _RENAMEX_INITIALIZED:
+            return _RENAMEX_NP
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, "renamex_np", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+        _RENAMEX_NP = fn
+        _RENAMEX_INITIALIZED = True
+        return _RENAMEX_NP
 
 
 class PromptPresetTooLarge(ValueError):
@@ -101,7 +124,43 @@ def _revision(source: bytes) -> str:
     return hashlib.sha256(source).hexdigest()
 
 
-def _read_path(path: Path, slug: str, *, include_source: bool) -> dict | None:
+def _read_path(
+    path: Path,
+    slug: str,
+    *,
+    include_source: bool,
+    include_instructions: bool = False,
+) -> dict | None:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PromptPresetIOError(f"could not read prompt preset file {path.name}") from exc
+    cache_key = (
+        str(path),
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        int(st.st_ctime_ns),
+    )
+    with _READ_CACHE_LOCK:
+        cached = _READ_CACHE.get(cache_key)
+    if cached is not None:
+        row = {
+            "slug": slug,
+            "name": cached["name"],
+            "description": cached["description"],
+            "mtime": cached["mtime"],
+            "revision": cached["revision"],
+        }
+        if include_source:
+            row["instructions"] = cached["instructions"]
+            row["source"] = cached["source"]
+        elif include_instructions:
+            row["instructions"] = cached["instructions"]
+        return row
     try:
         with path.open("rb") as handle:
             source_bytes = handle.read()
@@ -115,16 +174,78 @@ def _read_path(path: Path, slug: str, *, include_source: bool) -> dict | None:
     except UnicodeDecodeError as exc:
         raise PromptPresetInvalidEncoding(f"prompt preset file {path.name} is not valid UTF-8") from exc
     fields, instructions = _parse_frontmatter(source)
-    row = {
-        "slug": slug,
+    parsed = {
         "name": fields.get("name") or slug,
         "description": fields.get("description") or "",
         "mtime": stat.st_mtime,
         "revision": _revision(source_bytes),
+        "instructions": instructions.strip(),
+        "source": source,
+    }
+    post_key = (
+        str(path),
+        int(stat.st_dev),
+        int(stat.st_ino),
+        int(stat.st_size),
+        int(stat.st_mtime_ns),
+        int(stat.st_ctime_ns),
+    )
+    with _READ_CACHE_LOCK:
+        if len(_READ_CACHE) >= _READ_CACHE_MAX:
+            _READ_CACHE.pop(next(iter(_READ_CACHE)), None)
+        _READ_CACHE[post_key] = parsed
+    row = {
+        "slug": slug,
+        "name": parsed["name"],
+        "description": parsed["description"],
+        "mtime": parsed["mtime"],
+        "revision": parsed["revision"],
     }
     if include_source:
-        row.update({"instructions": instructions.strip(), "source": source})
+        row["instructions"] = parsed["instructions"]
+        row["source"] = parsed["source"]
+    elif include_instructions:
+        row["instructions"] = parsed["instructions"]
     return row
+
+
+def _has_pending_transactions(root: Path) -> bool:
+    directory = root / _TRANSACTION_DIR_NAME
+    if not directory.is_dir():
+        return False
+    try:
+        with os.scandir(directory) as entries:
+            return any(entry.name.endswith(".json") for entry in entries)
+    except OSError:
+        return True
+
+
+@contextlib.contextmanager
+def _store_read_lock(root: Path) -> Iterator[None]:
+    if root.exists() and not root.is_dir():
+        raise PromptPresetIOError("prompt preset store root is not a directory")
+    if _has_pending_transactions(root):
+        with _store_lock(root):
+            yield
+        return
+    try:
+        lock_path = root / ".prompt-presets.lock"
+        if not lock_path.exists():
+            yield
+            return
+        descriptor = os.open(str(lock_path), os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+    except PromptPresetIOError:
+        raise
+    except FileNotFoundError:
+        yield
+    except OSError as exc:
+        raise PromptPresetIOError("could not lock the prompt preset store") from exc
 
 
 @contextlib.contextmanager
@@ -136,7 +257,8 @@ def _store_lock(root: Path) -> Iterator[None]:
             descriptor = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
-                _recover_transactions(root)
+                if _has_pending_transactions(root):
+                    _recover_transactions(root)
                 yield
             finally:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
@@ -165,12 +287,9 @@ def _path_revision(path: Path) -> str | None:
 
 
 def _atomic_swap(first: Path, second: Path) -> None:
-    libc = ctypes.CDLL(None, use_errno=True)
-    renamex_np = getattr(libc, "renamex_np", None)
+    renamex_np = _get_renamex_np()
     if renamex_np is None:
         raise PromptPresetIOError("this Mac does not provide atomic prompt preset swaps")
-    renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-    renamex_np.restype = ctypes.c_int
     result = renamex_np(os.fsencode(first), os.fsencode(second), _RENAME_SWAP)
     if result != 0:
         error_number = ctypes.get_errno()
@@ -182,12 +301,9 @@ def _atomic_swap(first: Path, second: Path) -> None:
 def _atomic_move_exclusive(source: Path, destination: Path) -> None:
     """Move one name without a link/unlink window or target replacement."""
 
-    libc = ctypes.CDLL(None, use_errno=True)
-    renamex_np = getattr(libc, "renamex_np", None)
+    renamex_np = _get_renamex_np()
     if renamex_np is None:
         raise PromptPresetIOError("this Mac does not provide exclusive prompt preset renames")
-    renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-    renamex_np.restype = ctypes.c_int
     result = renamex_np(
         os.fsencode(source),
         os.fsencode(destination),
@@ -402,7 +518,7 @@ def list_prompt_presets(root: Path) -> list[dict]:
     rows: list[dict] = []
     if not root.exists():
         return rows
-    with _store_lock(root):
+    with _store_read_lock(root):
         try:
             paths = sorted(root.glob("*.md"))
         except OSError as exc:
@@ -411,7 +527,7 @@ def list_prompt_presets(root: Path) -> list[dict]:
             slug = path.stem
             if not valid_slug(slug):
                 continue
-            row = _read_path(path, slug, include_source=False)
+            row = _read_path(path, slug, include_source=False, include_instructions=True)
             if row is not None:
                 rows.append(row)
     return rows
@@ -422,7 +538,7 @@ def read_prompt_preset(root: Path, slug: str) -> dict | None:
         return None
     if not root.exists():
         return None
-    with _store_lock(root):
+    with _store_read_lock(root):
         return _read_path(root / f"{slug}.md", slug, include_source=True)
 
 
@@ -506,20 +622,20 @@ def mutate_prompt_preset(
             elif original_path is not None and original_slug is not None and expected_revision is not None:
                 if checkpoint is not None:
                     checkpoint("before_revalidate", original_path)
-                revalidated = _read_path(original_path, original_slug, include_source=True)
-                if revalidated is None:
-                    raise PromptPresetNotFound("This prompt_preset was removed from your Mac. Reload the prompt preset list.")
-                if revalidated["revision"] != expected_revision:
-                    raise PromptPresetConflict(
-                        "This prompt_preset changed on your Mac. Reload it before saving.",
-                        current=revalidated,
-                    )
-                if renaming and target_path.exists():
-                    existing = _read_path(target_path, target_slug, include_source=False)
-                    raise PromptPresetConflict(
-                        "Another prompt_preset already uses this name. Choose another name.",
-                        current=existing,
-                    )
+                    revalidated = _read_path(original_path, original_slug, include_source=True)
+                    if revalidated is None:
+                        raise PromptPresetNotFound("This prompt_preset was removed from your Mac. Reload the prompt preset list.")
+                    if revalidated["revision"] != expected_revision:
+                        raise PromptPresetConflict(
+                            "This prompt_preset changed on your Mac. Reload it before saving.",
+                            current=revalidated,
+                        )
+                    if renaming and target_path.exists():
+                        existing = _read_path(target_path, target_slug, include_source=False)
+                        raise PromptPresetConflict(
+                            "Another prompt_preset already uses this name. Choose another name.",
+                            current=existing,
+                        )
 
                 transaction = {
                     "version": 1,
@@ -653,7 +769,8 @@ def mutate_prompt_preset(
                 swap_started = False
             else:
                 raise ValueError("current prompt_preset mutations require an explicit create or edit mode")
-            _fsync_directory(root)
+            if create_only:
+                _fsync_directory(root)
         except PromptPresetCrashSimulation:
             preserve_transaction = True
             raise
@@ -667,7 +784,16 @@ def mutate_prompt_preset(
                     _remove_transaction_marker(root, marker)
                 temp_path.unlink(missing_ok=True)
 
-        written = _read_path(target_path, target_slug, include_source=False)
+        if not create_only and published is not None:
+            written = {
+                "slug": published["slug"],
+                "name": published["name"],
+                "description": published["description"],
+                "mtime": published["mtime"],
+                "revision": published["revision"],
+            }
+        else:
+            written = _read_path(target_path, target_slug, include_source=False)
         if written is None:
             raise PromptPresetIOError("prompt_preset write could not be verified")
         return {
@@ -701,17 +827,16 @@ def delete_prompt_preset(
 
         if checkpoint is not None:
             checkpoint("before_revalidate", path)
-        revalidated = _read_path(path, slug, include_source=True)
-        if revalidated is None:
-            raise PromptPresetNotFound("This prompt_preset was removed from your Mac. Reload the prompt preset list.")
-        if revalidated["revision"] != expected_revision:
-            raise PromptPresetConflict(
-                "This prompt_preset changed on your Mac. Reload it before deleting.",
-                current=revalidated,
-            )
+            revalidated = _read_path(path, slug, include_source=True)
+            if revalidated is None:
+                raise PromptPresetNotFound("This prompt_preset was removed from your Mac. Reload the prompt preset list.")
+            if revalidated["revision"] != expected_revision:
+                raise PromptPresetConflict(
+                    "This prompt_preset changed on your Mac. Reload it before deleting.",
+                    current=revalidated,
+                )
 
-        tombstone = _write_unique_temp(root, slug, b"")
-        tombstone.unlink()
+        tombstone = root / f".{slug}.{uuid.uuid4().hex}.tmp"
         marker = _write_transaction_marker(root, {
             "version": 1,
             "id": uuid.uuid4().hex,
@@ -763,7 +888,6 @@ def delete_prompt_preset(
             tombstone.unlink()
             _remove_transaction_marker(root, marker)
             marker = None
-            _fsync_directory(root)
             return True
         except PromptPresetCrashSimulation:
             preserve_transaction = True

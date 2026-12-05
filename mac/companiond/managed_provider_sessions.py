@@ -10,6 +10,7 @@ import dataclasses
 import hashlib
 import math
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -664,6 +665,319 @@ def normalize_driver_event(event_value: Any, *, provider: str, binding_id: str,
     }
 
 
+def _managed_attention_normalize_questions(raw_questions: Any) -> list[dict]:
+    if not isinstance(raw_questions, (list, tuple)):
+        return []
+    normalized: list[dict] = []
+    for idx, item in enumerate(raw_questions[:16]):
+        if not isinstance(item, Mapping):
+            continue
+        raw_name = str(
+            item.get("name")
+            or item.get("id")
+            or item.get("topic")
+            or item.get("header")
+            or ""
+        ).strip()
+        name = _bounded_text(raw_name, 128) or f"q{idx}"
+        question_text = _bounded_text(
+            str(
+                item.get("question")
+                or item.get("prompt")
+                or item.get("topic")
+                or item.get("header")
+                or ""
+            ).strip(),
+            2000,
+        )
+        raw_descriptions = item.get("option_descriptions")
+        descriptions = (
+            raw_descriptions if isinstance(raw_descriptions, Mapping) else {}
+        )
+        options: list[dict[str, str]] = []
+        raw_options = item.get("options")
+        if isinstance(raw_options, (list, tuple)):
+            for option in raw_options[:16]:
+                if isinstance(option, Mapping):
+                    value = str(
+                        option.get("value") or option.get("label") or ""
+                    ).strip()
+                    label = str(
+                        option.get("label") or option.get("value") or ""
+                    ).strip()
+                    desc = str(option.get("description") or "").strip()
+                    if desc and label and desc not in label:
+                        label = f"{label}: {desc}"
+                    if value:
+                        options.append({
+                            "value": _bounded_text(value, 512),
+                            "label": _bounded_text(label or value, 1000),
+                        })
+                elif isinstance(option, str) and option.strip():
+                    value = option.strip()
+                    desc = str(descriptions.get(value) or "").strip()
+                    label = f"{value}: {desc}" if desc else value
+                    options.append({
+                        "value": _bounded_text(value, 512),
+                        "label": _bounded_text(label, 1000),
+                    })
+        explicit_kind = str(item.get("kind") or "").strip().lower()
+        is_multi = bool(
+            item.get("multiSelect")
+            or item.get("multi_select")
+            or item.get("multiple")
+            or item.get("is_multi_select")
+            or explicit_kind == "multiple"
+        )
+        if explicit_kind in {"single", "multiple", "text"}:
+            kind = explicit_kind
+        elif not options:
+            kind = "text"
+        elif is_multi:
+            kind = "multiple"
+        else:
+            kind = "single"
+        if not question_text and not options:
+            continue
+        row_out: dict[str, Any] = {
+            "name": name,
+            "question": question_text or name,
+            "kind": kind,
+            "options": options,
+        }
+        if item.get("required") is not None:
+            row_out["required"] = bool(item.get("required"))
+        normalized.append(row_out)
+    return normalized
+
+
+def managed_terminal_attention_from_snapshot(
+    snapshot: Any,
+    *,
+    fallback_changed_at: float | None = None,
+) -> dict | None:
+    """Project pending approval or question operations from a managed snapshot
+    into the shared `terminal_attention` catalog contract."""
+    if snapshot is None:
+        return None
+    if isinstance(snapshot, (str, bytes, bytearray)):
+        try:
+            snapshot = json.loads(snapshot)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(snapshot, Mapping):
+        if isinstance(snapshot.get("status"), Mapping) and (
+            "advertised_operations" not in snapshot
+        ):
+            snapshot = snapshot["status"]
+        elif isinstance(snapshot.get("snapshot"), Mapping) and (
+            "advertised_operations" not in snapshot
+        ):
+            snapshot = snapshot["snapshot"]
+        raw_ops = snapshot.get("advertised_operations") or snapshot.get("operations") or ()
+        raw_values = snapshot.get("values") or ()
+        raw_choices = snapshot.get("choices") or ()
+        raw_observed = snapshot.get("observed_at")
+    else:
+        raw_ops = getattr(snapshot, "advertised_operations", ()) or ()
+        raw_values = getattr(snapshot, "values", ()) or ()
+        raw_choices = getattr(snapshot, "choices", ()) or ()
+        raw_observed = getattr(snapshot, "observed_at", None)
+
+    ops: set[str] = set()
+    if isinstance(raw_ops, (list, tuple, set, frozenset)):
+        for item in raw_ops:
+            if isinstance(item, str) and item:
+                ops.add(item)
+            elif isinstance(item, Mapping):
+                op_id = item.get("operation_id") or item.get("id")
+                if isinstance(op_id, str) and op_id:
+                    ops.add(op_id)
+
+    has_approval = bool(
+        ops & {"session.approval.decide", "sessionApprovalDecide"}
+    )
+    has_question = bool(
+        ops & {"session.question.answer", "sessionQuestionAnswer"}
+    )
+    if not has_approval and not has_question:
+        return None
+
+    def _canonical_op(value: str) -> str:
+        if value == "sessionApprovalDecide":
+            return "session.approval.decide"
+        if value == "sessionQuestionAnswer":
+            return "session.question.answer"
+        return value
+
+    values_map: dict[tuple[str, str], Any] = {}
+    if isinstance(raw_values, (list, tuple)):
+        for item in raw_values:
+            if isinstance(item, Mapping):
+                op_id = _canonical_op(str(item.get("operation_id") or ""))
+                input_id = str(item.get("input_id") or "")
+                val = item.get("value")
+            else:
+                op_id = _canonical_op(str(getattr(item, "operation_id", "") or ""))
+                input_id = str(getattr(item, "input_id", "") or "")
+                val = getattr(item, "value", None)
+            if op_id and input_id:
+                values_map[(op_id, input_id)] = val
+
+    choices_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    if isinstance(raw_choices, (list, tuple)):
+        for group in raw_choices:
+            if isinstance(group, Mapping):
+                op_id = _canonical_op(str(group.get("operation_id") or ""))
+                input_id = str(group.get("input_id") or "")
+                items = group.get("choices") or ()
+            else:
+                op_id = _canonical_op(str(getattr(group, "operation_id", "") or ""))
+                input_id = str(getattr(group, "input_id", "") or "")
+                items = getattr(group, "choices", ()) or ()
+            if not op_id or not input_id or not isinstance(items, (list, tuple)):
+                continue
+            parsed_choices: list[dict[str, Any]] = []
+            for choice in items:
+                if isinstance(choice, Mapping):
+                    parsed_choices.append({
+                        "value": choice.get("value"),
+                        "label": str(choice.get("label") or ""),
+                    })
+                else:
+                    parsed_choices.append({
+                        "value": getattr(choice, "value", None),
+                        "label": str(getattr(choice, "label", "") or ""),
+                    })
+            if parsed_choices:
+                choices_map[(op_id, input_id)] = parsed_choices
+
+    changed_at: float | None = None
+    for candidate in (raw_observed, fallback_changed_at):
+        if candidate is not None and not isinstance(candidate, bool):
+            try:
+                parsed = float(candidate)
+                if math.isfinite(parsed) and parsed > 0:
+                    changed_at = parsed
+                    break
+            except (TypeError, ValueError):
+                continue
+
+    pending_approval_payload: dict[str, Any] | None = None
+    if has_approval:
+        approval_choices = choices_map.get(
+            ("session.approval.decide", "approval_id"), []
+        )
+        approval_id = values_map.get(("session.approval.decide", "approval_id"))
+        if not approval_id and approval_choices:
+            approval_id = approval_choices[0].get("value")
+        approval_label = (
+            approval_choices[0].get("label") if approval_choices else ""
+        )
+        raw_tool = values_map.get(
+            ("session.approval.decide", "approval_tool_name")
+        )
+        tool_name = _bounded_text(str(raw_tool or "").strip() or "Tool", 160)
+        raw_preview = values_map.get(
+            ("session.approval.decide", "approval_preview")
+        )
+        command_preview = (
+            _bounded_text(str(raw_preview).strip(), 512)
+            if isinstance(raw_preview, str) and raw_preview.strip()
+            else None
+        )
+        raw_mode = values_map.get(
+            ("session.approval.decide", "permission_mode")
+        )
+        permission_mode = (
+            _bounded_text(str(raw_mode).strip(), 64)
+            if isinstance(raw_mode, str) and raw_mode.strip()
+            else None
+        )
+        if command_preview:
+            summary = _bounded_text(f"{tool_name}: {command_preview}", 512)
+        elif approval_label:
+            summary = _bounded_text(approval_label, 512)
+        else:
+            summary = _bounded_text(f"Approve {tool_name}", 512)
+        pending_approval_payload = {
+            "request_nonce": str(approval_id or ""),
+            "tool_name": tool_name,
+            "command_preview": command_preview,
+            "summary": summary,
+            "permission_mode": permission_mode,
+            "created_at": changed_at,
+        }
+
+    answer_call_id: str | None = None
+    normalized_questions: list[dict] = []
+    question_prompt: str | None = None
+    if has_question:
+        question_choices = choices_map.get(
+            ("session.question.answer", "question_request_id"), []
+        )
+        raw_q_id = values_map.get(
+            ("session.question.answer", "question_request_id")
+        )
+        if not raw_q_id and question_choices:
+            raw_q_id = question_choices[0].get("value")
+        if raw_q_id:
+            answer_call_id = _bounded_text(str(raw_q_id).strip(), 256) or None
+        raw_q_rows = values_map.get(("session.question.answer", "answers"))
+        if raw_q_rows is None:
+            raw_q_rows = values_map.get(("session.question.answer", "questions"))
+        normalized_questions = _managed_attention_normalize_questions(raw_q_rows)
+        if normalized_questions:
+            question_prompt = _bounded_text(
+                str(normalized_questions[0].get("question") or "").strip(),
+                512,
+            ) or None
+        if not question_prompt and question_choices:
+            question_prompt = _bounded_text(
+                str(question_choices[0].get("label") or "").strip(),
+                512,
+            ) or None
+
+    if has_question and not has_approval:
+        all_text = bool(normalized_questions) and all(
+            q.get("kind") == "text" for q in normalized_questions
+        )
+        attention: dict[str, Any] = {
+            "needs_input": True,
+            "state": "awaiting_text" if all_text else "awaiting_selection",
+            "source": "managed_provider",
+            "changed_at": changed_at,
+            "prompt": question_prompt or "Question",
+            "confidence": "exact",
+            "kind": "question",
+        }
+        if answer_call_id:
+            attention["answer_call_id"] = answer_call_id
+        if normalized_questions:
+            attention["questions"] = normalized_questions
+        return attention
+
+    if pending_approval_payload is not None:
+        attention = {
+            "needs_input": True,
+            "state": "awaiting_approval",
+            "source": "managed_provider",
+            "changed_at": changed_at,
+            "prompt": pending_approval_payload["summary"],
+            "confidence": "exact",
+            "kind": "approval",
+            "pending_approval": pending_approval_payload,
+        }
+        if has_question:
+            if answer_call_id:
+                attention["answer_call_id"] = answer_call_id
+            if normalized_questions:
+                attention["questions"] = normalized_questions
+        return attention
+
+    return None
+
+
 def _derive_state(current_lifecycle: str, current_turn_state: str, event: dict) -> tuple[str, str, str | None]:
     kind = event["kind"]
     payload = event["payload"]
@@ -705,6 +1019,9 @@ class ManagedProviderSessionStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = str(path)
         self._lock = threading.RLock()
+        self._mutation_generation = 0
+        self._protocol_event_condition = threading.Condition()
+        self._protocol_event_wake_seq: dict[str, int] = {}
         with self._connect() as conn:
             conn.executescript(
                 """
@@ -1156,7 +1473,10 @@ class ManagedProviderSessionStore:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             yield conn
+            changes = conn.total_changes
             conn.commit()
+            if changes > 0:
+                self._mutation_generation += 1
         except Exception:
             conn.rollback()
             raise
@@ -1179,10 +1499,39 @@ class ManagedProviderSessionStore:
         )
 
     @staticmethod
-    def _row(row: sqlite3.Row | None) -> dict | None:
+    def _latest_control_snapshot_json(
+        conn: sqlite3.Connection,
+        protocol_session_id: Any,
+        *,
+        now: float | None = None,
+    ) -> str | None:
+        pid = str(protocol_session_id or "").strip()
+        if not pid:
+            return None
+        current_time = time.time() if now is None else float(now)
+        try:
+            snap_row = conn.execute(
+                "SELECT snapshot_json FROM session_control_snapshots "
+                "WHERE protocol_session_id=? AND expires_at>? "
+                "ORDER BY generation DESC, issued_at DESC LIMIT 1",
+                (pid, current_time),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if snap_row is None:
+            return None
+        return snap_row["snapshot_json"]
+
+    @staticmethod
+    def _row(row: sqlite3.Row | None, *, snapshot: Any = None) -> dict | None:
         if row is None:
             return None
         result = dict(row)
+        embedded_snapshot = result.pop("control_snapshot", None)
+        if embedded_snapshot is None:
+            embedded_snapshot = result.pop("snapshot_json", None)
+        if snapshot is None:
+            snapshot = embedded_snapshot
         result["id"] = result["session_id"]
         result["managed"] = True
         result["owner"] = "provider_driver"
@@ -1277,6 +1626,13 @@ class ManagedProviderSessionStore:
         result["state"] = result.get("turn_state")
         result["history_source"] = "managed_provider_events"
         result["normalized_history_location"] = f"sqlite:{result['session_id']}"
+        if snapshot is not None and lifecycle != "closed" and closed_at is None:
+            attention = managed_terminal_attention_from_snapshot(
+                snapshot,
+                fallback_changed_at=result.get("updated_at") or result.get("last_heartbeat"),
+            )
+            if attention is not None:
+                result["terminal_attention"] = attention
         return result
 
     def register(
@@ -1491,7 +1847,12 @@ class ManagedProviderSessionStore:
             row = conn.execute(
                 "SELECT * FROM managed_provider_sessions WHERE session_id=?", (str(session_id),)
             ).fetchone()
-        return self._row(row)
+            snapshot = (
+                self._latest_control_snapshot_json(conn, row["protocol_session_id"])
+                if row is not None and row["closed_at"] is None
+                else None
+            )
+        return self._row(row, snapshot=snapshot)
 
     def get_by_protocol_session_id(
         self,
@@ -1504,7 +1865,12 @@ class ManagedProviderSessionStore:
                 "WHERE protocol_session_id=?",
                 (identity,),
             ).fetchone()
-        return self._row(row)
+            snapshot = (
+                self._latest_control_snapshot_json(conn, row["protocol_session_id"])
+                if row is not None and row["closed_at"] is None
+                else None
+            )
+        return self._row(row, snapshot=snapshot)
 
     def _private_launch_proof(self, session_id: str) -> tuple[dict | None, list[str]]:
         with self._connect() as conn:
@@ -1977,9 +2343,21 @@ class ManagedProviderSessionStore:
             statement += " WHERE " + " AND ".join(where)
         statement += " ORDER BY updated_at DESC LIMIT ?"
         params.append(max(1, min(int(limit), 1000)))
+        now = time.time()
         with self._connect() as conn:
             rows = conn.execute(statement, params).fetchall()
-        return [self._row(row) for row in rows]
+            snapshots = [
+                self._latest_control_snapshot_json(
+                    conn, row["protocol_session_id"], now=now
+                )
+                if row["closed_at"] is None
+                else None
+                for row in rows
+            ]
+        return [
+            self._row(row, snapshot=snap)
+            for row, snap in zip(rows, snapshots, strict=True)
+        ]
 
     def session_truth(self, session_id: str) -> dict | None:
         row = self.get(session_id)
@@ -3980,7 +4358,47 @@ class ManagedProviderSessionStore:
                 "SELECT * FROM session_control_events WHERE event_id=?",
                 (event,),
             ).fetchone()
+        with self._protocol_event_condition:
+            self._protocol_event_wake_seq[session] = (
+                self._protocol_event_wake_seq.get(session, 0) + 1
+            )
+            self._protocol_event_condition.notify_all()
         return self._protocol_persistence_row(row), False
+
+    @property
+    def mutation_generation(self) -> int:
+        return self._mutation_generation
+
+    def _db_files_signature(self) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]:
+        def _sig(p: str) -> tuple[int, int, int] | None:
+            try:
+                st = os.stat(p)
+                return (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+            except OSError:
+                return None
+
+        return (_sig(self.db_path), _sig(f"{self.db_path}-wal"))
+
+    def protocol_event_wake_seq(self, protocol_session_id: str) -> int:
+        key = str(protocol_session_id or "")
+        with self._protocol_event_condition:
+            return self._protocol_event_wake_seq.get(key, 0)
+
+    def wait_for_protocol_event(
+        self,
+        protocol_session_id: str,
+        *,
+        last_wake_seq: int,
+        timeout: float = 2.0,
+    ) -> int:
+        key = str(protocol_session_id or "")
+        wait_seconds = max(0.0, min(float(timeout), 2.0))
+        with self._protocol_event_condition:
+            current = self._protocol_event_wake_seq.get(key, 0)
+            if current <= last_wake_seq and wait_seconds > 0.0:
+                self._protocol_event_condition.wait(timeout=wait_seconds)
+                current = self._protocol_event_wake_seq.get(key, 0)
+            return current
 
     def protocol_events(
         self,
@@ -4176,6 +4594,10 @@ class ManagedProviderSessionManager:
         self._fork_recovery = fork_recovery
         self._drivers: dict[str, Any] = {}
         self._lock = threading.RLock()
+        self._list_rows_cache: dict[
+            tuple[str, bool, int | None, int, bool],
+            tuple[tuple[Any, ...], float, list[dict]],
+        ] = {}
 
     @staticmethod
     def _binding_field(driver: Any, key: str, default: Any = None) -> Any:
@@ -4848,19 +5270,97 @@ class ManagedProviderSessionManager:
 
     def list_rows(self, *, provider: str = "all", live_only: bool = False,
                   active_within_min: int | None = None, limit: int = 500,
-                  poll_live: bool = True) -> list[dict]:
+                  poll_live: bool = True,
+                  max_cache_age_seconds: float | None = None) -> list[dict]:
+        with self._lock:
+            driver_sig = tuple(sorted((k, id(v)) for k, v in self._drivers.items()))
+        ttl = (
+            float(max_cache_age_seconds)
+            if max_cache_age_seconds is not None
+            else (1.0 if (not poll_live or not driver_sig) else 0.0)
+        )
+        cache_key = (
+            str(provider),
+            bool(live_only),
+            active_within_min,
+            int(limit),
+            bool(poll_live),
+        )
+        state_sig = (
+            driver_sig,
+            self.store.mutation_generation,
+            self.store._db_files_signature(),
+        )
+        if ttl > 0.0:
+            now = time.monotonic()
+            with self._lock:
+                cached = self._list_rows_cache.get(cache_key)
+                if cached is not None:
+                    cached_sig, expires_at, cached_rows = cached
+                    if cached_sig == state_sig and expires_at > now:
+                        return [dict(r) for r in cached_rows]
+                    self._list_rows_cache.pop(cache_key, None)
+
         rows = self.store.list(
             provider=provider, live_only=live_only,
             active_within_min=active_within_min, limit=limit,
         )
         if poll_live:
+            polled_any = False
             for row in rows:
                 if row["driver_available"] and row["lifecycle"] in _LIVE_LIFECYCLES:
+                    polled_any = True
                     self.poll(row["id"])
-            rows = self.store.list(
-                provider=provider, live_only=live_only,
-                active_within_min=active_within_min, limit=limit,
+            if polled_any:
+                rows = self.store.list(
+                    provider=provider, live_only=live_only,
+                    active_within_min=active_within_min, limit=limit,
+                )
+        for row in rows:
+            if row.get("closed_at") is not None or row.get("lifecycle") == "closed":
+                continue
+            if not row.get("driver_available"):
+                continue
+            driver = self.driver(row["id"])
+            snapshot_fn = getattr(driver, "snapshot", None) if driver is not None else None
+            if not callable(snapshot_fn):
+                continue
+            try:
+                truth = self.store.session_truth(row["id"])
+                live_snapshot = snapshot_fn(
+                    session_id=row["id"],
+                    session_truth=truth,
+                )
+            except Exception:
+                live_snapshot = None
+            if live_snapshot is None:
+                continue
+            attention = managed_terminal_attention_from_snapshot(
+                live_snapshot,
+                fallback_changed_at=row.get("updated_at") or row.get("last_heartbeat"),
             )
+            if attention is not None:
+                row["terminal_attention"] = attention
+            else:
+                row.pop("terminal_attention", None)
+
+        if ttl > 0.0:
+            with self._lock:
+                post_driver_sig = tuple(
+                    sorted((k, id(v)) for k, v in self._drivers.items())
+                )
+                post_sig = (
+                    post_driver_sig,
+                    self.store.mutation_generation,
+                    self.store._db_files_signature(),
+                )
+                if len(self._list_rows_cache) >= 32:
+                    self._list_rows_cache.clear()
+                self._list_rows_cache[cache_key] = (
+                    post_sig,
+                    time.monotonic() + ttl,
+                    [dict(r) for r in rows],
+                )
         return rows
 
     def _reconcile_row(self, row: dict) -> bool:

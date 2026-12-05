@@ -31,10 +31,18 @@ def llm_route_model_family(model: str) -> str | None:
     return None
 
 
+_CLI_PATH_CACHE: dict[tuple[str, ...], Path] = {}
+
+
 def find_executable(candidates: list[Path | str]) -> Path | None:
+    cache_key = tuple(str(candidate) for candidate in candidates)
+    cached = _CLI_PATH_CACHE.get(cache_key)
+    if cached is not None and cached.exists() and os.access(cached, os.X_OK):
+        return cached
     for candidate in candidates:
         path = Path(candidate)
         if path.exists() and os.access(path, os.X_OK):
+            _CLI_PATH_CACHE[cache_key] = path
             return path
     return None
 
@@ -62,6 +70,51 @@ def run_remote_llm(
     raise LLMRouteError(
         "remote_llm_backend_unavailable",
         "remote prompts cannot be isolated from local agent filesystem access",
+        503,
+    )
+
+
+def run_local_prompt_rewrite(
+    *,
+    model: str,
+    prompt: str,
+    system: str | None = None,
+    timeout_seconds: int = 120,
+) -> str:
+    """Run a prompt-only rewrite in an empty temporary working directory
+    with tools disabled, falling back across installed CLIs when needed.
+    """
+    family = llm_route_model_family(model)
+    if family is None:
+        raise LLMRouteError(
+            "invalid_model",
+            "model must be sonnet|haiku|opus|gpt-5.5|gpt-5.4|gpt-5.4-mini|gpt-5.3-codex",
+            400,
+        )
+    candidates: list[str] = [model]
+    if family == "claude":
+        candidates.append("gpt-5.4-mini")
+    else:
+        candidates.append("haiku")
+    last_error: LLMRouteError | None = None
+    for candidate_model in candidates:
+        try:
+            return run_local_llm(
+                model=candidate_model,
+                prompt=prompt,
+                system=system,
+                timeout_seconds=timeout_seconds,
+            )
+        except LLMRouteError as exc:
+            last_error = exc
+            if exc.code in {"claude_cli_not_found", "codex_cli_not_found"}:
+                continue
+            raise
+    if last_error is not None:
+        raise last_error
+    raise LLMRouteError(
+        "remote_llm_backend_unavailable",
+        "no local agent CLI is installed for prompt completion",
         503,
     )
 

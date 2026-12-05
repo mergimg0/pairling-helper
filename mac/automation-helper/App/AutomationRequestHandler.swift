@@ -1,12 +1,17 @@
 import Foundation
 
 final class AutomationRequestHandler: @unchecked Sendable {
+    private static let defaultTerminalControlCacheTTL: TimeInterval = 15.0
+
     private let validator: RequestValidator
     private let identity: HelperIdentity
     private let permissions: any TerminalPermissionServicing
     private let terminal: any TerminalControlling
     private let probeEvidence: any TerminalProbeEvidenceStoring
     private let now: () -> Date
+    private let terminalControlCacheTTL: TimeInterval
+    private let controlCacheLock = NSLock()
+    private var lastVerifiedTerminalControlAt: Date?
 
     init(
         validator: RequestValidator,
@@ -14,7 +19,8 @@ final class AutomationRequestHandler: @unchecked Sendable {
         permissions: any TerminalPermissionServicing = MacPermissionService(),
         terminal: any TerminalControlling = AppleTerminalAdapter(),
         probeEvidence: any TerminalProbeEvidenceStoring,
-        now: @escaping () -> Date = Date.init
+        now: @escaping () -> Date = Date.init,
+        terminalControlCacheTTL: TimeInterval = AutomationRequestHandler.defaultTerminalControlCacheTTL
     ) {
         self.validator = validator
         self.identity = identity
@@ -22,6 +28,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
         self.terminal = terminal
         self.probeEvidence = probeEvidence
         self.now = now
+        self.terminalControlCacheTTL = terminalControlCacheTTL
     }
 
     func handle(data: Data, peerUID: uid_t) -> AutomationResponse {
@@ -39,10 +46,14 @@ final class AutomationRequestHandler: @unchecked Sendable {
     private func handle(_ request: AutomationRequest) -> AutomationResponse {
         switch request.operation {
         case .status:
+            let readiness = permissions.currentReadiness()
+            if !readiness.terminalControlReady {
+                invalidateTerminalControlCache()
+            }
             return .success(
                 requestID: request.requestID,
                 helper: identity,
-                result: capabilityResult(currentReadiness: permissions.currentReadiness())
+                result: capabilityResult(currentReadiness: readiness)
             )
         case .requestPermissions:
             return requestPermissions(request)
@@ -216,6 +227,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
                 mutationOutcome: .confirmed
             )
         } catch let failure as TerminalSegmentsFailure {
+            invalidateTerminalControlCache()
             // Posting had begun, so some of the input may be in the tab.
             return .failure(
                 requestID: request.requestID,
@@ -295,16 +307,43 @@ final class AutomationRequestHandler: @unchecked Sendable {
     }
 
     private func ensureTerminalControl(_ request: AutomationRequest) -> AutomationResponse? {
+        if hasFreshTerminalControlVerification(at: now()) {
+            return nil
+        }
         let readiness = permissions.currentReadiness()
         guard readiness.terminalControlReady else {
+            invalidateTerminalControlCache()
             return permissionsNeeded(request, readiness: readiness)
         }
         do {
             try terminal.probe()
         } catch {
+            invalidateTerminalControlCache()
             return recordProbeFailure(request, readiness: readiness, mutationOutcome: .failedBeforeMutation)
         }
         return probePersistenceFailureOrNil(request, readiness: readiness)
+    }
+
+    private func hasFreshTerminalControlVerification(at timestamp: Date) -> Bool {
+        guard terminalControlCacheTTL > 0 else { return false }
+        controlCacheLock.lock()
+        let verifiedAt = lastVerifiedTerminalControlAt
+        controlCacheLock.unlock()
+        guard let verifiedAt else { return false }
+        let elapsed = timestamp.timeIntervalSince(verifiedAt)
+        return elapsed >= 0 && elapsed < terminalControlCacheTTL
+    }
+
+    private func recordVerifiedTerminalControl(at timestamp: Date) {
+        controlCacheLock.lock()
+        lastVerifiedTerminalControlAt = timestamp
+        controlCacheLock.unlock()
+    }
+
+    private func invalidateTerminalControlCache() {
+        controlCacheLock.lock()
+        lastVerifiedTerminalControlAt = nil
+        controlCacheLock.unlock()
     }
 
     private func recordProbeSuccess(
@@ -319,6 +358,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
         do {
             try probeEvidence.save(evidence)
         } catch {
+            invalidateTerminalControlCache()
             return .failure(
                 requestID: request.requestID,
                 helper: identity,
@@ -326,6 +366,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
                 result: capabilityResult(currentReadiness: readiness, probe: evidence)
             )
         }
+        recordVerifiedTerminalControl(at: evidence.checkedAt)
         return .success(
             requestID: request.requestID,
             helper: identity,
@@ -338,6 +379,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
         readiness: TerminalPermissionReadiness,
         mutationOutcome: MutationOutcome? = nil
     ) -> AutomationResponse {
+        invalidateTerminalControlCache()
         let evidence = TerminalProbeEvidence(
             state: .probeFailed,
             checkedAt: now(),
@@ -364,8 +406,10 @@ final class AutomationRequestHandler: @unchecked Sendable {
         )
         do {
             try probeEvidence.save(evidence)
+            recordVerifiedTerminalControl(at: evidence.checkedAt)
             return nil
         } catch {
+            invalidateTerminalControlCache()
             return .failure(
                 requestID: request.requestID,
                 helper: identity,
@@ -380,7 +424,8 @@ final class AutomationRequestHandler: @unchecked Sendable {
         _ request: AutomationRequest,
         readiness: TerminalPermissionReadiness
     ) -> AutomationResponse {
-        .failure(
+        invalidateTerminalControlCache()
+        return .failure(
             requestID: request.requestID,
             helper: identity,
             code: .macPermissionsNeeded,
@@ -396,6 +441,9 @@ final class AutomationRequestHandler: @unchecked Sendable {
         result: [String: JSONValue]? = nil
     ) -> AutomationResponse {
         let typedError = error as? AppleTerminalAdapterError
+        if typedError != .unsupportedSpecialKey {
+            invalidateTerminalControlCache()
+        }
         let code: AutomationErrorCode
         let resolvedOutcome: MutationOutcome?
         switch typedError {

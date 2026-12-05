@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -13,10 +14,70 @@ import re
 import secrets
 import shutil
 import stat
+import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
+
+
+_CLONEFILE_INIT_LOCK = threading.Lock()
+_CLONEFILE_FN: Any = None
+_CLONEFILE_INITIALIZED = False
+_CLONEFILE_NOFOLLOW = 0x0001
+_CLONEFILE_MIN_BYTES = 64 * 1024
+
+_FILE_IDENTITY_CACHE_LOCK = threading.Lock()
+_FILE_IDENTITY_CACHE: "OrderedDict[tuple[int, int, int, int], tuple[int, str]]" = OrderedDict()
+_FILE_IDENTITY_CACHE_MAX = 256
+_STAGE_CLEANUP_INTERVAL_SECONDS = 60.0
+
+
+def _get_clonefile():
+    global _CLONEFILE_FN, _CLONEFILE_INITIALIZED
+    if _CLONEFILE_INITIALIZED:
+        return _CLONEFILE_FN
+    with _CLONEFILE_INIT_LOCK:
+        if _CLONEFILE_INITIALIZED:
+            return _CLONEFILE_FN
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fn = getattr(libc, "clonefile", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+                fn.restype = ctypes.c_int
+            _CLONEFILE_FN = fn
+        except Exception:
+            _CLONEFILE_FN = None
+        _CLONEFILE_INITIALIZED = True
+        return _CLONEFILE_FN
+
+
+def _file_identity_cache_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
+
+
+def _cached_file_identity(st: os.stat_result) -> tuple[int, str] | None:
+    if st.st_size <= _CLONEFILE_MIN_BYTES:
+        return None
+    key = _file_identity_cache_key(st)
+    with _FILE_IDENTITY_CACHE_LOCK:
+        entry = _FILE_IDENTITY_CACHE.get(key)
+        if entry is not None:
+            _FILE_IDENTITY_CACHE.move_to_end(key)
+        return entry
+
+
+def _record_file_identity(st: os.stat_result, byte_count: int, digest_hex: str) -> None:
+    if byte_count <= _CLONEFILE_MIN_BYTES:
+        return
+    key = _file_identity_cache_key(st)
+    with _FILE_IDENTITY_CACHE_LOCK:
+        _FILE_IDENTITY_CACHE[key] = (byte_count, digest_hex)
+        _FILE_IDENTITY_CACHE.move_to_end(key)
+        while len(_FILE_IDENTITY_CACHE) > _FILE_IDENTITY_CACHE_MAX:
+            _FILE_IDENTITY_CACHE.popitem(last=False)
 
 
 class ComposeRecordingStoreError(ValueError):
@@ -55,6 +116,9 @@ class ComposeRecordingStore:
         self.root = self.home / "Pairling" / "Compose" / "Recordings"
         self.display_root = "~/Pairling/Compose/Recordings"
         self._now = now or self._now_iso
+        self._last_stage_cleanup_monotonic: float | None = None
+        self._cleanup_lock = threading.Lock()
+        self._root_verified = False
 
     @staticmethod
     def _now_iso() -> str:
@@ -117,10 +181,10 @@ class ComposeRecordingStore:
         metadata_identity["sync_receipt"] = receipt_id
 
         self._ensure_root()
-        with self._sync_lock():
-            self._cleanup_stale_stages()
+        self._cleanup_stale_stages_if_due()
+        with self._item_lock(item_id):
             item_dir = self.root / item_id
-            existing = self._read_existing_item(item_dir)
+            existing, existing_metadata_bytes = self._read_existing_item_with_bytes(item_dir)
             if existing is None:
                 created_at = self._now()
                 stored_metadata = {
@@ -128,18 +192,20 @@ class ComposeRecordingStore:
                     "created_at": created_at,
                     "updated_at": created_at,
                 }
+                stored_metadata_bytes = self._canonical_json(stored_metadata) + b"\n"
                 self._create_item(
                     item_dir=item_dir,
                     audio_name=audio_name,
                     audio=audio,
                     text_payloads=text_payloads,
-                    metadata=stored_metadata,
+                    metadata_bytes=stored_metadata_bytes,
                 )
                 return self._receipt(
                     item_id=item_id,
                     library_path=library_path,
                     audio_name=audio_name,
                     metadata=stored_metadata,
+                    metadata_bytes=stored_metadata_bytes,
                     idempotent=False,
                 )
 
@@ -149,7 +215,14 @@ class ComposeRecordingStore:
                 audio_name=audio_name,
                 audio=audio,
             )
-            files_match = self._text_files_match(item_dir, text_payloads)
+            existing_text_bytes = {
+                name: self._regular_file_bytes(item_dir / name)
+                for name in text_payloads
+            }
+            files_match = all(
+                existing_text_bytes[name] == data
+                for name, data in text_payloads.items()
+            )
             existing_identity = {
                 key: existing.get(key)
                 for key in metadata_identity
@@ -166,11 +239,12 @@ class ComposeRecordingStore:
                     library_path=library_path,
                     audio_name=audio_name,
                     metadata=existing,
+                    metadata_bytes=existing_metadata_bytes,
                     idempotent=True,
                 )
 
             for name, data in text_payloads.items():
-                if self._regular_file_bytes(item_dir / name) != data:
+                if existing_text_bytes[name] != data:
                     self._atomic_write(item_dir, name, data)
             created_at = str(existing.get("created_at") or self._now())
             stored_metadata = {
@@ -178,16 +252,18 @@ class ComposeRecordingStore:
                 "created_at": created_at,
                 "updated_at": self._now(),
             }
+            stored_metadata_bytes = self._canonical_json(stored_metadata) + b"\n"
             self._atomic_write(
                 item_dir,
                 "metadata.json",
-                self._canonical_json(stored_metadata) + b"\n",
+                stored_metadata_bytes,
             )
             return self._receipt(
                 item_id=item_id,
                 library_path=library_path,
                 audio_name=audio_name,
                 metadata=stored_metadata,
+                metadata_bytes=stored_metadata_bytes,
                 idempotent=False,
             )
 
@@ -221,7 +297,7 @@ class ComposeRecordingStore:
             raise ComposeRecordingStoreError("bad_metadata") from error
         if len(encoded) > self.metadata_max_bytes:
             raise ComposeRecordingStoreError("metadata_too_large", status=413)
-        normalized = json.loads(encoded.decode("utf-8"))
+        normalized = dict(value)
         required = {
             "source",
             "created_at",
@@ -328,6 +404,7 @@ class ComposeRecordingStore:
             if len(text.encode("utf-8")) > 512:
                 raise ComposeRecordingStoreError("bad_audio_provenance")
             provenance[key] = text
+        verified_stat_identity = descriptor.get("verified_stat_identity")
         return {
             "file_id": file_id,
             "path": Path(path),
@@ -335,10 +412,13 @@ class ComposeRecordingStore:
             "content_type": content_type,
             "byte_size": byte_size,
             "sha256": sha256,
+            "verified_stat_identity": verified_stat_identity if isinstance(verified_stat_identity, tuple) else None,
             **provenance,
         }
 
     def _ensure_root(self) -> None:
+        if self._root_verified and self.root.is_dir() and not self.root.is_symlink():
+            return
         try:
             home_mode = os.lstat(self.home).st_mode
         except OSError as error:
@@ -365,10 +445,30 @@ class ComposeRecordingStore:
             if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
                 raise ComposeRecordingStoreError("unsafe_compose_library_path", status=409)
             current = candidate
+        self._root_verified = True
 
     @contextmanager
     def _sync_lock(self) -> Iterator[None]:
-        path = self.root / ".sync.lock"
+        with self._lock_file(self.root / ".sync.lock"):
+            yield
+
+    @contextmanager
+    def _item_lock(self, item_id: str) -> Iterator[None]:
+        locks_dir = self.root / ".locks"
+        try:
+            os.mkdir(locks_dir, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as error:
+            raise ComposeRecordingStoreError("compose_library_unavailable", status=503) from error
+        mode = os.lstat(locks_dir).st_mode
+        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+            raise ComposeRecordingStoreError("unsafe_compose_sync_lock", status=409)
+        with self._lock_file(locks_dir / f"{item_id}.lock"):
+            yield
+
+    @contextmanager
+    def _lock_file(self, path: Path) -> Iterator[None]:
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         fd = -1
         try:
@@ -390,11 +490,30 @@ class ComposeRecordingStore:
                 finally:
                     os.close(fd)
 
+    def _cleanup_stale_stages_if_due(self) -> None:
+        now_mono = time.monotonic()
+        with self._cleanup_lock:
+            if (
+                self._last_stage_cleanup_monotonic is not None
+                and now_mono - self._last_stage_cleanup_monotonic
+                < _STAGE_CLEANUP_INTERVAL_SECONDS
+            ):
+                return
+            with self._sync_lock():
+                self._cleanup_stale_stages()
+            self._last_stage_cleanup_monotonic = time.monotonic()
+
     def _read_existing_item(self, item_dir: Path) -> dict[str, Any] | None:
+        existing, _ = self._read_existing_item_with_bytes(item_dir)
+        return existing
+
+    def _read_existing_item_with_bytes(
+        self, item_dir: Path
+    ) -> tuple[dict[str, Any] | None, bytes | None]:
         try:
             mode = os.lstat(item_dir).st_mode
         except FileNotFoundError:
-            return None
+            return None, None
         except OSError as error:
             raise ComposeRecordingStoreError("compose_item_unavailable", status=503) from error
         if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
@@ -408,7 +527,27 @@ class ComposeRecordingStore:
             raise ComposeRecordingStoreError("compose_metadata_corrupt", status=409) from error
         if not isinstance(metadata, dict):
             raise ComposeRecordingStoreError("compose_metadata_corrupt", status=409)
-        return metadata
+        return metadata, metadata_bytes
+
+    def _write_stage_file(self, directory: Path, name: str, data: bytes) -> None:
+        target = directory / name
+        fd = -1
+        try:
+            fd = os.open(
+                target,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+        except OSError as error:
+            raise ComposeRecordingStoreError("compose_sync_failed", status=500) from error
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
     def _create_item(
         self,
@@ -417,19 +556,15 @@ class ComposeRecordingStore:
         audio_name: str,
         audio: dict[str, Any],
         text_payloads: dict[str, bytes],
-        metadata: dict[str, Any],
+        metadata_bytes: bytes,
     ) -> None:
         stage = self.root / f".{item_dir.name}.{secrets.token_hex(8)}.partial"
         try:
             os.mkdir(stage, 0o700)
             self._copy_verified_audio(audio, stage / audio_name)
             for name, data in text_payloads.items():
-                self._atomic_write(stage, name, data)
-            self._atomic_write(
-                stage,
-                "metadata.json",
-                self._canonical_json(metadata) + b"\n",
-            )
+                self._write_stage_file(stage, name, data)
+            self._write_stage_file(stage, "metadata.json", metadata_bytes)
             self._fsync_directory(stage)
             os.rename(stage, item_dir)
             self._fsync_directory(self.root)
@@ -471,6 +606,84 @@ class ComposeRecordingStore:
         if removed:
             self._fsync_directory(self.root)
 
+    def _try_clone_verified_audio(
+        self,
+        audio: dict[str, Any],
+        source_fd: int,
+        source_stat: os.stat_result,
+        destination: Path,
+    ) -> bool:
+        if source_stat.st_size < _CLONEFILE_MIN_BYTES or source_stat.st_size != audio["byte_size"]:
+            return False
+        clonefile_fn = _get_clonefile()
+        if clonefile_fn is None:
+            return False
+        prefix = os.pread(source_fd, 32, 0)
+        if not self._audio_signature_matches(audio["extension"], prefix):
+            raise ComposeRecordingStoreError("unsupported_audio_signature", status=422)
+        if audio.get("verified_stat_identity") == _file_identity_cache_key(source_stat):
+            _record_file_identity(source_stat, audio["byte_size"], audio["sha256"])
+        cached = _cached_file_identity(source_stat)
+        if cached is not None:
+            if cached[0] != audio["byte_size"] or cached[1] != audio["sha256"]:
+                raise ComposeRecordingStoreError("pairdrop_audio_changed", status=409)
+        else:
+            digest = hashlib.sha256()
+            offset = 0
+            while True:
+                chunk = os.pread(source_fd, 1024 * 1024, offset)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                offset += len(chunk)
+            if offset != audio["byte_size"] or digest.hexdigest() != audio["sha256"]:
+                raise ComposeRecordingStoreError("pairdrop_audio_changed", status=409)
+            _record_file_identity(source_stat, offset, audio["sha256"])
+
+        res = clonefile_fn(
+            os.fsencode(audio["path"]),
+            os.fsencode(destination),
+            _CLONEFILE_NOFOLLOW,
+        )
+        if res != 0:
+            err = ctypes.get_errno()
+            if err in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}:
+                raise ComposeRecordingStoreError("compose_storage_full", status=507)
+            return False
+        try:
+            dest_fd = os.open(destination, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                dest_stat = os.fstat(dest_fd)
+                after_source_stat = os.fstat(source_fd)
+                if (
+                    dest_stat.st_size != audio["byte_size"]
+                    or (
+                        source_stat.st_dev,
+                        source_stat.st_ino,
+                        source_stat.st_size,
+                        source_stat.st_mtime_ns,
+                    )
+                    != (
+                        after_source_stat.st_dev,
+                        after_source_stat.st_ino,
+                        after_source_stat.st_size,
+                        after_source_stat.st_mtime_ns,
+                    )
+                ):
+                    destination.unlink(missing_ok=True)
+                    raise ComposeRecordingStoreError("pairdrop_audio_changed", status=409)
+                os.fchmod(dest_fd, 0o600)
+                os.fsync(dest_fd)
+                _record_file_identity(os.fstat(dest_fd), audio["byte_size"], audio["sha256"])
+            finally:
+                os.close(dest_fd)
+        except ComposeRecordingStoreError:
+            raise
+        except OSError:
+            destination.unlink(missing_ok=True)
+            return False
+        return True
+
     def _copy_verified_audio(self, audio: dict[str, Any], destination: Path) -> None:
         source_fd = -1
         destination_fd = -1
@@ -497,6 +710,8 @@ class ComposeRecordingStore:
                 "unsafe_pairdrop_audio_source", status=409
             ) from error
         try:
+            if self._try_clone_verified_audio(audio, source_fd, source_stat, destination):
+                return
             destination_fd = os.open(
                 destination,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -522,6 +737,7 @@ class ComposeRecordingStore:
                         raise OSError(errno.EIO, "short Compose audio write")
                     view = view[written:]
             os.fsync(destination_fd)
+            dest_stat = os.fstat(destination_fd)
         except ComposeRecordingStoreError:
             raise
         except OSError as error:
@@ -535,9 +751,10 @@ class ComposeRecordingStore:
                 os.close(destination_fd)
             if source_fd >= 0:
                 os.close(source_fd)
+        digest_hex = digest.hexdigest()
         if (
             byte_count != audio["byte_size"]
-            or digest.hexdigest() != audio["sha256"]
+            or digest_hex != audio["sha256"]
             or not self._audio_signature_matches(audio["extension"], bytes(prefix))
         ):
             try:
@@ -550,6 +767,7 @@ class ComposeRecordingStore:
                 else "pairdrop_audio_changed"
             )
             raise ComposeRecordingStoreError(code, status=422 if code.startswith("unsupported") else 409)
+        _record_file_identity(dest_stat, byte_count, digest_hex)
 
     def _assert_existing_audio_identity(
         self,
@@ -585,14 +803,23 @@ class ComposeRecordingStore:
         byte_count = 0
         try:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 raise ComposeRecordingStoreError("unsafe_compose_item_file", status=409)
+            cached = _cached_file_identity(st)
+            if cached is not None:
+                return cached
             while True:
                 chunk = os.read(fd, 1024 * 1024)
                 if not chunk:
                     break
                 digest.update(chunk)
                 byte_count += len(chunk)
+            digest_hex = digest.hexdigest()
+            after = os.fstat(fd)
+            if _file_identity_cache_key(st) == _file_identity_cache_key(after):
+                _record_file_identity(after, byte_count, digest_hex)
+            return byte_count, digest_hex
         except ComposeRecordingStoreError:
             raise
         except OSError as error:
@@ -600,7 +827,6 @@ class ComposeRecordingStore:
         finally:
             if fd >= 0:
                 os.close(fd)
-        return byte_count, digest.hexdigest()
 
     def _regular_file_bytes(self, path: Path) -> bytes | None:
         fd = -1
@@ -684,10 +910,15 @@ class ComposeRecordingStore:
         library_path: str,
         audio_name: str,
         metadata: dict[str, Any],
+        metadata_bytes: bytes | None = None,
         idempotent: bool,
     ) -> dict[str, Any]:
-        item_dir = self.root / item_id
-        metadata_size, metadata_sha256 = self._regular_file_identity(item_dir / "metadata.json")
+        if metadata_bytes is not None:
+            metadata_size = len(metadata_bytes)
+            metadata_sha256 = hashlib.sha256(metadata_bytes).hexdigest()
+        else:
+            item_dir = self.root / item_id
+            metadata_size, metadata_sha256 = self._regular_file_identity(item_dir / "metadata.json")
         files = dict(metadata["files"])
         files["metadata.json"] = {
             "byte_size": metadata_size,

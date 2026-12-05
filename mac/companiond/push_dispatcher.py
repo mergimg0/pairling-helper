@@ -14,6 +14,7 @@ import math
 import os
 import stat
 import base64
+import copy
 import email.utils
 import fcntl
 import hashlib
@@ -44,6 +45,14 @@ DEFAULT_PREFERENCES = {
     "live_activity_enabled": False,
     "worker_sentinel_enabled": False,
     "turn_done_enabled": False,
+    "file_changes_enabled": False,
+    "deploy_results_enabled": True,
+    "tool_risk_enabled": True,
+    "token_limit_enabled": True,
+    "hide_lock_screen_details": False,
+    "turn_done_min_seconds": 60,
+    "project_rules": {},
+    "session_rules": {},
     "push_diagnostics_enabled": True,
     "push_snoozed_until": None,
     "quiet_hours": None,
@@ -86,6 +95,7 @@ KIND_CATEGORY = {
     "mac_route_risk": "PAIRLING_MAC_HEALTH",
     "worker_pressure": "PAIRLING_WORKER_SENTINEL",
     "deploy_result": "PAIRLING_TURN_DONE",
+    "file_changed": "PAIRLING_TURN_DONE",
     "remote_join": "PAIRLING_REMOTE_JOIN",
     "push_diagnostic": "PAIRLING_PUSH_DIAGNOSTIC",
 }
@@ -101,6 +111,7 @@ KIND_ALERT = {
     "mac_route_risk": ("Mac route timed out", "The paired Mac route needs attention."),
     "worker_pressure": ("Pairling worker pressure", "Worker or token pressure needs review."),
     "deploy_result": ("Deploy result ready", "A build or deploy result is available."),
+    "file_changed": ("Files updated", "A coding session modified files in your project."),
     "remote_join": ("New device paired remotely", "A device joined your Mac over the internet."),
     "push_diagnostic": ("Pairling push test", "Push delivery is configured for this device."),
 }
@@ -119,6 +130,20 @@ _PUSH_SECRET_LOCKS_GUARD = threading.Lock()
 _PUSH_SECRET_LOCKS: dict[str, threading.RLock] = {}
 _PUSH_REGISTRY_LOCKS_GUARD = threading.Lock()
 _PUSH_REGISTRY_LOCKS: dict[str, threading.RLock] = {}
+_PUSH_JSON_CACHE_GUARD = threading.Lock()
+_PUSH_SECRETS_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+_PUSH_REGISTRY_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+APNS_PROVIDER_JWT_CACHE_SECONDS = 45 * 60
+
+
+def _file_cache_signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
 
 
 def _push_secret_thread_lock(path: Path) -> threading.RLock:
@@ -134,11 +159,22 @@ def _push_registry_thread_lock(path: Path) -> threading.RLock:
 
 
 def _read_push_secrets_unlocked(path: Path) -> dict[str, Any]:
+    cache_key = os.path.abspath(os.fspath(path))
+    sig = _file_cache_signature(path)
+    if sig is not None:
+        with _PUSH_JSON_CACHE_GUARD:
+            cached = _PUSH_SECRETS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return copy.deepcopy(cached[1])
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
+        with _PUSH_JSON_CACHE_GUARD:
+            _PUSH_SECRETS_CACHE.pop(cache_key, None)
         data = {}
     except json.JSONDecodeError as exc:
+        with _PUSH_JSON_CACHE_GUARD:
+            _PUSH_SECRETS_CACHE.pop(cache_key, None)
         raise PushDispatcherError(
             "push_secret_store_corrupt",
             f"push secret store is corrupt: {exc}",
@@ -173,6 +209,11 @@ def _read_push_secrets_unlocked(path: Path) -> dict[str, Any]:
             "push secret store revoked_device_ids field is not an array",
             500,
         )
+    if sig is not None:
+        with _PUSH_JSON_CACHE_GUARD:
+            if len(_PUSH_SECRETS_CACHE) >= 64:
+                _PUSH_SECRETS_CACHE.clear()
+            _PUSH_SECRETS_CACHE[cache_key] = (sig, copy.deepcopy(data))
     return data
 
 
@@ -225,8 +266,13 @@ def mutate_push_secrets(
     lock extends the same boundary to another runtime process during upgrades.
     """
     def operation() -> Any:
+        existed = path.exists()
         payload = _read_push_secrets_unlocked(path)
+        before = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         result = mutator(payload)
+        after = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        if existed and before == after:
+            return result
         tmp = path.with_name(
             f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
         )
@@ -245,6 +291,13 @@ def mutate_push_secrets(
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
             os.chmod(path, 0o600)
+            new_sig = _file_cache_signature(path)
+            if new_sig is not None:
+                cache_key = os.path.abspath(os.fspath(path))
+                with _PUSH_JSON_CACHE_GUARD:
+                    if len(_PUSH_SECRETS_CACHE) >= 64:
+                        _PUSH_SECRETS_CACHE.clear()
+                    _PUSH_SECRETS_CACHE[cache_key] = (new_sig, copy.deepcopy(payload))
             try:
                 parent_fd = os.open(path.parent, os.O_RDONLY)
                 try:
@@ -281,6 +334,9 @@ class LocalAPNSProvider:
         self.config_path = config_path
         self.now_fn = now_fn
         self.run_fn = run_fn
+        self._jwt_lock = threading.Lock()
+        self._jwt_cache: dict[tuple[str, str, str], tuple[float, str]] = {}
+        self._key_cache: dict[str, tuple[tuple[int, int, int], str, Any]] = {}
 
     def status(self) -> dict[str, Any]:
         config = self._config()
@@ -356,6 +412,10 @@ class LocalAPNSProvider:
             priority="10",
             event_id=event_id,
             config=config,
+            collapse_id=(
+                _bounded_optional((pairling_extra or {}).get("collapse_id"), 64)
+                if isinstance(pairling_extra, dict) else None
+            ),
         )
 
     def send_live_activity(
@@ -449,52 +509,44 @@ class LocalAPNSProvider:
         priority: str,
         event_id: str,
         config: dict[str, Any],
+        collapse_id: str | None = None,
     ) -> dict[str, Any]:
-        jwt = self._jwt(config)
+        jwt, jwt_cache_key = self._jwt_with_key(config)
         apns_id = str(uuid.uuid4()).upper()
         host = "api.sandbox.push.apple.com" if config["environment"] in {"development", "sandbox"} else "api.push.apple.com"
-        body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        with tempfile.NamedTemporaryFile("wb", delete=False) as payload_file:
-            payload_file.write(body)
-            payload_file.flush()
-            os.fsync(payload_file.fileno())
-            payload_path = payload_file.name
-        with tempfile.NamedTemporaryFile("w", delete=False) as config_file:
-            config_file.write("\n".join([
-                "silent",
-                "show-error",
-                "http2",
-                "request = \"POST\"",
-                f"url = \"https://{host}/3/device/{token}\"",
-                f"header = \"authorization: bearer {jwt}\"",
-                f"header = \"apns-topic: {topic}\"",
-                f"header = \"apns-push-type: {push_type}\"",
-                f"header = \"apns-priority: {priority}\"",
-                f"header = \"apns-id: {apns_id}\"",
-                f"data-binary = \"@{payload_path}\"",
-                "write-out = \"\\n%{http_code}\"",
-                "connect-timeout = 10",
-                "max-time = 20",
-                "",
-            ]))
-            config_file.flush()
-            os.fsync(config_file.fileno())
-            config_path = config_file.name
-        try:
-            os.chmod(config_path, 0o600)
-            os.chmod(payload_path, 0o600)
-            proc = self.run_fn(
-                ["/usr/bin/curl", "--config", config_path],
-                capture_output=True,
-                text=True,
-                timeout=25,
-            )
-        finally:
-            for path in [config_path, payload_path]:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
+        raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+        escaped_body = raw_json.replace("\\", "\\\\").replace('"', '\\"')
+        curl_lines = [
+            "silent",
+            "show-error",
+            "http2",
+            "request = \"POST\"",
+            f"url = \"https://{host}/3/device/{token}\"",
+            f"header = \"authorization: bearer {jwt}\"",
+            f"header = \"apns-topic: {topic}\"",
+            f"header = \"apns-push-type: {push_type}\"",
+            f"header = \"apns-priority: {priority}\"",
+            f"header = \"apns-id: {apns_id}\"",
+        ]
+        safe_collapse = _bounded_optional(collapse_id, 64)
+        if safe_collapse:
+            escaped_collapse = safe_collapse.replace("\\", "").replace('"', "")
+            curl_lines.append(f"header = \"apns-collapse-id: {escaped_collapse}\"")
+        curl_lines.extend([
+            f"data-binary = \"{escaped_body}\"",
+            "write-out = \"\\n%{http_code}\"",
+            "connect-timeout = 10",
+            "max-time = 20",
+            "",
+        ])
+        curl_config = "\n".join(curl_lines)
+        proc = self.run_fn(
+            ["/usr/bin/curl", "--config", "-"],
+            input=curl_config,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
         response_text, http_status = _split_curl_status(proc.stdout)
         reason = None
         if response_text.strip():
@@ -503,6 +555,9 @@ class LocalAPNSProvider:
                 reason = parsed.get("reason") if isinstance(parsed, dict) else None
             except json.JSONDecodeError:
                 reason = response_text.strip()[:200]
+        if http_status == 403 and reason == "ExpiredProviderToken":
+            with self._jwt_lock:
+                self._jwt_cache.pop(jwt_cache_key, None)
         sent = proc.returncode == 0 and http_status == 200
         return {
             "sent": sent,
@@ -515,15 +570,40 @@ class LocalAPNSProvider:
             "invalid_token": http_status == 410 or reason in {"BadDeviceToken", "DeviceTokenNotForTopic", "Unregistered"},
         }
 
-    def _jwt(self, config: dict[str, Any]) -> str:
+    def _load_apns_key(self, key_path: Path) -> tuple[str, Any]:
+        resolved = os.path.abspath(os.fspath(key_path))
+        sig = _file_cache_signature(key_path)
+        if sig is not None:
+            with self._jwt_lock:
+                cached_key = self._key_cache.get(resolved)
+            if cached_key is not None and cached_key[0] == sig:
+                return cached_key[1], cached_key[2]
+        raw_bytes = key_path.read_bytes()
+        key_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        private_key = serialization.load_pem_private_key(raw_bytes, password=None)
+        if not isinstance(private_key, ec.EllipticCurvePrivateKey) or private_key.curve.name != "secp256r1":
+            raise PushDispatcherError("invalid_apns_key", "APNs auth key must be a P-256 EC private key", 500)
+        if sig is not None:
+            with self._jwt_lock:
+                if len(self._key_cache) >= 16:
+                    self._key_cache.clear()
+                self._key_cache[resolved] = (sig, key_sha256, private_key)
+        return key_sha256, private_key
+
+    def _jwt_with_key(self, config: dict[str, Any]) -> tuple[str, tuple[str, str, str]]:
         if not all([hashes, serialization, ec, utils]):
             raise PushDispatcherError("apns_signing_unavailable", "cryptography is required for APNs signing", 500)
         key_path = Path(config["auth_key_path"])
-        private_key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
-        if not isinstance(private_key, ec.EllipticCurvePrivateKey) or private_key.curve.name != "secp256r1":
-            raise PushDispatcherError("invalid_apns_key", "APNs auth key must be a P-256 EC private key", 500)
+        key_sha256, private_key = self._load_apns_key(key_path)
+        cache_key = (str(config["team_id"]), str(config["key_id"]), key_sha256)
+        now = float(self.now_fn())
+        with self._jwt_lock:
+            cached = self._jwt_cache.get(cache_key)
+        if cached is not None and 0.0 <= now - cached[0] < APNS_PROVIDER_JWT_CACHE_SECONDS:
+            return cached[1], cache_key
+        iat = int(now)
         header = {"alg": "ES256", "kid": config["key_id"]}
-        claims = {"iss": config["team_id"], "iat": int(self.now_fn())}
+        claims = {"iss": config["team_id"], "iat": iat}
         signing_input = ".".join([
             _b64url(json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")),
             _b64url(json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")),
@@ -531,7 +611,16 @@ class LocalAPNSProvider:
         signature = private_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
         r, s = utils.decode_dss_signature(signature)
         raw_signature = r.to_bytes(32, "big") + s.to_bytes(32, "big")
-        return signing_input.decode("ascii") + "." + _b64url(raw_signature)
+        token = signing_input.decode("ascii") + "." + _b64url(raw_signature)
+        with self._jwt_lock:
+            if len(self._jwt_cache) >= 32:
+                self._jwt_cache.clear()
+            self._jwt_cache[cache_key] = (float(iat), token)
+        return token, cache_key
+
+    def _jwt(self, config: dict[str, Any]) -> str:
+        token, _ = self._jwt_with_key(config)
+        return token
 
     def _config(self) -> dict[str, Any]:
         config = self._push_config()
@@ -1777,6 +1866,24 @@ class PairlingPushDispatcher:
             "updated_at": payload.get("updated_at"),
         }
 
+    def history(self, *, device_id: str | None = None, limit: int = 80) -> dict[str, Any]:
+        payload = self._read()
+        outbox = payload.get("delivery_outbox", [])
+        deliveries = payload.get("deliveries", [])
+        events = payload.get("events", [])
+        if device_id:
+            outbox = [item for item in outbox if item.get("device_id") == device_id]
+            deliveries = [item for item in deliveries if item.get("device_id") == device_id]
+            events = [item for item in events if not item.get("device_id") or item.get("device_id") == device_id]
+        bounded = max(1, min(int(limit or 80), 200))
+        return {
+            "ok": True,
+            "deliveries": deliveries[-bounded:],
+            "delivery_outbox": outbox[-bounded:],
+            "events": events[-bounded:],
+            "updated_at": payload.get("updated_at"),
+        }
+
     def drop_device(self, *, device_id: str, reason: str = "revoked") -> dict[str, Any]:
         """Remove a device's push registration and secrets entirely.
 
@@ -1989,6 +2096,13 @@ class PairlingPushDispatcher:
                     device[key] = _quiet_hours(payload[key])
                 elif key == "push_snoozed_until":
                     device[key] = _optional_epoch(payload[key])
+                elif key == "turn_done_min_seconds":
+                    try:
+                        device[key] = max(0, min(3600, int(payload[key])))
+                    except (TypeError, ValueError):
+                        device[key] = DEFAULT_PREFERENCES["turn_done_min_seconds"]
+                elif key in {"project_rules", "session_rules"}:
+                    device[key] = _normalize_scope_rules(payload[key])
                 else:
                     device[key] = bool(payload[key])
 
@@ -2206,9 +2320,20 @@ class PairlingPushDispatcher:
             payload["mac_install_id"] = source_mac_install_id
         kind = str(payload.get("kind") or "push_diagnostic")[:80]
         route = str(payload.get("route") or "pairling://settings/push")[:300]
+        raw_title = str(payload.get("title") or "")[:90] or None
+        raw_body = str(payload.get("body") or "")[:220] or None
+        if (
+            device.get("hide_lock_screen_details")
+            and kind != "push_diagnostic"
+            and not payload.get("authorization_signature")
+            and not payload.get("notification_action_signature")
+        ):
+            default_t, default_b = KIND_ALERT.get(kind, ("Pairling", "Open Pairling for details."))
+            raw_title = default_t[:90]
+            raw_body = default_b[:220]
         context = {
             "audit_event": audit_event,
-            "body": str(payload.get("body") or "")[:220] or None,
+            "body": raw_body,
             "device": dict(device),
             "device_id": device_id,
             "category": (
@@ -2225,7 +2350,7 @@ class PairlingPushDispatcher:
             "provider": provider,
             "route": route,
             "thread_id": str(payload.get("thread_id") or "")[:120] or None,
-            "title": str(payload.get("title") or "")[:90] or None,
+            "title": raw_title,
             "token": None,
             "token_hash": secret.get("apns_token_hash") or device.get("apns_token_hash"),
             "retry_payload_key": retry_payload_key,
@@ -2299,10 +2424,14 @@ class PairlingPushDispatcher:
 
         outcome = "not_configured"
         delivery_extra: dict[str, Any] = {}
-        if not _alert_enabled_for_device(device, kind):
+        event_project = str(payload.get("project") or context["metadata"].get("project") or "").strip()
+        event_session = str(payload.get("session_id") or "").strip()
+        if not _alert_enabled_for_device(device, kind, project=event_project, session_id=event_session):
             outcome = "disabled"
         elif kind != "push_diagnostic" and _future_epoch(device.get("push_snoozed_until"), self.now_fn()):
             outcome = "snoozed"
+        elif kind not in {"push_diagnostic", "action_required"} and _in_quiet_hours(device.get("quiet_hours"), self.now_fn()):
+            outcome = "quiet_hours"
         elif provider["mode"] == "local_apns" and provider["configured"]:
             if not context["token"]:
                 outcome = "missing_token"
@@ -3539,20 +3668,36 @@ class PairlingPushDispatcher:
 
     def _mutate_registry(self, mutator: Callable[[dict[str, Any]], Any]) -> Any:
         def operation() -> Any:
+            existed = self.registry_path.exists()
             data = self._read_registry_unlocked()
+            before = json.dumps(data, sort_keys=True, separators=(",", ":"))
             result = mutator(data)
+            after = json.dumps(data, sort_keys=True, separators=(",", ":"))
+            if existed and before == after:
+                return result
             self._write_registry_unlocked(data)
             return result
 
         return self._with_registry_lock(operation)
 
     def _read_registry_unlocked(self) -> dict[str, Any]:
+        cache_key = os.path.abspath(os.fspath(self.registry_path))
+        sig = _file_cache_signature(self.registry_path)
+        if sig is not None:
+            with _PUSH_JSON_CACHE_GUARD:
+                cached = _PUSH_REGISTRY_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1])
         try:
             raw = self.registry_path.read_text(encoding="utf-8")
             data = json.loads(raw)
         except FileNotFoundError:
+            with _PUSH_JSON_CACHE_GUARD:
+                _PUSH_REGISTRY_CACHE.pop(cache_key, None)
             data = {}
         except json.JSONDecodeError as exc:
+            with _PUSH_JSON_CACHE_GUARD:
+                _PUSH_REGISTRY_CACHE.pop(cache_key, None)
             data = self._recover_registry_json(raw, exc)
         if not isinstance(data, dict):
             raise PushDispatcherError("push_registry_corrupt", "push registry root is not an object", 500)
@@ -3568,6 +3713,11 @@ class PairlingPushDispatcher:
         if repaired:
             data["updated_at"] = self.now_fn()
             self._write_registry_unlocked(data)
+        elif sig is not None and not data.get("quarantined_records"):
+            with _PUSH_JSON_CACHE_GUARD:
+                if len(_PUSH_REGISTRY_CACHE) >= 64:
+                    _PUSH_REGISTRY_CACHE.clear()
+                _PUSH_REGISTRY_CACHE[cache_key] = (sig, copy.deepcopy(data))
         return data
 
     def _quarantine_malformed_registry_records(self, data: dict[str, Any]) -> bool:
@@ -3924,6 +4074,13 @@ class PairlingPushDispatcher:
                 os.fsync(fh.fileno())
             os.replace(tmp, self.registry_path)
             os.chmod(self.registry_path, 0o600)
+            new_sig = _file_cache_signature(self.registry_path)
+            if new_sig is not None and not payload.get("quarantined_records"):
+                cache_key = os.path.abspath(os.fspath(self.registry_path))
+                with _PUSH_JSON_CACHE_GUARD:
+                    if len(_PUSH_REGISTRY_CACHE) >= 64:
+                        _PUSH_REGISTRY_CACHE.clear()
+                    _PUSH_REGISTRY_CACHE[cache_key] = (new_sig, copy.deepcopy(payload))
             try:
                 parent_fd = os.open(self.registry_path.parent, os.O_RDONLY)
                 try:
@@ -4038,15 +4195,95 @@ def _thread_id(kind: str, route: str) -> str:
     return "pairling.push"
 
 
-def _alert_enabled_for_device(device: dict[str, Any], kind: str) -> bool:
+def _normalize_scope_rules(value: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for raw_key, raw_rule in list(value.items())[:128]:
+        key = str(raw_key or "").strip()[:160]
+        if not key or not isinstance(raw_rule, dict):
+            continue
+        muted_raw = raw_rule.get("muted_kinds")
+        muted = sorted({
+            str(item).strip()[:60]
+            for item in (muted_raw if isinstance(muted_raw, list) else [])
+            if str(item).strip()
+        })[:32]
+        out[key] = {
+            "enabled": bool(raw_rule.get("enabled", True)),
+            "muted_kinds": muted,
+        }
+    return out
+
+
+def _in_quiet_hours(quiet_hours: Any, now: float) -> bool:
+    if not isinstance(quiet_hours, dict):
+        return False
+    start_s = str(quiet_hours.get("start") or "").strip()
+    end_s = str(quiet_hours.get("end") or "").strip()
+    if len(start_s) != 5 or len(end_s) != 5 or ":" not in start_s or ":" not in end_s:
+        return False
+    try:
+        sh, sm = (int(p) for p in start_s.split(":", 1))
+        eh, em = (int(p) for p in end_s.split(":", 1))
+    except ValueError:
+        return False
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        return False
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+    if start_min == end_min:
+        return False
+    lt = time.localtime(now)
+    cur_min = lt.tm_hour * 60 + lt.tm_min
+    if start_min < end_min:
+        return start_min <= cur_min < end_min
+    return cur_min >= start_min or cur_min < end_min
+
+
+def _alert_enabled_for_device(
+    device: dict[str, Any],
+    kind: str,
+    *,
+    project: str = "",
+    session_id: str = "",
+) -> bool:
     if not device.get("standard_push_enabled"):
         return False
     if kind == "push_diagnostic":
         return bool(device.get("push_diagnostics_enabled"))
-    if kind in {"turn_done", "turn_result", "deploy_result"}:
-        return bool(device.get("turn_done_enabled"))
-    if kind in {"worker_sentinel", "worker_pressure"}:
-        return bool(device.get("worker_sentinel_enabled"))
+    if kind in {"turn_done", "turn_result"}:
+        if not device.get("turn_done_enabled"):
+            return False
+    elif kind == "deploy_result":
+        if not device.get("deploy_results_enabled", True):
+            return False
+    elif kind == "file_changed":
+        if not device.get("file_changes_enabled", False):
+            return False
+    elif kind == "tool_risk":
+        if not device.get("tool_risk_enabled", True):
+            return False
+    elif kind in {"worker_sentinel", "worker_pressure"}:
+        if not (device.get("worker_sentinel_enabled") or device.get("token_limit_enabled", True)):
+            return False
+    # Check per-session and per-project overrides.
+    session_rules = device.get("session_rules") if isinstance(device.get("session_rules"), dict) else {}
+    if session_id:
+        rule = session_rules.get(session_id)
+        if isinstance(rule, dict):
+            if not rule.get("enabled", True):
+                return False
+            if kind in (rule.get("muted_kinds") or ()):
+                return False
+    project_rules = device.get("project_rules") if isinstance(device.get("project_rules"), dict) else {}
+    if project:
+        rule = project_rules.get(project)
+        if isinstance(rule, dict):
+            if not rule.get("enabled", True):
+                return False
+            if kind in (rule.get("muted_kinds") or ()):
+                return False
     return True
 
 
@@ -4081,8 +4318,12 @@ ALERT_PAIRLING_EXTRA_KEYS = frozenset({
     "authorization_control",
     "authorization_device_id",
     "authorization_install_id",
+    "authorization_session_id",
     "authorization_issued_at",
     "authorization_expires_at",
+    "authorization_proof_contract",
+    "authorization_visible_digest",
+    "authorization_signature",
     "notification_action_nonce",
     "notification_action_contract",
     "notification_action_control",
@@ -4092,6 +4333,9 @@ ALERT_PAIRLING_EXTRA_KEYS = frozenset({
     "notification_action_action",
     "notification_action_issued_at",
     "notification_action_expires_at",
+    "notification_action_proof_contract",
+    "notification_action_visible_digest",
+    "notification_action_signature",
 })
 
 
@@ -4129,6 +4373,25 @@ def _apns_outcome(status: int | None, reason: str | None, curl_exit_code: int) -
 
 
 def _bounded_content_state(content_state: dict[str, Any], *, event_id: str, now: int) -> dict[str, Any]:
+    if isinstance(content_state, dict) and (
+        "needsYou" in content_state
+        or "running" in content_state
+        or "idle" in content_state
+        or "headline" in content_state
+    ):
+        def _nonneg_int(val: Any) -> int:
+            try:
+                return max(0, min(999, int(val or 0)))
+            except (TypeError, ValueError):
+                return 0
+        return {
+            "needsYou": _nonneg_int(content_state.get("needsYou")),
+            "running": _nonneg_int(content_state.get("running")),
+            "idle": _nonneg_int(content_state.get("idle")),
+            "headline": str(content_state.get("headline") or "Fleet")[:80],
+            "updatedAtEpoch": _positive_finite_float(content_state.get("updatedAtEpoch")) or float(now),
+            "eventId": str(content_state.get("eventId") or event_id)[:120],
+        }
     state = str(content_state.get("state") or "starting")[:40]
     if state not in {"starting", "thinking", "tool", "responding", "attention", "stale", "done", "failed", "idle"}:
         state = "starting"
@@ -4145,7 +4408,7 @@ def _bounded_content_state(content_state: dict[str, Any], *, event_id: str, now:
     phase = str(content_state.get("phase") or state)[:32]
     if phase not in {"starting", "thinking", "tool", "responding", "attention", "stale", "done", "failed", "idle", "risk"}:
         phase = state
-    return {
+    result = {
         "state": state,
         "phase": phase,
         "tool": _bounded_optional(content_state.get("tool"), 80),
@@ -4170,6 +4433,13 @@ def _bounded_content_state(content_state: dict[str, Any], *, event_id: str, now:
         "buildLabel": _bounded_optional(content_state.get("buildLabel"), 60),
         "actionRoute": _bounded_optional(content_state.get("actionRoute"), 300),
     }
+    mac_name = _bounded_optional(content_state.get("macName"), 60)
+    if mac_name is not None:
+        result["macName"] = mac_name
+    started = _positive_finite_float(content_state.get("startedAtEpoch"))
+    if started is not None:
+        result["startedAtEpoch"] = started
+    return result
 
 
 def _live_activity_content_state(payload: dict[str, Any], *, activity_event: str, event_id: str, now: int) -> dict[str, Any]:

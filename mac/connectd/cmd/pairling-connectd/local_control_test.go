@@ -5,6 +5,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -206,4 +208,86 @@ func (zeroReader) Read(buffer []byte) (int, error) {
 		buffer[index] = 0
 	}
 	return len(buffer), nil
+}
+
+func TestMonitorUpstreamRecoversAndTracksFailuresOverUnixControlSocket(t *testing.T) {
+	path := shortUnixSocketPath(t, "pairling-monitor")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetUnlinkOnClose(false)
+	var healthy atomic.Bool
+	healthy.Store(true)
+	server := &http.Server{Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if !healthy.Load() {
+			http.Error(writer, `{"ok":false}`, http.StatusServiceUnavailable)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{"ok":true,"schema_version":1,"contract_version":"pairling-runtime-v1","runtime":{"verified":true,"contract_version":"pairling-runtime-v1"}}`)
+	})}
+	go func() {
+		_ = server.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		_ = server.Shutdown(context.Background())
+		_ = listener.Close()
+	})
+
+	store := status.NewStore("pairling-test")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go monitorUpstream(ctx, nil, path, store, 30*time.Millisecond, 15*time.Millisecond)
+
+	waitFor := func(desc string, pred func(status.Snapshot) bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if pred(store.Snapshot()) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s; snapshot=%+v", desc, store.Snapshot())
+	}
+
+	waitFor("startup upstream & gateway health", func(s status.Snapshot) bool {
+		return s.UpstreamReachable && s.GatewayHealthy
+	})
+
+	healthy.Store(false)
+	waitFor("degraded upstream & gateway health", func(s status.Snapshot) bool {
+		return !s.UpstreamReachable && !s.GatewayHealthy
+	})
+
+	healthy.Store(true)
+	waitFor("recovered upstream & gateway health", func(s status.Snapshot) bool {
+		return s.UpstreamReachable && s.GatewayHealthy
+	})
+}
+
+func TestRefreshUpstreamStatusFallsBackToReadyzWhenSocketAbsent(t *testing.T) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/readyz" {
+			http.NotFound(writer, request)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{"ok":true}`)
+	}))
+	defer upstreamServer.Close()
+
+	parsed, err := url.Parse(upstreamServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := status.NewStore("pairling-test")
+	missingSocket := filepath.Join(t.TempDir(), "missing.sock")
+	if !refreshUpstreamStatus(context.Background(), parsed, missingSocket, store) {
+		t.Fatal("expected /readyz fallback to succeed when Unix socket is absent")
+	}
+	if !store.Snapshot().UpstreamReachable {
+		t.Fatal("expected UpstreamReachable=true after /readyz fallback")
+	}
 }

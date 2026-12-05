@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import BinaryIO
 
-from pairdrop_store import PairDropStore, PairDropStoreError
+from pairdrop_store import PairDropStore, PairDropStoreError, _try_apfs_clonefile
 from runtime_paths import pairdrop_root
 
 
@@ -78,11 +78,16 @@ def _public_file(item: dict) -> dict:
         key: item.get(key)
         for key in (
             "id",
+            "parent_id",
             "kind",
             "display_name",
             "content_type",
             "byte_size",
             "sha256",
+            "tags",
+            "source_provider",
+            "source_repository",
+            "source_session_id",
             "created_at",
             "updated_at",
         )
@@ -99,93 +104,73 @@ def _emit(value: dict, *, json_mode: bool, message: str) -> None:
 def _add(args: argparse.Namespace) -> int:
     path = Path(args.path).expanduser()
     store = PairDropStore(_vault_root())
-    with _open_regular_file(path) as handle:
-        identity = _snapshot(handle)
-        if identity[2] > store.max_transfer_bytes:
-            raise PairDropCLIError(
-                f"The file exceeds PairDrop's {store.max_transfer_bytes}-byte transfer limit."
-            )
-        digest = _hash_open_file(handle, identity)
-        session = store.create_upload_session(
-            filename=path.name,
-            content_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
-            total_byte_count=identity[2],
-            expected_sha256=digest,
-            source_device_id=SOURCE_DEVICE_ID,
-            source_install_id=SOURCE_INSTALL_ID,
-            source_route=SOURCE_ROUTE,
-            create_idempotency_key=_create_key(path, identity, digest),
-        )
-        upload_id = str(session["upload_id"])
+    try:
         try:
-            offset = int(session.get("verified_offset") or 0)
-            if offset < 0 or offset > identity[2]:
-                raise PairDropCLIError("PairDrop returned an invalid saved upload offset.")
-            handle.seek(offset)
-            while offset < identity[2]:
-                if _snapshot(handle) != identity:
-                    raise PairDropCLIError("The source file changed while PairDrop was adding it.")
-                chunk = handle.read(min(CHUNK_BYTES, identity[2] - offset))
-                if not chunk:
-                    raise PairDropCLIError("The source file ended before its recorded size.")
-                chunk_digest = hashlib.sha256(chunk).hexdigest()
-                session = store.write_upload_chunk(
-                    upload_id,
-                    offset=offset,
-                    declared_total_byte_count=identity[2],
-                    data=chunk,
-                    chunk_sha256=chunk_digest,
-                    idempotency_key=f"mac-cli:{offset}:{chunk_digest}",
-                    source_device_id=SOURCE_DEVICE_ID,
-                    source_install_id=SOURCE_INSTALL_ID,
-                )
-                offset = int(session.get("verified_offset") or (offset + len(chunk)))
-            if _snapshot(handle) != identity:
-                raise PairDropCLIError("The source file changed before PairDrop finished adding it.")
-            result = store.complete_upload_session(
-                upload_id,
+            result = store.import_local_file(
+                path,
+                filename=path.name,
+                content_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
                 source_device_id=SOURCE_DEVICE_ID,
                 source_install_id=SOURCE_INSTALL_ID,
+                source_route=SOURCE_ROUTE,
             )
-        except PairDropCLIError:
-            try:
-                store.cancel_upload_session(
-                    upload_id,
-                    source_device_id=SOURCE_DEVICE_ID,
-                    source_install_id=SOURCE_INSTALL_ID,
-                )
-            except (OSError, PairDropStoreError):
-                pass
+        except PairDropStoreError as exc:
+            if exc.code in {"source_open_failed", "bad_source_file", "empty_body", "source_changed"}:
+                raise PairDropCLIError(str(exc)) from exc
             raise
-
-    item = _public_file(result["file"])
-    _emit(
-        {"ok": True, "file": item, "vault": str(store.root)},
-        json_mode=args.json,
-        message=f"Added {item['display_name']} to PairDrop ({item['id']}).",
-    )
-    return 0
+        item = _public_file(result["file"])
+        _emit(
+            {"ok": True, "file": item, "vault": str(store.root)},
+            json_mode=args.json,
+            message=f"Added {item['display_name']} to PairDrop ({item['id']}).",
+        )
+        return 0
+    finally:
+        store.close()
 
 
 def _list(args: argparse.Namespace) -> int:
     store = PairDropStore(_vault_root())
-    page = store.list_files_page(limit=args.limit)
-    files = [_public_file(item) for item in page["files"]]
-    if args.json:
-        _emit(
-            {"ok": True, "files": files, "has_more": page["has_more"], "vault": str(store.root)},
-            json_mode=True,
-            message="",
-        )
+    try:
+        if getattr(args, "all", False):
+            files_raw: list[dict] = []
+            cursor: str | None = getattr(args, "cursor", None)
+            has_more = True
+            next_cursor: str | None = None
+            while has_more:
+                page = store.list_files_page(limit=200, cursor=cursor)
+                files_raw.extend(page["files"])
+                has_more = bool(page["has_more"])
+                next_cursor = page["next_cursor"]
+                cursor = next_cursor
+            page = {"files": files_raw, "has_more": False, "next_cursor": None}
+        else:
+            page = store.list_files_page(limit=args.limit, cursor=getattr(args, "cursor", None))
+        files = [_public_file(item) for item in page["files"]]
+        if args.json:
+            payload = {
+                "ok": True,
+                "files": files,
+                "has_more": page["has_more"],
+                "vault": str(store.root),
+            }
+            if page.get("next_cursor"):
+                payload["next_cursor"] = page["next_cursor"]
+            _emit(payload, json_mode=True, message="")
+            return 0
+        if not files:
+            print(f"PairDrop is empty. Managed vault: {store.root}")
+            return 0
+        for item in files:
+            print(f"{item['id']}\t{item['byte_size']}\t{item['display_name']}")
+        if page["has_more"]:
+            print(
+                f"Showing {len(files)} files. Use --all or --cursor {page.get('next_cursor')} for more.",
+                file=sys.stderr,
+            )
         return 0
-    if not files:
-        print(f"PairDrop is empty. Managed vault: {store.root}")
-        return 0
-    for item in files:
-        print(f"{item['id']}\t{item['byte_size']}\t{item['display_name']}")
-    if page["has_more"]:
-        print(f"Showing the newest {len(files)} files. Use --limit to change the page size.", file=sys.stderr)
-    return 0
+    finally:
+        store.close()
 
 
 def _destination_file(directory: Path, filename: str) -> Path:
@@ -204,61 +189,150 @@ def _destination_file(directory: Path, filename: str) -> Path:
 
 def _export(args: argparse.Namespace) -> int:
     store = PairDropStore(_vault_root())
-    with store.open_download(args.file_id) as descriptor:
-        item = descriptor["item"]
-        input_handle = descriptor["handle"]
-        destination = _destination_file(Path(args.to), str(item["display_name"]))
-        temporary_fd, temporary_name = tempfile.mkstemp(
-            prefix=f".{destination.name}.pairdrop-",
-            dir=destination.parent,
-        )
-        temporary = Path(temporary_name)
-        digest = hashlib.sha256()
-        byte_count = 0
-        try:
-            with os.fdopen(temporary_fd, "wb") as output_handle:
+    try:
+        with store.open_download(args.file_id) as descriptor:
+            item = descriptor["item"]
+            input_handle = descriptor["handle"]
+            source_path = Path(descriptor["path"])
+            destination = _destination_file(Path(args.to), str(item["display_name"]))
+            temporary = destination.parent / f".{destination.name}.pairdrop-{os.getpid()}-{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}"
+            digest = hashlib.sha256()
+            byte_count = 0
+            try:
                 identity = _snapshot(input_handle)
-                while True:
-                    chunk = input_handle.read(CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    output_handle.write(chunk)
-                    digest.update(chunk)
-                    byte_count += len(chunk)
-                output_handle.flush()
-                os.fsync(output_handle.fileno())
-                if _snapshot(input_handle) != identity:
-                    raise PairDropCLIError(
-                        "The PairDrop object changed while it was exported."
+                if _try_apfs_clonefile(source_path, temporary):
+                    # Verify cloned bytes once before fsync and link.
+                    with temporary.open("rb") as verify_handle:
+                        while True:
+                            chunk = verify_handle.read(CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                            byte_count += len(chunk)
+                        if (
+                            _snapshot(input_handle) != identity
+                            or byte_count != int(item["byte_size"])
+                            or digest.hexdigest() != str(item["sha256"])
+                        ):
+                            raise PairDropCLIError("PairDrop export verification failed.")
+                        os.fsync(verify_handle.fileno())
+                else:
+                    temporary_fd, temporary_name = tempfile.mkstemp(
+                        prefix=f".{destination.name}.pairdrop-",
+                        dir=destination.parent,
                     )
-            if (
-                byte_count != int(item["byte_size"])
-                or digest.hexdigest() != str(item["sha256"])
-            ):
-                raise PairDropCLIError("PairDrop export verification failed.")
-            try:
-                os.link(temporary, destination, follow_symlinks=False)
-            except FileExistsError as exc:
-                raise PairDropCLIError(
-                    f"Refusing to replace existing file: {destination}"
-                ) from exc
-            temporary.unlink()
-            directory_fd = os.open(
-                destination.parent,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-            )
-            try:
-                os.fsync(directory_fd)
+                    temporary = Path(temporary_name)
+                    with os.fdopen(temporary_fd, "wb") as output_handle:
+                        while True:
+                            chunk = input_handle.read(CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            output_handle.write(chunk)
+                            digest.update(chunk)
+                            byte_count += len(chunk)
+                        output_handle.flush()
+                        if _snapshot(input_handle) != identity:
+                            raise PairDropCLIError(
+                                "The PairDrop object changed while it was exported."
+                            )
+                        if (
+                            byte_count != int(item["byte_size"])
+                            or digest.hexdigest() != str(item["sha256"])
+                        ):
+                            raise PairDropCLIError("PairDrop export verification failed.")
+                        os.fsync(output_handle.fileno())
+                try:
+                    os.link(temporary, destination, follow_symlinks=False)
+                except FileExistsError as exc:
+                    raise PairDropCLIError(
+                        f"Refusing to replace existing file: {destination}"
+                    ) from exc
+                temporary.unlink()
+                directory_fd = os.open(
+                    destination.parent,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                )
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
             finally:
-                os.close(directory_fd)
-        finally:
-            temporary.unlink(missing_ok=True)
-    _emit(
-        {"ok": True, "file": _public_file(item), "path": str(destination)},
-        json_mode=args.json,
-        message=f"Exported {item['display_name']} to {destination}.",
+                temporary.unlink(missing_ok=True)
+        _emit(
+            {"ok": True, "file": _public_file(item), "path": str(destination)},
+            json_mode=args.json,
+            message=f"Exported {item['display_name']} to {destination}.",
+        )
+        return 0
+    finally:
+        store.close()
+
+
+def _detect_workspace_root(explicit_project: str | None) -> Path:
+    if explicit_project:
+        return Path(explicit_project).expanduser().resolve()
+    import subprocess
+
+    cwd = Path.cwd().resolve()
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return Path(proc.stdout.strip()).resolve()
+    except Exception:
+        pass
+    return cwd
+
+
+def _publish(args: argparse.Namespace) -> int:
+    project_root = _detect_workspace_root(getattr(args, "project", None))
+    path = Path(args.path).expanduser()
+    tags_raw = str(getattr(args, "tags", "") or "").strip()
+    tags = [t.strip() for t in tags_raw.split(",") if t.strip()] if tags_raw else None
+    provider = (
+        getattr(args, "provider", None)
+        or os.environ.get("PAIRLING_AGENT_PROVIDER")
+        or ("codex" if os.environ.get("CODEX_THREAD_ID") else ("claude" if os.environ.get("CLAUDE_CODE_SESSION_ID") else None))
     )
-    return 0
+    session_id = (
+        getattr(args, "session", None)
+        or os.environ.get("PAIRLING_AGENT_SESSION_ID")
+        or os.environ.get("CODEX_THREAD_ID")
+        or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    )
+    store = PairDropStore(_vault_root())
+    try:
+        published = store.publish_file(
+            path,
+            project_root=project_root,
+            display_name=getattr(args, "name", None),
+            tags=tags,
+            source_provider=provider,
+            source_session_id=session_id,
+            source_repository=project_root.name,
+            source_device_id=SOURCE_DEVICE_ID,
+            source_install_id=SOURCE_INSTALL_ID,
+            source_route="pairling-publish",
+        )
+        item = _public_file(published)
+        _emit(
+            {
+                "ok": True,
+                "file": item,
+                "project_root": str(project_root),
+                "vault": str(store.root),
+            },
+            json_mode=args.json,
+            message=f"Published {item['display_name']} from {project_root.name} to PairDrop ({item['id']}).",
+        )
+        return 0
+    finally:
+        store.close()
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -270,8 +344,20 @@ def _parser() -> argparse.ArgumentParser:
     add.add_argument("--json", action="store_true")
     add.set_defaults(run=_add)
 
+    publish = subparsers.add_parser("publish", help="Publish a workspace file to PairDrop with project/session provenance.")
+    publish.add_argument("path")
+    publish.add_argument("--project", default=None, help="Workspace or repository root boundary (defaults to git root or cwd).")
+    publish.add_argument("--session", default=None, help="Source session ID.")
+    publish.add_argument("--provider", default=None, help="Source agent provider (e.g. claude, codex, omp).")
+    publish.add_argument("--name", default=None, help="Optional display name override.")
+    publish.add_argument("--tags", default="", help="Optional comma-separated tags.")
+    publish.add_argument("--json", action="store_true")
+    publish.set_defaults(run=_publish)
+
     listing = subparsers.add_parser("list", help="List files in PairDrop.")
     listing.add_argument("--limit", type=int, choices=range(1, 201), default=100, metavar="1-200")
+    listing.add_argument("--cursor", default=None)
+    listing.add_argument("--all", action="store_true")
     listing.add_argument("--json", action="store_true")
     listing.set_defaults(run=_list)
 

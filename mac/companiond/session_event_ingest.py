@@ -28,7 +28,11 @@ from session_event_log import (
     TOOL_DIFF_MAX_CHARS,
     VISIBLE_BLOCK_TEXT_MAX,
     SessionEventLog,
+    _question_meta_rows,
+    _question_text,
     error_line,
+    normalize_question_answers,
+    parse_claude_transcript_entry,
     parse_claude_transcript_line,
     source_file_version,
 )
@@ -36,10 +40,11 @@ from session_event_log import (
 INGEST_TOPIC = "log-ingest"
 MAX_LINE_BYTES = 32 * 1024 * 1024
 READ_CHUNK = 1024 * 1024
-CLAUDE_PARSER_VERSION = 5
-CODEX_PARSER_VERSION = 6
+CLAUDE_PARSER_VERSION = 6
+CODEX_PARSER_VERSION = 7
 OMP_PARSER_VERSION = 6
-SUPPORTED_TRANSCRIPT_PROVIDERS = frozenset({"claude", "codex", "omp"})
+ANTIGRAVITY_PARSER_VERSION = 2
+SUPPORTED_TRANSCRIPT_PROVIDERS = frozenset({"claude", "codex", "omp", "antigravity"})
 
 _CODEX_TEXT_BLOCK_TYPES = {"text", "output_text", "input_text"}
 
@@ -183,13 +188,12 @@ def _sanitized_codex_message_events(obj: dict, payload: dict) -> list[dict]:
             blocks.append({"type": "text", "text": label})
     if not blocks:
         return []
-    source = json.dumps({
+    return parse_claude_transcript_entry({
         "type": role,
         "uuid": payload.get("id"),
         "timestamp": obj.get("timestamp"),
         "message": {"role": role, "content": blocks},
-    }, ensure_ascii=False, separators=(",", ":"))
-    return parse_claude_transcript_line(source)
+    })
 
 
 def _sanitized_image_generation_events(line: str, obj: dict, payload: dict) -> list[dict]:
@@ -227,13 +231,12 @@ def _sanitized_image_generation_events(line: str, obj: dict, payload: dict) -> l
             "content": content,
             "is_error": status == "failed" or bool(error),
         })
-    source = json.dumps({
+    return parse_claude_transcript_entry({
         "type": "assistant",
         "uuid": f"codex-{stable}",
         "timestamp": obj.get("timestamp"),
         "message": {"role": "assistant", "content": blocks},
-    }, ensure_ascii=False, separators=(",", ":"))
-    return parse_claude_transcript_line(source)
+    })
 
 
 def codex_exec_call(source: str) -> tuple[str, dict] | None:
@@ -395,10 +398,88 @@ def _codex_item_text(items: list[dict], shown_command) -> tuple[str, bool]:
     return "\n".join(parts), failed
 
 
+_TRACKED_QUESTION_CALLS_MAX = 64
+_ANSWER_WRAPPER_KEYS = frozenset({"answers", "notes", "metadata"})
+
+
+def _remember_question_calls(events: list[dict], state: dict | None) -> None:
+    if not isinstance(state, dict):
+        return
+    tracked = None
+    for event in events:
+        if (
+            event.get("kind") == "tool_call"
+            and event.get("call_id")
+            and isinstance(event.get("questions"), list)
+        ):
+            if tracked is None:
+                tracked = state.setdefault("question_calls", {})
+            tracked[str(event["call_id"])] = event["questions"]
+            while len(tracked) > _TRACKED_QUESTION_CALLS_MAX:
+                tracked.pop(next(iter(tracked)), None)
+
+
+def _json_question_answers(
+    raw_output,
+    *,
+    questions: list[dict] | None = None,
+    known_question_call: bool = False,
+) -> list[dict] | None:
+    parsed = raw_output
+    if isinstance(parsed, str):
+        stripped = parsed.strip()
+        if not stripped or stripped[0] not in "{[":
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+    if isinstance(parsed, dict) and parsed.get("answers") is not None:
+        if known_question_call or set(parsed.keys()) <= _ANSWER_WRAPPER_KEYS:
+            return normalize_question_answers(parsed.get("answers"), questions=questions)
+        return None
+    if known_question_call and isinstance(parsed, list):
+        return normalize_question_answers(parsed, questions=questions)
+    return None
+
+
+def _track_claude_question_answers(events: list[dict], state: dict | None) -> None:
+    if not isinstance(state, dict):
+        return
+    _remember_question_calls(events, state)
+    tracked = state.get("question_calls")
+    if not isinstance(tracked, dict) or not tracked:
+        return
+    for event in events:
+        if event.get("kind") != "tool_result":
+            continue
+        call_id = event.get("call_id")
+        if not call_id or str(call_id) not in tracked:
+            continue
+        questions = tracked.pop(str(call_id), None)
+        if not tracked:
+            state.pop("question_calls", None)
+        if not isinstance(questions, list):
+            continue
+        if isinstance(event.get("answers"), list):
+            enriched = normalize_question_answers(event["answers"], questions=questions)
+            if enriched:
+                event["answers"] = enriched
+        elif not event.get("is_error"):
+            extracted = _json_question_answers(
+                event.get("content"),
+                questions=questions,
+                known_question_call=True,
+            )
+            if extracted:
+                event["answers"] = extracted
+
+
 def _codex_track_call(obj: dict, events: list[dict], state: dict) -> None:
     """Codex records what a call ran and changed on lines of their own,
     between the call and its result and without the call's id. Keep those
     for the open call, then show the result as the other providers do."""
+    _remember_question_calls(events, state)
     payload = obj.get("payload")
     if not isinstance(payload, dict):
         return
@@ -413,7 +494,8 @@ def _codex_track_call(obj: dict, events: list[dict], state: dict) -> None:
                 key = len(state["items"])
             state["items"].setdefault(key, item)
     elif kind == ("response_item", "custom_tool_call"):
-        state.clear()
+        for k in ("call_id", "items", "command"):
+            state.pop(k, None)
         state["call_id"] = payload.get("call_id")
         state["items"] = {}
         source = payload.get("input")
@@ -428,7 +510,8 @@ def _codex_track_call(obj: dict, events: list[dict], state: dict) -> None:
         if "items" in state and state.get("call_id") == payload.get("call_id"):
             items = list(state["items"].values())
         shown_command = state.get("command")
-        state.clear()
+        for k in ("call_id", "items", "command"):
+            state.pop(k, None)
         results = [event for event in events if event.get("kind") == "tool_result"]
         if not items or len(results) != 1:
             return
@@ -442,6 +525,39 @@ def _codex_track_call(obj: dict, events: list[dict], state: dict) -> None:
             results[0]["content"] = text
             if failed:
                 results[0]["is_error"] = True
+
+
+def _codex_attach_question_answers(obj: dict, events: list[dict], state: dict | None) -> None:
+    if obj.get("type") != "response_item":
+        return
+    payload = obj.get("payload")
+    if not isinstance(payload, dict):
+        return
+    if payload.get("type") not in ("function_call_output", "custom_tool_call_output"):
+        return
+    results = [event for event in events if event.get("kind") == "tool_result"]
+    if len(results) != 1 or results[0].get("is_error") or results[0].get("answers"):
+        return
+    call_id = payload.get("call_id") or payload.get("tool_use_id") or payload.get("id")
+    tracked_questions = None
+    if isinstance(state, dict) and call_id:
+        tracked = state.get("question_calls")
+        if isinstance(tracked, dict):
+            tracked_questions = tracked.pop(str(call_id), None)
+            if not tracked:
+                state.pop("question_calls", None)
+    raw_output = payload.get("output")
+    if raw_output is None:
+        raw_output = payload.get("content")
+    if raw_output is None:
+        raw_output = payload.get("tool_response")
+    answers = _json_question_answers(
+        raw_output,
+        questions=tracked_questions,
+        known_question_call=isinstance(tracked_questions, list),
+    )
+    if answers:
+        results[0]["answers"] = answers
 
 
 def _failed_request_block(message) -> dict | None:
@@ -484,19 +600,21 @@ def parse_codex_transcript_line(line: str, native_id: str, normalize_codex, *,
         failed = _failed_request_block(payload.get("message")) if payload.get("type") == "error" else None
         if failed:
             stable = hashlib.sha256(line.encode("utf-8", errors="replace")).hexdigest()[:16]
-            return parse_claude_transcript_line(json.dumps({
+            return parse_claude_transcript_entry({
                 "type": "assistant",
                 "uuid": f"codex-error-{stable}",
                 "timestamp": obj.get("timestamp"),
                 "message": {"role": "assistant", "content": [failed]},
-            }, ensure_ascii=False, separators=(",", ":")))
+            })
     normalized = normalize_codex((line + "\n").encode("utf-8"), native_id)
     events: list[dict] = []
     for normalized_line in normalized.splitlines():
         if normalized_line.strip():
             events.extend(parse_claude_transcript_line(normalized_line))
-    if state is not None and isinstance(obj, dict):
-        _codex_track_call(obj, events, state)
+    if isinstance(obj, dict):
+        if state is not None:
+            _codex_track_call(obj, events, state)
+        _codex_attach_question_answers(obj, events, state)
     return events
 
 
@@ -547,7 +665,7 @@ def parse_omp_transcript_line(line: str) -> list[dict]:
     }
     message = source.get("message")
     if source.get("type") != "message" or not isinstance(message, dict):
-        return parse_claude_transcript_line(json.dumps(normalized))
+        return parse_claude_transcript_entry(normalized, raw=json.dumps(normalized))
 
     role = str(message.get("role") or "")
     details = message.get("details")
@@ -559,7 +677,7 @@ def parse_omp_transcript_line(line: str) -> list[dict]:
         # and OMP marks it useless. The reply itself is the row. A write to an
         # agent or a process touches no files either, but its result is not
         # marked useless and stays.
-        return parse_claude_transcript_line(json.dumps(normalized))
+        return parse_claude_transcript_entry(normalized, raw=json.dumps(normalized))
     if role == "toolResult":
         tool_result = {
             "type": "tool_result",
@@ -608,9 +726,7 @@ def parse_omp_transcript_line(line: str) -> list[dict]:
             blocks.append(failed)
         normalized["type"] = role if role in {"user", "assistant"} else "unknown"
         normalized["message"] = {"role": role or "unknown", "content": blocks}
-    events = parse_claude_transcript_line(
-        json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
-    )
+    events = parse_claude_transcript_entry(normalized)
     # The shared parser turns a result into text, where a picture is only a
     # label. What the phone needs to ask for each one rides beside that text.
     if images:
@@ -620,30 +736,381 @@ def parse_omp_transcript_line(line: str) -> list[dict]:
     return events
 
 
+_AGY_USER_REQUEST_RE = re.compile(
+    r"<USER_REQUEST>\r?\n?(.*?)\r?\n?</USER_REQUEST>",
+    re.DOTALL,
+)
+_AGY_ADDITIONAL_METADATA_RE = re.compile(
+    r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>",
+    re.DOTALL,
+)
+_AGY_TOOL_TIMESTAMPS_RE = re.compile(
+    r"^(?:(?:Created|Completed) At: [^\r\n]*\r?\n)+",
+)
+_AGY_TRAILING_SYSTEM_MSG_RE = re.compile(
+    r"\r?\n*The following is a <SYSTEM_MESSAGE> not actually sent by the user\..*\Z",
+    re.DOTALL,
+)
+
+
+def extract_antigravity_user_text(raw_content) -> str:
+    """Extract the user's message from an Antigravity `USER_INPUT` payload."""
+    if not isinstance(raw_content, str) or not raw_content:
+        return ""
+    match = _AGY_USER_REQUEST_RE.search(raw_content)
+    if match:
+        return match.group(1).strip()
+    cleaned = _AGY_ADDITIONAL_METADATA_RE.sub("", raw_content)
+    return cleaned.strip()
+
+
+def normalize_antigravity_tool_input(name: str, raw_args) -> dict:
+    """Normalize Antigravity tool call arguments so shared viewers render
+    commands, file paths, edit diffs, and questions natively."""
+    args = raw_args
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except (TypeError, ValueError):
+            args = {}
+    if not isinstance(args, dict):
+        return {}
+    normalized = dict(args)
+    lower = str(name or "").strip().lower()
+    if lower == "run_command":
+        if isinstance(args.get("CommandLine"), str) and "command" not in normalized:
+            normalized["command"] = args["CommandLine"]
+        if isinstance(args.get("toolSummary"), str) and "description" not in normalized:
+            normalized["description"] = args["toolSummary"]
+    elif lower == "edit_file":
+        if isinstance(args.get("Path"), str) and "file_path" not in normalized:
+            normalized["file_path"] = args["Path"]
+        if isinstance(args.get("Target"), str) and "old_string" not in normalized:
+            normalized["old_string"] = args["Target"]
+        if isinstance(args.get("Replacement"), str) and "new_string" not in normalized:
+            normalized["new_string"] = args["Replacement"]
+    elif lower == "write_file":
+        if isinstance(args.get("Path"), str) and "file_path" not in normalized:
+            normalized["file_path"] = args["Path"]
+        if isinstance(args.get("Content"), str) and "content" not in normalized:
+            normalized["content"] = args["Content"]
+    elif lower == "read_file":
+        if isinstance(args.get("Path"), str) and "file_path" not in normalized:
+            normalized["file_path"] = args["Path"]
+    elif lower == "invoke_subagent":
+        role = args.get("Role") or args.get("TypeName")
+        if isinstance(role, str) and role.strip() and "description" not in normalized:
+            normalized["description"] = role.strip()
+        if isinstance(args.get("Prompt"), str) and "prompt" not in normalized:
+            normalized["prompt"] = args["Prompt"]
+    elif lower == "search_web":
+        if isinstance(args.get("query"), str) and "pattern" not in normalized:
+            normalized["pattern"] = args["query"]
+    elif lower == "ask_question":
+        if isinstance(args.get("questions"), str):
+            try:
+                decoded = json.loads(args["questions"])
+            except (TypeError, ValueError):
+                decoded = None
+            if isinstance(decoded, list):
+                normalized["questions"] = decoded
+    return normalized
+
+
+_AGY_ANSWER_LINE_RE = re.compile(r"^A(\d+)\s*:\s*(.*)$")
+
+
+def _clean_antigravity_generic_output(raw_content) -> str:
+    if not isinstance(raw_content, str) or not raw_content:
+        return ""
+    cleaned = _AGY_TOOL_TIMESTAMPS_RE.sub("", raw_content)
+    cleaned = _AGY_TRAILING_SYSTEM_MSG_RE.sub("", cleaned)
+    return cleaned.strip("\r\n")
+
+
+def _antigravity_question_answers(
+    output: str,
+    *,
+    questions: list[dict] | None = None,
+    known_question_call: bool = False,
+) -> list[dict] | None:
+    """Extract normalized answers from an Antigravity `ask_question` GENERIC step.
+
+    Supports both JSON payloads (`{"answers": [...]}` / mapping) and the native
+    `agy` CLI `A1: ...` / `A2: ...` multi-line text format.
+    """
+    if not isinstance(output, str) or not output.strip():
+        return None
+    from_json = _json_question_answers(
+        output,
+        questions=questions,
+        known_question_call=known_question_call,
+    )
+    if from_json:
+        return from_json
+    if not known_question_call:
+        return None
+    entries: list[tuple[int, list[str]]] = []
+    for raw_line in output.splitlines():
+        match = _AGY_ANSWER_LINE_RE.match(raw_line.strip())
+        if match:
+            entries.append((int(match.group(1)), [match.group(2).strip()]))
+        elif entries and raw_line.strip():
+            entries[-1][1].append(raw_line.strip())
+    if not entries:
+        return None
+    meta = _question_meta_rows(questions)
+    rows: list[dict] = []
+    for number, parts in entries:
+        index = max(0, number - 1)
+        if index < len(meta):
+            name, q_text = meta[index]
+        else:
+            name, q_text = f"q{index}", ""
+        rows.append({
+            "name": name,
+            "question": q_text,
+            "answer": _question_text(" ".join(part for part in parts if part)),
+        })
+    return rows or None
+
+
+def parse_antigravity_transcript_line(
+    line: str,
+    *,
+    state: dict | None = None,
+) -> list[dict]:
+    """Normalize one Antigravity `transcript_full.jsonl` / `transcript.jsonl` step."""
+    try:
+        entry = json.loads(line)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+    if not isinstance(entry, dict):
+        return []
+
+    source_kind = str(entry.get("source") or "").strip().upper()
+    step_type = str(entry.get("type") or "").strip().upper()
+    raw_step = entry.get("step_index")
+    step_id = str(raw_step) if isinstance(raw_step, int) else hashlib.sha256(
+        line.encode("utf-8", errors="replace")
+    ).hexdigest()[:16]
+    timestamp = entry.get("created_at")
+    pending: list[str] | None = (
+        state.setdefault("pending_calls", []) if isinstance(state, dict) else None
+    )
+
+    if source_kind == "USER_EXPLICIT" and step_type == "USER_INPUT":
+        if pending is not None:
+            pending.clear()
+        text = extract_antigravity_user_text(entry.get("content"))
+        if not text:
+            return []
+        return parse_claude_transcript_entry({
+            "type": "user",
+            "uuid": f"agy-user-{step_id}",
+            "timestamp": timestamp,
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": text}],
+            },
+        })
+
+    if source_kind == "MODEL" and step_type == "PLANNER_RESPONSE":
+        blocks: list[dict] = []
+        thinking = entry.get("thinking")
+        if isinstance(thinking, str) and thinking.strip():
+            blocks.append({"type": "thinking", "thinking": thinking.strip()})
+        content = entry.get("content")
+        if isinstance(content, str) and content.strip():
+            blocks.append({"type": "text", "text": content.strip()})
+        raw_calls = entry.get("tool_calls")
+        if isinstance(raw_calls, str):
+            try:
+                raw_calls = json.loads(raw_calls)
+            except (TypeError, ValueError):
+                raw_calls = []
+        if isinstance(raw_calls, list):
+            for idx, call in enumerate(raw_calls):
+                if not isinstance(call, dict):
+                    continue
+                name = str(call.get("name") or "").strip()
+                if not name:
+                    continue
+                call_id = str(call.get("id") or f"agy-call-{step_id}-{idx}")
+                tool_input = normalize_antigravity_tool_input(name, call.get("args"))
+                if pending is not None:
+                    pending.append(call_id)
+                blocks.append({
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": name,
+                    "input": tool_input,
+                })
+        if not blocks:
+            return []
+        model = entry.get("model")
+        events = parse_claude_transcript_entry({
+            "type": "assistant",
+            "uuid": f"agy-step-{step_id}",
+            "timestamp": timestamp,
+            "model": model,
+            "message": {
+                "role": "assistant",
+                "model": model,
+                "content": blocks,
+            },
+        })
+        _remember_question_calls(events, state)
+        return events
+
+    if source_kind == "MODEL" and step_type == "GENERIC":
+        call_id = pending.pop(0) if pending else f"agy-generic-{step_id}"
+        output = _clean_antigravity_generic_output(entry.get("content"))
+        raw_error = entry.get("error")
+        status = str(entry.get("status") or "").strip().upper()
+        is_error = bool(raw_error) or status in {"ERROR", "FAILED", "INVALID"}
+        if not output and isinstance(raw_error, str) and raw_error.strip():
+            output = raw_error.strip()
+        tracked_questions = None
+        if isinstance(state, dict):
+            tracked = state.get("question_calls")
+            if isinstance(tracked, dict):
+                tracked_questions = tracked.pop(str(call_id), None)
+                if not tracked:
+                    state.pop("question_calls", None)
+        tool_result: dict = {
+            "type": "tool_result",
+            "tool_use_id": call_id,
+            "content": output,
+            "is_error": is_error,
+        }
+        if not is_error:
+            answers = _antigravity_question_answers(
+                output,
+                questions=tracked_questions,
+                known_question_call=isinstance(tracked_questions, list),
+            )
+            if answers:
+                tool_result["answers"] = answers
+        return parse_claude_transcript_entry({
+            "type": "user",
+            "uuid": f"agy-result-{step_id}",
+            "timestamp": timestamp,
+            "message": {
+                "role": "user",
+                "content": [tool_result],
+            },
+        })
+
+    if source_kind == "SYSTEM" and step_type == "ERROR_MESSAGE":
+        failed = _failed_request_block(entry.get("error") or entry.get("content"))
+        if not failed:
+            return []
+        return parse_claude_transcript_entry({
+            "type": "assistant",
+            "uuid": f"agy-error-{step_id}",
+            "timestamp": timestamp,
+            "message": {
+                "role": "assistant",
+                "content": [failed],
+            },
+        })
+
+    return []
+
+
+def _transcript_stat_sig(path: str | Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+
+
+def _hub_has_topic_subscribers(hub, topic: str) -> bool:
+    if hub is None:
+        return False
+    for attr in ("_subscribers", "_subs", "subscribers"):
+        mapping = getattr(hub, attr, None)
+        if isinstance(mapping, dict):
+            lock = getattr(hub, "_lock", None)
+            if lock is not None:
+                with lock:
+                    return bool(mapping.get(topic))
+            return bool(mapping.get(topic))
+    return False
+
+
 class SessionLogIngestor:
     def __init__(self, log: SessionEventLog, hub, watcher, *, normalize_codex=None,
+                 on_events_appended=None,
                  claude_parser_version: int = CLAUDE_PARSER_VERSION,
                  codex_parser_version: int = CODEX_PARSER_VERSION,
                  omp_parser_version: int = OMP_PARSER_VERSION,
+                 antigravity_parser_version: int = ANTIGRAVITY_PARSER_VERSION,
                  max_sessions: int = 128,
                  max_line_bytes: int = MAX_LINE_BYTES) -> None:
         self._log = log
         self._hub = hub
         self._watcher = watcher
         self._normalize_codex = normalize_codex
+        self._on_events_appended = on_events_appended
         self._claude_parser_version = max(1, int(claude_parser_version))
         self._codex_parser_version = max(1, int(codex_parser_version))
         self._omp_parser_version = max(1, int(omp_parser_version))
+        self._antigravity_parser_version = max(1, int(antigravity_parser_version))
         self._max_sessions = max(1, int(max_sessions))
         self._max_line_bytes = max(READ_CHUNK, int(max_line_bytes))
         self._lock = threading.RLock()
         self._sessions: dict[str, dict] = {}
         self._by_path: dict[str, set[str]] = {}
         self._errors: dict[str, dict] = {}
+        self._ingested_stats: dict[str, tuple[str, str, str, int, tuple[int, int, int]]] = {}
         self._subscription = hub.subscribe(INGEST_TOPIC, max_queue=1024)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="session-log-ingest", daemon=True)
         self._thread.start()
+
+    def _parser_version_for(self, provider: str) -> int:
+        if provider == "codex":
+            return self._codex_parser_version
+        if provider == "claude":
+            return self._claude_parser_version
+        if provider == "omp":
+            return self._omp_parser_version
+        if provider == "antigravity":
+            return self._antigravity_parser_version
+        raise UnsupportedTranscriptProviderError(provider)
+
+    def is_unchanged(self, transcript_path) -> bool:
+        if transcript_path is None:
+            return False
+        path = str(Path(transcript_path).expanduser().resolve(strict=False))
+        sig = _transcript_stat_sig(path)
+        if sig is None:
+            return False
+        with self._lock:
+            cached = self._ingested_stats.get(path)
+            if cached is None or cached[4] != sig:
+                return False
+            return cached[0] not in self._errors
+
+    def ensure_ingested(
+        self,
+        session_key: str,
+        provider: str,
+        native_id: str,
+        transcript_path,
+        *,
+        passive: bool = True,
+    ) -> bool:
+        return self.ensure(
+            session_key,
+            provider,
+            native_id,
+            transcript_path,
+            passive=passive,
+        )
 
     def close(self) -> None:
         self._stop.set()
@@ -654,6 +1121,7 @@ class SessionLogIngestor:
             self._sessions.clear()
             self._by_path.clear()
             self._errors.clear()
+            self._ingested_stats.clear()
         for handle in handles:
             if handle is not None:
                 try:
@@ -661,7 +1129,15 @@ class SessionLogIngestor:
                 except Exception:
                     pass
 
-    def ensure(self, session_key: str, provider: str, native_id: str, transcript_path) -> bool:
+    def ensure(
+        self,
+        session_key: str,
+        provider: str,
+        native_id: str,
+        transcript_path,
+        *,
+        passive: bool = False,
+    ) -> bool:
         """Registers a session for ingestion. Returns True when registered
         (idempotent). The first drain backfills the whole file."""
         provider = str(provider or "").strip().lower()
@@ -670,6 +1146,35 @@ class SessionLogIngestor:
         if transcript_path is None:
             return False
         path = str(Path(transcript_path).expanduser().resolve(strict=False))
+        parser_version = self._parser_version_for(provider)
+        if passive:
+            sig = _transcript_stat_sig(path)
+            if sig is not None:
+                with self._lock:
+                    cached = self._ingested_stats.get(path)
+                    if (
+                        cached == (session_key, provider, native_id, parser_version, sig)
+                        and session_key not in self._errors
+                    ):
+                        return True
+            with self._lock:
+                existing = self._sessions.get(session_key)
+                at_capacity = existing is None and len(self._sessions) >= self._max_sessions
+            if at_capacity:
+                # Passive/bulk ensure must never evict actively watched live sessions.
+                transient = {
+                    "session_key": session_key,
+                    "provider": provider,
+                    "native_id": native_id,
+                    "path": path,
+                    "watch": None,
+                    "initialized": True,
+                    "drain_lock": threading.RLock(),
+                    "last_used_at": time.monotonic(),
+                }
+                self._log.prepare_ingest(session_key, parser_version)
+                return self._attempt_drain_locked(transient, publish=False)
+
         created = False
         with self._lock:
             entry = self._sessions.get(session_key)
@@ -694,12 +1199,12 @@ class SessionLogIngestor:
         drain_lock = entry["drain_lock"]
         if created:
             try:
-                result = self._ensure_locked(entry, provider, native_id, path)
+                result = self._ensure_locked(entry, provider, native_id, path, touch_lru=not passive)
             finally:
                 drain_lock.release()
         else:
             with drain_lock:
-                result = self._ensure_locked(entry, provider, native_id, path)
+                result = self._ensure_locked(entry, provider, native_id, path, touch_lru=not passive)
         self._evict_if_needed(excluding=session_key)
         return result
 
@@ -752,7 +1257,15 @@ class SessionLogIngestor:
                 })
             return generation if generation > 0 else None
 
-    def _ensure_locked(self, entry: dict, provider: str, native_id: str, path: str) -> bool:
+    def _ensure_locked(
+        self,
+        entry: dict,
+        provider: str,
+        native_id: str,
+        path: str,
+        *,
+        touch_lru: bool = True,
+    ) -> bool:
         if provider not in SUPPORTED_TRANSCRIPT_PROVIDERS:
             return False
         session_key = entry["session_key"]
@@ -766,10 +1279,13 @@ class SessionLogIngestor:
                 or entry["native_id"] != native_id
             )
             if initialized and not binding_changed:
-                entry["last_used_at"] = time.monotonic()
+                if touch_lru:
+                    entry["last_used_at"] = time.monotonic()
                 return True
             old_watch = entry.get("watch") if binding_changed else None
             if binding_changed:
+                self._ingested_stats.pop(entry["path"], None)
+                self._ingested_stats.pop(path, None)
                 self._unmap_path_locked(entry["path"], session_key)
                 entry.update({
                     "provider": provider,
@@ -787,26 +1303,25 @@ class SessionLogIngestor:
             except Exception:
                 pass
 
-        if provider == "codex":
-            parser_version = self._codex_parser_version
-        elif provider == "claude":
-            parser_version = self._claude_parser_version
-        elif provider == "omp":
-            parser_version = self._omp_parser_version
-        else:  # Defensive guard for a corrupted in-memory binding.
-            raise UnsupportedTranscriptProviderError(provider)
+        parser_version = self._parser_version_for(provider)
+        pre_sig = _transcript_stat_sig(path) if not binding_changed else None
+        with self._lock:
+            already_ingested = (
+                pre_sig is not None
+                and self._ingested_stats.get(path) == (session_key, provider, native_id, parser_version, pre_sig)
+                and session_key not in self._errors
+            )
+
         reset_generation = None
-        if binding_changed:
-            # The same Pairling session can point at a new provider transcript
-            # after /resume or after sibling resolution becomes exact. The old
-            # durable rows must not survive that source change.
-            reset_generation = self._log.reset_ingest(session_key)
-        else:
-            prior_generation = self._log.get_generation(session_key)
-            self._log.prepare_ingest(session_key, parser_version)
-            current_generation = self._log.get_generation(session_key)
-            if current_generation != prior_generation:
-                reset_generation = current_generation
+        if not already_ingested:
+            if binding_changed:
+                reset_generation = self._log.reset_ingest(session_key)
+            else:
+                prior_generation = self._log.get_generation(session_key)
+                self._log.prepare_ingest(session_key, parser_version)
+                current_generation = self._log.get_generation(session_key)
+                if current_generation != prior_generation:
+                    reset_generation = current_generation
 
         watch = None
         if self._watcher is not None:
@@ -821,7 +1336,11 @@ class SessionLogIngestor:
                 return False
             entry["watch"] = watch
             entry["initialized"] = True
-            entry["last_used_at"] = time.monotonic()
+            if touch_lru:
+                entry["last_used_at"] = time.monotonic()
+
+        if already_ingested and _transcript_stat_sig(path) == pre_sig:
+            return True
 
         if reset_generation is not None and self._hub is not None:
             self._hub.publish(f"log:{session_key}", {
@@ -829,8 +1348,6 @@ class SessionLogIngestor:
                 "generation": reset_generation,
                 "last_seq": self._log.last_seq(session_key),
             })
-        # Backfill can be hundreds of megabytes. Queue it on the one ingest
-        # worker so opening an HTTP stream never waits for a full transcript.
         if self._hub is not None:
             self._hub.publish(INGEST_TOPIC, {
                 "type": "ingest_requested",
@@ -850,6 +1367,7 @@ class SessionLogIngestor:
                 if self._sessions.get(session_key) is not entry:
                     return False
                 self._sessions.pop(session_key, None)
+                self._ingested_stats.pop(entry["path"], None)
                 self._unmap_path_locked(entry["path"], session_key)
                 self._errors.pop(session_key, None)
                 watch = entry.get("watch")
@@ -877,8 +1395,13 @@ class SessionLogIngestor:
                 ]
                 if not candidates:
                     return
+                idle_candidates = [
+                    entry for entry in candidates
+                    if not _hub_has_topic_subscribers(self._hub, f"log:{entry['session_key']}")
+                ]
+                pool = idle_candidates if idle_candidates else candidates
                 candidate = min(
-                    candidates,
+                    pool,
                     key=lambda item: float(item.get("last_used_at") or 0.0),
                 )
                 candidate_key = candidate["session_key"]
@@ -961,6 +1484,9 @@ class SessionLogIngestor:
         with self._lock:
             previous = self._errors.get(session_key)
             self._errors[session_key] = payload
+            entry = self._sessions.get(session_key)
+            if entry is not None:
+                self._ingested_stats.pop(entry["path"], None)
         if previous != payload and self._hub is not None:
             self._hub.publish(f"log:{session_key}", payload)
 
@@ -1052,6 +1578,10 @@ class SessionLogIngestor:
                 observed_size=size,
                 force_reset=force_reset,
             )
+            if reset_generation or offset == 0:
+                entry.pop("claude_state", None)
+                entry.pop("codex_state", None)
+                entry.pop("antigravity_state", None)
             appended_any = False
             while offset < size:
                 handle.seek(offset)
@@ -1102,6 +1632,25 @@ class SessionLogIngestor:
                                 offset = durable_offset
                                 continue
                             return False
+                        if self._on_events_appended is not None:
+                            try:
+                                self._on_events_appended(
+                                    session_key,
+                                    self._log.get_generation(session_key),
+                                    provider,
+                                    str(entry.get("native_id") or ""),
+                                    [{
+                                        "seq": int(advanced),
+                                        "kind": "lifecycle",
+                                        "payload": {
+                                            "subtype": "oversized_line",
+                                            "bytes": end - offset,
+                                        },
+                                        "ingested_at": time.time(),
+                                    }],
+                                )
+                            except Exception:
+                                pass
                         appended_any = True
                         offset = end
                         continue
@@ -1117,9 +1666,19 @@ class SessionLogIngestor:
                                 state=entry.setdefault("codex_state", {}),
                             ))
                         elif provider == "claude":
-                            events.extend(parse_claude_transcript_line(line))
+                            claude_events = parse_claude_transcript_line(line)
+                            _track_claude_question_answers(
+                                claude_events,
+                                entry.setdefault("claude_state", {}),
+                            )
+                            events.extend(claude_events)
                         elif provider == "omp":
                             events.extend(parse_omp_transcript_line(line))
+                        elif provider == "antigravity":
+                            events.extend(parse_antigravity_transcript_line(
+                                line,
+                                state=entry.setdefault("antigravity_state", {}),
+                            ))
                         else:  # Defensive guard for a corrupted in-memory binding.
                             raise UnsupportedTranscriptProviderError(provider)
                 next_offset = offset + len(complete)
@@ -1136,8 +1695,46 @@ class SessionLogIngestor:
                         offset = durable_offset
                         continue
                     return False
+                if self._on_events_appended is not None and events:
+                    try:
+                        first_seq = int(advanced) - len(events) + 1
+                        now_ts = time.time()
+                        self._on_events_appended(
+                            session_key,
+                            self._log.get_generation(session_key),
+                            provider,
+                            str(entry.get("native_id") or ""),
+                            [
+                                {
+                                    "seq": first_seq + idx,
+                                    "kind": ev.get("kind"),
+                                    "payload": ev,
+                                    "ingested_at": now_ts,
+                                }
+                                for idx, ev in enumerate(events)
+                            ],
+                        )
+                    except Exception:
+                        pass
                 appended_any = appended_any or bool(events)
                 offset = next_offset
+            if offset >= size:
+                try:
+                    end_stat = os.fstat(handle.fileno())
+                except OSError:
+                    end_stat = None
+                if end_stat is not None and int(end_stat.st_size) == size and int(end_stat.st_ino) == int(stat.st_ino):
+                    sig = (int(end_stat.st_mtime_ns), int(end_stat.st_size), int(end_stat.st_ino))
+                    with self._lock:
+                        if len(self._ingested_stats) >= max(512, self._max_sessions * 8):
+                            self._ingested_stats.pop(next(iter(self._ingested_stats)), None)
+                        self._ingested_stats[str(path)] = (
+                            session_key,
+                            provider,
+                            str(entry.get("native_id") or ""),
+                            self._parser_version_for(provider),
+                            sig,
+                        )
         if publish and (appended_any or reset_generation is not None) and self._hub is not None:
             self._hub.publish(f"log:{session_key}", {
                 "type": "log_reset" if reset_generation is not None else "log_appended",

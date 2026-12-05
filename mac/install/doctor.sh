@@ -48,10 +48,9 @@ while [[ $# -gt 0 ]]; do
       FIRST_RUN_MODE="true"
       ;;
     --ssh-print-key)
-      # SPEC-p5 §6: re-display the SSH host fingerprint the phone pins,
-      # without re-running setup. The authorized_keys line for a generated
-      # client key is printed by `setup --ssh`.
-      exec "$PYTHON3_BIN" "$REPO_ROOT/mac/install/ssh_gateway_setup.py" host-fingerprint
+      # SPEC-p5 §6: re-display the OpenSSH host public key (pasted into
+      # Pairling iOS SSH route setup) and its SHA256 fingerprint.
+      exec "$PYTHON3_BIN" "$REPO_ROOT/mac/install/ssh_gateway_setup.py" print-ssh-info
       ;;
     --help|-h)
       cat <<EOF

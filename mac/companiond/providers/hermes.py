@@ -21,6 +21,7 @@ from .base import (
     ProviderDescriptor,
     ProviderDiagnostics,
     ProviderProbeResult,
+    cli_version,
     managed_child_environment,
     resolve_executable,
 )
@@ -1207,11 +1208,20 @@ def _state_root() -> Path:
     return Path(configured).expanduser() if configured else _DEFAULT_STATE_ROOT
 
 
+_DEFAULT_HERMES_SUBPROCESS_RUN = subprocess.run
+
+
 def _hermes_cli_version(
     binary_path: Path,
     *,
     env: Mapping[str, str] | None = None,
 ) -> str | None:
+    if (
+        env is None
+        and subprocess.run is _DEFAULT_HERMES_SUBPROCESS_RUN
+        and getattr(subprocess.run, "side_effect", None) is None
+    ):
+        return cli_version(binary_path, ["--version"], timeout=3)
     child_env = managed_child_environment() if env is None else dict(env)
     try:
         process = subprocess.run(

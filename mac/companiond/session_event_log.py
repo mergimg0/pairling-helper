@@ -26,6 +26,8 @@ import shutil
 import sqlite3
 import stat
 import threading
+import time
+import weakref
 from contextlib import contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
@@ -37,6 +39,9 @@ SESSION_EVENT_ROW_OVERHEAD = 512
 DEFAULT_SESSION_EVENT_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
 DEFAULT_SESSION_EVENT_PER_SESSION_BYTES = 2 * 1024 * 1024 * 1024
 DEFAULT_SESSION_EVENT_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
+DEFAULT_SESSION_EVENT_RETENTION_DAYS = 30
+DEFAULT_SESSION_EVENT_RAW_RETENTION_DAYS = 7
+DEFAULT_SESSION_EVENT_SOFT_MAX_BYTES = 1 * 1024 * 1024 * 1024
 
 KINDS = (
     "block_text",
@@ -58,6 +63,17 @@ def _positive_byte_setting(name: str, default: int) -> int:
     except (TypeError, ValueError):
         return int(default)
     return value if value > 0 else int(default)
+
+
+def _nonnegative_int_setting(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return int(default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return int(default)
+    return value if value >= 0 else int(default)
 
 
 def source_file_version(info) -> tuple[int, int, int, int, int]:
@@ -121,11 +137,21 @@ def _unknown_block_label(block_type: str, block: dict) -> str:
 
 def _redact_inline_binary(value):
     if isinstance(value, list):
-        return [_redact_inline_binary(item) for item in value]
-    if isinstance(value, str) and value.startswith("data:"):
-        return f"[data URL omitted: {len(value)} chars]"
+        changed_list = False
+        redacted_items = []
+        for item in value:
+            redacted_item = _redact_inline_binary(item)
+            if redacted_item is not item:
+                changed_list = True
+            redacted_items.append(redacted_item)
+        return redacted_items if changed_list else value
+    if isinstance(value, str):
+        if value.startswith("data:"):
+            return f"[data URL omitted: {len(value)} chars]"
+        return value
     if not isinstance(value, dict):
         return value
+    changed_dict = False
     result = {}
     source_type = str(value.get("type") or "")
     for key, item in value.items():
@@ -133,11 +159,16 @@ def _redact_inline_binary(value):
             source_type == "base64" or len(item) > 256
         ):
             result[key] = f"[base64 omitted: {len(item)} chars]"
+            changed_dict = True
         elif key in ("image_url", "url") and isinstance(item, str) and item.startswith("data:"):
             result[key] = f"[data URL omitted: {len(item)} chars]"
+            changed_dict = True
         else:
-            result[key] = _redact_inline_binary(item)
-    return result
+            redacted_item = _redact_inline_binary(item)
+            if redacted_item is not item:
+                changed_dict = True
+            result[key] = redacted_item
+    return result if changed_dict else value
 
 
 # An edit's diff rides with its result up to this size; a larger one is left out.
@@ -184,7 +215,7 @@ def _claude_edit_diff(result) -> str | None:
 # the form carries for the agent. A row also keeps what OMP's own dialog would
 # answer with (what starts chosen, what is required), so an answer given from
 # the phone can be the one that dialog would have produced.
-_QUESTION_TOOLS = frozenset({"ask", "askuserquestion", "request_user_input"})
+_QUESTION_TOOLS = frozenset({"ask", "askuserquestion", "request_user_input", "ask_question"})
 _QUESTION_KINDS = frozenset({"note", "single", "multiple", "text", "hidden"})
 _QUESTION_ROWS_MAX = 40
 _QUESTION_OPTIONS_MAX = 24
@@ -428,9 +459,10 @@ class _QuestionFormReader(HTMLParser):
                 del self.rows[index]
 
 
-def _listed_question(item) -> dict | None:
-    """One question of Claude Code's AskUserQuestion or Codex's
-    request_user_input, which list their questions instead of drawing a form."""
+def _listed_question(item, index: int = 0) -> dict | None:
+    """One question of Claude Code's AskUserQuestion, Codex's
+    request_user_input, or Antigravity's ask_question, which list their
+    questions instead of drawing a form."""
     if not isinstance(item, dict):
         return None
     options = []
@@ -441,11 +473,12 @@ def _listed_question(item) -> dict | None:
         detail = _question_text(option.get("description")) if described else ""
         if label:
             options.append({"value": label, "label": f"{label}: {detail}" if detail else label})
+    name = str(item.get("id") or item.get("header") or "").strip() or f"q{index}"
     return {
-        "name": str(item.get("id") or item.get("header") or ""),
+        "name": name,
         "question": _question_text(item.get("question") or item.get("header")),
         "kind": "text" if not options else (
-            "multiple" if item.get("multiSelect") or item.get("multiple") else "single"
+            "multiple" if (item.get("multiSelect") or item.get("multiple") or item.get("is_multi_select")) else "single"
         ),
         "options": options[:_QUESTION_OPTIONS_MAX],
     }
@@ -467,7 +500,15 @@ def agent_questions(name, tool_input) -> list[dict] | None:
         rows = reader.rows
     else:
         listed = tool_input.get("questions")
-        rows = [_listed_question(item) for item in listed] if isinstance(listed, list) else []
+        if isinstance(listed, str):
+            try:
+                listed = json.loads(listed)
+            except (TypeError, ValueError):
+                listed = None
+        rows = [
+            _listed_question(item, index)
+            for index, item in enumerate(listed)
+        ] if isinstance(listed, list) else []
     rows = [
         row for row in rows
         if row and row.get("kind") in _QUESTION_KINDS
@@ -483,23 +524,168 @@ def agent_questions(name, tool_input) -> list[dict] | None:
     return rows if asks else None
 
 
-def _question_answers(value) -> list[dict] | None:
-    """The answers OMP records beside an ask's result, one row per question."""
-    if not isinstance(value, list):
-        return None
-    rows = []
-    for item in value[:_QUESTION_ROWS_MAX]:
+_QUESTION_FIELD_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_CLAUDE_ANSWERED_PREFIX_RE = re.compile(
+    r"^(?:User has answered your questions|Your questions have been answered|The user answered)\s*:\s*",
+)
+_CLAUDE_ANSWERED_SUFFIX_RE = re.compile(
+    r"\.\s+(?:You can now continue|Read the answers carefully).*$",
+    re.DOTALL,
+)
+
+
+def _stringify_question_answer(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        for key in ("answers", "answer", "value", "selected"):
+            if key in value:
+                value = value.get(key)
+                break
+    if isinstance(value, list):
+        parts = [_question_text(part) for part in value]
+        return _question_text(", ".join(part for part in parts if part))
+    return _question_text(value)
+
+
+def _question_meta_rows(questions) -> list[tuple[str, str]]:
+    if not isinstance(questions, list):
+        return []
+    meta: list[tuple[str, str]] = []
+    for index, item in enumerate(questions[:_QUESTION_ROWS_MAX]):
         if not isinstance(item, dict):
             continue
-        answer = item.get("answer")
-        if isinstance(answer, list):
-            answer = ", ".join(str(part) for part in answer)
-        rows.append({
-            "name": str(item.get("name") or ""),
-            "question": _question_text(item.get("question")),
-            "answer": _question_text(answer),
-        })
-    return rows or None
+        name = str(item.get("name") or item.get("id") or item.get("header") or "").strip() or f"q{index}"
+        q_text = _question_text(item.get("question") or item.get("header"))
+        meta.append((name, q_text))
+    return meta
+
+
+def normalize_question_answers(value, *, questions: list[dict] | None = None) -> list[dict] | None:
+    """Normalize provider answer payloads (list of rows, list of answer values,
+    or dict mapping field/question -> answer) into the canonical wire shape
+    `[{"name": ..., "question": ..., "answer": ...}, ...]`."""
+    meta = _question_meta_rows(questions)
+    by_name = {name: (name, q_text) for name, q_text in meta if name}
+    by_question = {q_text: (name, q_text) for name, q_text in meta if q_text}
+
+    if isinstance(value, list):
+        rows: list[dict] = []
+        for index, item in enumerate(value[:_QUESTION_ROWS_MAX]):
+            if isinstance(item, dict):
+                raw_answer = (
+                    item.get("answer")
+                    if "answer" in item
+                    else item.get("answers", item.get("value"))
+                )
+                answer_text = _stringify_question_answer(raw_answer)
+                raw_name = str(item.get("name") or item.get("id") or item.get("header") or "").strip()
+                q_text = _question_text(item.get("question"))
+                if raw_name and raw_name in by_name:
+                    matched_name, matched_q = by_name[raw_name]
+                    raw_name = matched_name
+                    q_text = q_text or matched_q
+                elif not raw_name and q_text and q_text in by_question:
+                    raw_name, q_text = by_question[q_text]
+                elif not raw_name and not q_text:
+                    if index < len(meta):
+                        raw_name, q_text = meta[index]
+                    else:
+                        raw_name = f"q{index}"
+                rows.append({
+                    "name": raw_name,
+                    "question": q_text,
+                    "answer": answer_text,
+                })
+            elif item is not None:
+                answer_text = _stringify_question_answer(item)
+                if index < len(meta):
+                    name, q_text = meta[index]
+                else:
+                    name, q_text = f"q{index}", ""
+                rows.append({
+                    "name": name,
+                    "question": q_text,
+                    "answer": answer_text,
+                })
+        return rows or None
+
+    if isinstance(value, dict):
+        rows = []
+        for raw_key, raw_val in list(value.items())[:_QUESTION_ROWS_MAX]:
+            key = str(raw_key or "").strip()
+            if not key:
+                continue
+            norm_key = _question_text(key)
+            answer_text = _stringify_question_answer(raw_val)
+            if key in by_name:
+                name, q_text = by_name[key]
+            elif norm_key in by_question:
+                name, q_text = by_question[norm_key]
+            elif _QUESTION_FIELD_NAME_RE.fullmatch(key):
+                name, q_text = key, ""
+            else:
+                name, q_text = "", norm_key
+            rows.append({
+                "name": name,
+                "question": q_text,
+                "answer": answer_text,
+            })
+        return rows or None
+
+    return None
+
+
+def _question_answers(value) -> list[dict] | None:
+    """The answers recorded beside a question tool's result, one row per question."""
+    return normalize_question_answers(value)
+
+
+def _claude_question_answers(result, *, questions: list[dict] | None = None) -> list[dict] | None:
+    """Extract normalized answers from Claude Code's `toolUseResult` object."""
+    if not isinstance(result, dict):
+        return None
+    raw_answers = result.get("answers")
+    if raw_answers is None:
+        return None
+    result_questions = result.get("questions") if isinstance(result.get("questions"), list) else questions
+    return normalize_question_answers(raw_answers, questions=result_questions)
+
+
+def _claude_answered_text_answers(text: str, *, questions: list[dict] | None = None) -> list[dict] | None:
+    """Fallback parser for Claude AskUserQuestion plain-text tool_result payloads."""
+    if not isinstance(text, str) or not text:
+        return None
+    match = _CLAUDE_ANSWERED_PREFIX_RE.match(text.strip())
+    if not match:
+        return None
+    body = _CLAUDE_ANSWERED_SUFFIX_RE.sub("", text.strip()[match.end():]).strip()
+    if not (body.startswith('"') and body.endswith('"')):
+        return None
+    parts = body.split('", "')
+    merged: list[str] = []
+    for idx, part in enumerate(parts):
+        piece = part
+        if idx > 0:
+            piece = '"' + piece
+        if idx < len(parts) - 1:
+            piece = piece + '"'
+        if merged and '"="' not in piece:
+            merged[-1] = merged[-1][:-1] + '", "' + piece[1:]
+        else:
+            merged.append(piece)
+    mapping: dict[str, str] = {}
+    for item in merged:
+        sep = item.find('"="')
+        if sep < 0 or not item.startswith('"') or not item.endswith('"'):
+            continue
+        q = item[1:sep].replace('\\"', '"')
+        a = item[sep + 3:-1].replace('\\"', '"')
+        if q:
+            mapping[q] = a
+    if not mapping:
+        return None
+    return normalize_question_answers(mapping, questions=questions)
 
 
 _PLAN_ROWS_MAX = 40
@@ -563,24 +749,8 @@ def _tool_result_text(content) -> str:
     return json.dumps(content, ensure_ascii=False, separators=(",", ":"))
 
 
-def parse_claude_transcript_line(line: str) -> list[dict]:
-    """Map one provider JSONL line to neutral events. Never raises: anything
-    unparseable becomes an explicit lifecycle event carrying the raw line."""
-    raw = line.rstrip("\n")
-    try:
-        entry = json.loads(raw)
-        if not isinstance(entry, dict):
-            raise ValueError("not an object")
-    except Exception:
-        return [{
-            "kind": "lifecycle",
-            "subtype": "unparsed",
-            "source_uuid": None,
-            "role": None,
-            "ts": None,
-            "raw": raw,
-        }]
-
+def parse_claude_transcript_entry(entry: dict, *, raw: str | None = None) -> list[dict]:
+    """Map an already-parsed Claude-shaped transcript object to neutral events."""
     entry_type = str(entry.get("type") or "unknown")
     source_uuid = entry.get("uuid")
     ts = entry.get("timestamp")
@@ -589,13 +759,18 @@ def parse_claude_transcript_line(line: str) -> list[dict]:
     # Claude Code logs each API request beside the conversation. Those rows carry a
     # message with a user or system role, but they are not transcript turns.
     if message is None or entry_type.startswith("api-request"):
+        raw_text = (
+            raw
+            if raw is not None
+            else json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+        )
         return [{
             "kind": "lifecycle",
             "subtype": entry_type,
             "source_uuid": source_uuid,
             "role": None,
             "ts": ts,
-            "raw": raw,
+            "raw": raw_text,
         }]
 
     role = message.get("role") or entry_type
@@ -643,6 +818,10 @@ def parse_claude_transcript_line(line: str) -> list[dict]:
                 if isinstance(diff, str):
                     event["diff"] = diff
                 answers = _question_answers(block.get("answers"))
+                if not answers and len(content) == 1:
+                    answers = _claude_question_answers(entry.get("toolUseResult"))
+                if not answers and not event["is_error"]:
+                    answers = _claude_answered_text_answers(block_content)
                 if answers:
                     event["answers"] = answers
                 plan = _plan_rows(block.get("plan"))
@@ -664,15 +843,46 @@ def parse_claude_transcript_line(line: str) -> list[dict]:
 
     if not events:
         events.append({**_base(), "kind": "lifecycle", "subtype": entry_type, "block_index": 0})
-    events = [_redact_inline_binary(event) for event in events]
+    events = [dict(_redact_inline_binary(event)) for event in events]
     redacted_entry = _redact_inline_binary(entry)
-    if redacted_entry != entry:
+    if redacted_entry is not entry or raw is None:
         events[0]["raw"] = json.dumps(
             redacted_entry, ensure_ascii=False, separators=(",", ":")
         )
     else:
         events[0]["raw"] = raw
     return events
+
+
+def parse_claude_transcript_line(line: str) -> list[dict]:
+    """Map one provider JSONL line to neutral events. Never raises: anything
+    unparseable becomes an explicit lifecycle event carrying the raw line."""
+    raw = line.rstrip("\n")
+    try:
+        entry = json.loads(raw)
+        if not isinstance(entry, dict):
+            raise ValueError("not an object")
+    except Exception:
+        return [{
+            "kind": "lifecycle",
+            "subtype": "unparsed",
+            "source_uuid": None,
+            "role": None,
+            "ts": None,
+            "raw": raw,
+        }]
+    return parse_claude_transcript_entry(entry, raw=raw)
+
+
+_SESSION_LOG_SCHEMA_LOCK = threading.Lock()
+_SESSION_LOG_BOOTSTRAPPED_INODES: set[tuple[str, int]] = set()
+
+
+def _safe_close_sqlite(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 
 class SessionEventLog:
@@ -690,8 +900,12 @@ class SessionEventLog:
     ) -> None:
         db_path = Path(db_path).expanduser()
         self._db_path = str(db_path)
+        self._resolved_db_path = str(db_path.resolve(strict=False))
         self._blob_dir = db_path.parent / f".{db_path.name}.raw"
         self._lock = threading.Lock()
+        self._local = threading.local()
+        self._connections_lock = threading.Lock()
+        self._open_connections: set[sqlite3.Connection] = set()
         self._max_total_bytes = int(max_total_bytes or _positive_byte_setting(
             "PAIRLING_SESSION_EVENT_TOTAL_MAX_BYTES",
             DEFAULT_SESSION_EVENT_TOTAL_BYTES,
@@ -715,67 +929,107 @@ class SessionEventLog:
         self._reserved_total_bytes = 0
         self._reserved_session_bytes: dict[str, int] = {}
         self._ensure_private_blob_dir()
-        with self._connect() as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS session_events ("
-                " session_key TEXT NOT NULL,"
-                " seq INTEGER NOT NULL,"
-                " ingested_at REAL NOT NULL,"
-                " kind TEXT NOT NULL,"
-                " payload TEXT NOT NULL,"
-                " raw TEXT,"
-                " PRIMARY KEY (session_key, seq))"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS ingest_cursors ("
-                " session_key TEXT PRIMARY KEY,"
-                " byte_offset INTEGER NOT NULL,"
-                " parser_version INTEGER NOT NULL DEFAULT 1,"
-                " generation INTEGER NOT NULL DEFAULT 1,"
-                " source_dev INTEGER,"
-                " source_ino INTEGER)"
-            )
-            cursor_columns = {
-                str(row["name"]) for row in conn.execute("PRAGMA table_info(ingest_cursors)").fetchall()
-            }
-            if "parser_version" not in cursor_columns:
-                conn.execute(
-                    "ALTER TABLE ingest_cursors ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1"
-                )
-            if "generation" not in cursor_columns:
-                conn.execute(
-                    "ALTER TABLE ingest_cursors ADD COLUMN generation INTEGER NOT NULL DEFAULT 1"
-                )
-            if "source_dev" not in cursor_columns:
-                conn.execute("ALTER TABLE ingest_cursors ADD COLUMN source_dev INTEGER")
-            if "source_ino" not in cursor_columns:
-                conn.execute("ALTER TABLE ingest_cursors ADD COLUMN source_ino INTEGER")
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS session_event_raw_blobs ("
-                " session_key TEXT NOT NULL,"
-                " generation INTEGER NOT NULL,"
-                " seq INTEGER NOT NULL,"
-                " blob_name TEXT NOT NULL UNIQUE,"
-                " byte_count INTEGER NOT NULL,"
-                " sha256 TEXT NOT NULL,"
-                " PRIMARY KEY (session_key, generation, seq))"
-            )
-            # Every append and every reset keeps this table in step inside its
-            # own transaction. Recounting it reads every stored event, which on
-            # a 3 GB log held the first session opened after a restart for
-            # seven seconds, so only a log written before the table is counted.
-            usage_tracked = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' "
-                "AND name='session_event_storage_usage'"
-            ).fetchone() is not None
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS session_event_storage_usage ("
-                " session_key TEXT PRIMARY KEY,"
-                " byte_count INTEGER NOT NULL)"
-            )
-            if not usage_tracked:
-                self._rebuild_storage_usage(conn)
+        self._bootstrap_database_if_needed()
         self._prune_orphaned_blobs()
+
+    def _bootstrap_schema(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_events ("
+            " session_key TEXT NOT NULL,"
+            " seq INTEGER NOT NULL,"
+            " ingested_at REAL NOT NULL,"
+            " kind TEXT NOT NULL,"
+            " payload TEXT NOT NULL,"
+            " raw TEXT,"
+            " PRIMARY KEY (session_key, seq))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ingest_cursors ("
+            " session_key TEXT PRIMARY KEY,"
+            " byte_offset INTEGER NOT NULL,"
+            " parser_version INTEGER NOT NULL DEFAULT 1,"
+            " generation INTEGER NOT NULL DEFAULT 1,"
+            " source_dev INTEGER,"
+            " source_ino INTEGER)"
+        )
+        cursor_columns = {
+            str(row["name"]) for row in conn.execute("PRAGMA table_info(ingest_cursors)").fetchall()
+        }
+        if "parser_version" not in cursor_columns:
+            conn.execute(
+                "ALTER TABLE ingest_cursors ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 1"
+            )
+        if "generation" not in cursor_columns:
+            conn.execute(
+                "ALTER TABLE ingest_cursors ADD COLUMN generation INTEGER NOT NULL DEFAULT 1"
+            )
+        if "source_dev" not in cursor_columns:
+            conn.execute("ALTER TABLE ingest_cursors ADD COLUMN source_dev INTEGER")
+        if "source_ino" not in cursor_columns:
+            conn.execute("ALTER TABLE ingest_cursors ADD COLUMN source_ino INTEGER")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_event_raw_blobs ("
+            " session_key TEXT NOT NULL,"
+            " generation INTEGER NOT NULL,"
+            " seq INTEGER NOT NULL,"
+            " blob_name TEXT NOT NULL UNIQUE,"
+            " byte_count INTEGER NOT NULL,"
+            " sha256 TEXT NOT NULL,"
+            " PRIMARY KEY (session_key, generation, seq))"
+        )
+        usage_tracked = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='session_event_storage_usage'"
+        ).fetchone() is not None
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_event_storage_usage ("
+            " session_key TEXT PRIMARY KEY,"
+            " byte_count INTEGER NOT NULL)"
+        )
+        if not usage_tracked:
+            self._rebuild_storage_usage(conn)
+        conn.commit()
+
+    def _bootstrap_database_if_needed(self) -> None:
+        try:
+            ino = int(os.stat(self._db_path).st_ino)
+        except OSError:
+            ino = None
+        if ino is not None and (self._resolved_db_path, ino) in _SESSION_LOG_BOOTSTRAPPED_INODES:
+            with self._read_connect() as conn:
+                usage_exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='session_event_storage_usage'"
+                ).fetchone() is not None
+            if usage_exists:
+                return
+        with _SESSION_LOG_SCHEMA_LOCK:
+            with self._connect() as conn:
+                current_ino = int(os.stat(self._db_path).st_ino)
+                key = (self._resolved_db_path, current_ino)
+                self._bootstrap_schema(conn)
+                if len(_SESSION_LOG_BOOTSTRAPPED_INODES) >= 256:
+                    _SESSION_LOG_BOOTSTRAPPED_INODES.clear()
+                _SESSION_LOG_BOOTSTRAPPED_INODES.add(key)
+
+    def close(self) -> None:
+        self._local.conn = None
+        self._local.conn_ino = None
+        self._local.in_use = False
+        with self._connections_lock:
+            conns = list(self._open_connections)
+            self._open_connections.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @staticmethod
     def _serialized_event(event: dict) -> tuple[str, str, object, int]:
@@ -907,7 +1161,7 @@ class SessionEventLog:
                     self._reserved_session_bytes.pop(session_key, None)
 
     def storage_status(self) -> dict:
-        with self._lock, self._connect() as conn:
+        with self._read_connect() as conn:
             return {
                 "used_bytes": self._total_usage_locked(conn),
                 "reserved_bytes": self._reserved_total_bytes,
@@ -1007,18 +1261,81 @@ class SessionEventLog:
                 "one or more session event raw objects could not be removed"
             ) from first_error
 
+    def _open_raw_connection(self) -> tuple[sqlite3.Connection, int]:
+        conn = sqlite3.connect(self._db_path, timeout=3.0, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=3000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            ino = int(os.stat(self._db_path).st_ino)
+            return conn, ino
+        except BaseException:
+            conn.close()
+            raise
+
+    @contextmanager
+    def _lease_connection(self):
+        try:
+            current_ino: int | None = int(os.stat(self._db_path).st_ino)
+        except OSError:
+            current_ino = None
+        cached: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        cached_ino: int | None = getattr(self._local, "conn_ino", None)
+        in_use = bool(getattr(self._local, "in_use", False))
+        if in_use:
+            ephemeral, _ = self._open_raw_connection()
+            try:
+                yield ephemeral
+            finally:
+                ephemeral.close()
+            return
+        if cached is not None and current_ino is not None and cached_ino == current_ino:
+            conn = cached
+        else:
+            if cached is not None:
+                self._local.conn = None
+                self._local.conn_ino = None
+                with self._connections_lock:
+                    self._open_connections.discard(cached)
+                try:
+                    cached.close()
+                except sqlite3.Error:
+                    pass
+            conn, ino = self._open_raw_connection()
+            weakref.finalize(self, _safe_close_sqlite, conn)
+            self._local.conn = conn
+            self._local.conn_ino = ino
+            with self._connections_lock:
+                self._open_connections.add(conn)
+        self._local.in_use = True
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+            yield conn
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
+            self._local.in_use = False
+
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self._db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=3000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        try:
+        with self._lease_connection() as conn:
             with conn:
                 yield conn
-        finally:
-            conn.close()
+
+    @contextmanager
+    def _read_connect(self):
+        with self._lease_connection() as conn:
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.commit()
 
     def append(self, session_key: str, events: list[dict]) -> int:
         if not events:
@@ -1305,7 +1622,7 @@ class SessionEventLog:
         stream = None
         byte_count = 0
         checksum = None
-        with self._lock, self._connect() as conn:
+        with self._read_connect() as conn:
             generation_row = conn.execute(
                 "SELECT generation FROM ingest_cursors WHERE session_key=?",
                 (session_key,),
@@ -1341,7 +1658,7 @@ class SessionEventLog:
                 stream.close()
 
     def read(self, session_key: str, since_seq: int = 0, limit: int = 500) -> list[dict]:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             rows = conn.execute(
                 "SELECT seq, ingested_at, kind, payload, raw FROM session_events"
                 " WHERE session_key=? AND seq>? ORDER BY seq ASC LIMIT ?",
@@ -1351,9 +1668,9 @@ class SessionEventLog:
 
     def read_at_generation(self, session_key: str, generation: int,
                            since_seq: int = 0, limit: int = 500) -> tuple[int, list[dict]]:
-        """Check generation and read rows in one locked transaction. This
-        prevents a rebuilt seq from being mistaken for the row a client saw."""
-        with self._lock, self._connect() as conn:
+        """Check generation and read rows in one consistent WAL read snapshot.
+        This prevents a rebuilt seq from being mistaken for the row a client saw."""
+        with self._read_connect() as conn:
             generation_row = conn.execute(
                 "SELECT generation FROM ingest_cursors WHERE session_key=?",
                 (session_key,),
@@ -1370,8 +1687,8 @@ class SessionEventLog:
 
     def read_with_generation(self, session_key: str, since_seq: int = 0,
                              limit: int = 500) -> tuple[int, list[dict], int]:
-        """Read the generation, page, and last seq from one transaction."""
-        with self._lock, self._connect() as conn:
+        """Read the generation, page, and last seq from one WAL read snapshot."""
+        with self._read_connect() as conn:
             generation_row = conn.execute(
                 "SELECT generation FROM ingest_cursors WHERE session_key=?",
                 (session_key,),
@@ -1394,6 +1711,7 @@ class SessionEventLog:
         since_seq: int = 0,
         limit: int = 500,
         source_byte_limit: int = 8 * 1024 * 1024,
+        include_raw: bool = True,
     ) -> tuple[int, list[dict], int, int, bool]:
         """Read a forward page without first materializing every large row.
 
@@ -1403,35 +1721,46 @@ class SessionEventLog:
         """
         row_limit = max(1, int(limit))
         byte_limit = max(1, int(source_byte_limit))
-        with self._lock, self._connect() as conn:
+        select_sql = (
+            "SELECT seq, ingested_at, kind, payload, raw, "
+            "length(CAST(payload AS BLOB)) + "
+            "COALESCE(length(CAST(raw AS BLOB)), 0) AS source_bytes "
+            "FROM session_events WHERE session_key=? AND seq>? "
+            "ORDER BY seq ASC LIMIT ?"
+            if include_raw
+            else "SELECT seq, ingested_at, kind, payload, NULL AS raw, "
+            "length(CAST(payload AS BLOB)) AS source_bytes "
+            "FROM session_events WHERE session_key=? AND seq>? "
+            "ORDER BY seq ASC LIMIT ?"
+        )
+        with self._read_connect() as conn:
             generation_row = conn.execute(
                 "SELECT generation FROM ingest_cursors WHERE session_key=?",
                 (session_key,),
             ).fetchone()
             generation = max(1, int(generation_row["generation"])) if generation_row else 1
             cursor = conn.execute(
-                "SELECT seq, ingested_at, kind, payload, raw, "
-                "length(CAST(payload AS BLOB)) + "
-                "COALESCE(length(CAST(raw AS BLOB)), 0) AS source_bytes "
-                "FROM session_events WHERE session_key=? AND seq>? "
-                "ORDER BY seq ASC LIMIT ?",
+                select_sql,
                 (session_key, int(since_seq), row_limit + 1),
             )
-            selected = []
-            selected_bytes = 0
-            source_limited = False
-            while len(selected) < row_limit:
-                row = cursor.fetchone()
-                if row is None:
-                    break
-                row_bytes = max(0, int(row["source_bytes"] or 0))
-                if selected and selected_bytes + row_bytes > byte_limit:
-                    source_limited = True
-                    break
-                selected.append(row)
-                selected_bytes += row_bytes
-            if not source_limited and len(selected) >= row_limit:
-                source_limited = cursor.fetchone() is not None
+            try:
+                selected = []
+                selected_bytes = 0
+                source_limited = False
+                while len(selected) < row_limit:
+                    row = cursor.fetchone()
+                    if row is None:
+                        break
+                    row_bytes = max(0, int(row["source_bytes"] or 0))
+                    if selected and selected_bytes + row_bytes > byte_limit:
+                        source_limited = True
+                        break
+                    selected.append(row)
+                    selected_bytes += row_bytes
+                if not source_limited and len(selected) >= row_limit:
+                    source_limited = cursor.fetchone() is not None
+            finally:
+                cursor.close()
             last_row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS last FROM session_events WHERE session_key=?",
                 (session_key,),
@@ -1450,6 +1779,7 @@ class SessionEventLog:
         since_seq: int = 0,
         limit: int = 500,
         source_byte_limit: int = 8 * 1024 * 1024,
+        include_raw: bool = True,
     ) -> tuple[int, list[dict], int, int, bool]:
         """Read the suffix of one requested history range within a byte cap.
 
@@ -1461,35 +1791,46 @@ class SessionEventLog:
         byte_limit = max(1, int(source_byte_limit))
         start = max(0, int(since_seq))
         end = start + row_limit
-        with self._lock, self._connect() as conn:
+        select_sql = (
+            "SELECT seq, ingested_at, kind, payload, raw, "
+            "length(CAST(payload AS BLOB)) + "
+            "COALESCE(length(CAST(raw AS BLOB)), 0) AS source_bytes "
+            "FROM session_events WHERE session_key=? AND seq>? AND seq<=? "
+            "ORDER BY seq DESC LIMIT ?"
+            if include_raw
+            else "SELECT seq, ingested_at, kind, payload, NULL AS raw, "
+            "length(CAST(payload AS BLOB)) AS source_bytes "
+            "FROM session_events WHERE session_key=? AND seq>? AND seq<=? "
+            "ORDER BY seq DESC LIMIT ?"
+        )
+        with self._read_connect() as conn:
             generation_row = conn.execute(
                 "SELECT generation FROM ingest_cursors WHERE session_key=?",
                 (session_key,),
             ).fetchone()
             generation = max(1, int(generation_row["generation"])) if generation_row else 1
             cursor = conn.execute(
-                "SELECT seq, ingested_at, kind, payload, raw, "
-                "length(CAST(payload AS BLOB)) + "
-                "COALESCE(length(CAST(raw AS BLOB)), 0) AS source_bytes "
-                "FROM session_events WHERE session_key=? AND seq>? AND seq<=? "
-                "ORDER BY seq DESC LIMIT ?",
+                select_sql,
                 (session_key, start, end, row_limit + 1),
             )
-            selected = []
-            selected_bytes = 0
-            source_limited = False
-            while len(selected) < row_limit:
-                row = cursor.fetchone()
-                if row is None:
-                    break
-                row_bytes = max(0, int(row["source_bytes"] or 0))
-                if selected and selected_bytes + row_bytes > byte_limit:
-                    source_limited = True
-                    break
-                selected.append(row)
-                selected_bytes += row_bytes
-            if not source_limited and len(selected) >= row_limit:
-                source_limited = cursor.fetchone() is not None
+            try:
+                selected = []
+                selected_bytes = 0
+                source_limited = False
+                while len(selected) < row_limit:
+                    row = cursor.fetchone()
+                    if row is None:
+                        break
+                    row_bytes = max(0, int(row["source_bytes"] or 0))
+                    if selected and selected_bytes + row_bytes > byte_limit:
+                        source_limited = True
+                        break
+                    selected.append(row)
+                    selected_bytes += row_bytes
+                if not source_limited and len(selected) >= row_limit:
+                    source_limited = cursor.fetchone() is not None
+            finally:
+                cursor.close()
             last_row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS last FROM session_events WHERE session_key=?",
                 (session_key,),
@@ -1521,7 +1862,7 @@ class SessionEventLog:
         return result
 
     def last_seq(self, session_key: str) -> int:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS last FROM session_events WHERE session_key=?",
                 (session_key,),
@@ -1529,7 +1870,7 @@ class SessionEventLog:
             return int(row["last"])
 
     def get_ingest_offset(self, session_key: str) -> int:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute(
                 "SELECT byte_offset FROM ingest_cursors WHERE session_key=?",
                 (session_key,),
@@ -1602,7 +1943,7 @@ class SessionEventLog:
         return result
 
     def get_generation(self, session_key: str) -> int:
-        with self._connect() as conn:
+        with self._read_connect() as conn:
             row = conn.execute(
                 "SELECT generation FROM ingest_cursors WHERE session_key=?",
                 (session_key,),
@@ -1696,32 +2037,38 @@ class SessionEventLog:
         blob_cleanup_error = None
         with self._lock:
             with self._connect() as conn:
-                conn.execute("PRAGMA secure_delete=ON")
-                event_count = int(conn.execute(
-                    "SELECT COUNT(*) AS count FROM session_events WHERE session_key=?",
-                    (session_key,),
-                ).fetchone()["count"])
-                cursor_count = int(conn.execute(
-                    "SELECT COUNT(*) AS count FROM ingest_cursors WHERE session_key=?",
-                    (session_key,),
-                ).fetchone()["count"])
-                blob_names = self._blob_names_for_session(conn, session_key)
-                conn.execute(
-                    "DELETE FROM session_event_raw_blobs WHERE session_key=?",
-                    (session_key,),
-                )
-                conn.execute("DELETE FROM session_events WHERE session_key=?", (session_key,))
-                self._clear_usage_locked(conn, session_key)
-                conn.execute("DELETE FROM ingest_cursors WHERE session_key=?", (session_key,))
-                conn.commit()
                 try:
-                    checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    if checkpoint is not None and int(checkpoint[0] or 0) != 0:
-                        checkpoint_error = sqlite3.OperationalError(
-                            "session event log WAL is busy; secure purge is incomplete"
-                        )
-                except sqlite3.Error as error:
-                    checkpoint_error = error
+                    conn.execute("PRAGMA secure_delete=ON")
+                    event_count = int(conn.execute(
+                        "SELECT COUNT(*) AS count FROM session_events WHERE session_key=?",
+                        (session_key,),
+                    ).fetchone()["count"])
+                    cursor_count = int(conn.execute(
+                        "SELECT COUNT(*) AS count FROM ingest_cursors WHERE session_key=?",
+                        (session_key,),
+                    ).fetchone()["count"])
+                    blob_names = self._blob_names_for_session(conn, session_key)
+                    conn.execute(
+                        "DELETE FROM session_event_raw_blobs WHERE session_key=?",
+                        (session_key,),
+                    )
+                    conn.execute("DELETE FROM session_events WHERE session_key=?", (session_key,))
+                    self._clear_usage_locked(conn, session_key)
+                    conn.execute("DELETE FROM ingest_cursors WHERE session_key=?", (session_key,))
+                    conn.commit()
+                    try:
+                        checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        if checkpoint is not None and int(checkpoint[0] or 0) != 0:
+                            checkpoint_error = sqlite3.OperationalError(
+                                "session event log WAL is busy; secure purge is incomplete"
+                            )
+                    except sqlite3.Error as error:
+                        checkpoint_error = error
+                finally:
+                    try:
+                        conn.execute("PRAGMA secure_delete=OFF")
+                    except sqlite3.Error:
+                        pass
             try:
                 self._remove_blob_files(blob_names)
             except OSError as error:
@@ -1735,3 +2082,172 @@ class SessionEventLog:
         if blob_cleanup_error is not None:
             raise blob_cleanup_error
         return {"events": event_count, "cursors": cursor_count}
+
+    def prune_stale_sessions(
+        self,
+        *,
+        now: float | None = None,
+        retention_days: int | None = None,
+        raw_retention_days: int | None = None,
+        soft_max_bytes: int | None = None,
+        protected_session_keys=(),
+        vacuum: bool = False,
+    ) -> dict:
+        """Apply bounded retention to inactive sessions without touching __init__.
+
+        1. Evict unprotected sessions whose latest event is older than
+           `retention_days` (default 30d; 0 disables).
+        2. Strip bulky inline `raw` JSONL payloads and raw blob files from
+           unprotected sessions older than `raw_retention_days` (default 7d;
+           0 disables) while keeping parsed `payload` events readable.
+        3. If total tracked usage still exceeds `soft_max_bytes` (default 1 GiB;
+           0 disables), evict oldest unprotected sessions until within budget.
+
+        Protected (active/open) session keys are never evicted or stripped.
+        """
+        current_now = float(time.time() if now is None else now)
+        keep_days = (
+            _nonnegative_int_setting(
+                "PAIRLING_SESSION_EVENT_RETENTION_DAYS",
+                DEFAULT_SESSION_EVENT_RETENTION_DAYS,
+            )
+            if retention_days is None else max(0, int(retention_days))
+        )
+        raw_days = (
+            _nonnegative_int_setting(
+                "PAIRLING_SESSION_EVENT_RAW_RETENTION_DAYS",
+                DEFAULT_SESSION_EVENT_RAW_RETENTION_DAYS,
+            )
+            if raw_retention_days is None else max(0, int(raw_retention_days))
+        )
+        soft_cap = (
+            _nonnegative_int_setting(
+                "PAIRLING_SESSION_EVENT_SOFT_MAX_BYTES",
+                DEFAULT_SESSION_EVENT_SOFT_MAX_BYTES,
+            )
+            if soft_max_bytes is None else max(0, int(soft_max_bytes))
+        )
+        protected = {str(key) for key in (protected_session_keys or ()) if key}
+
+        pruned_sessions = 0
+        pruned_events = 0
+        raw_stripped_sessions = 0
+        raw_stripped_rows = 0
+        blob_names: list[str] = []
+
+        with self._lock:
+            with self._connect() as conn:
+                before_bytes = self._total_usage_locked(conn)
+                activity_rows = conn.execute(
+                    "SELECT session_key, MAX(ingested_at) AS last_ingested_at, COUNT(*) AS row_count "
+                    "FROM session_events GROUP BY session_key ORDER BY last_ingested_at ASC"
+                ).fetchall()
+
+                def _evict_session(session_key: str, row_count: int) -> None:
+                    nonlocal pruned_sessions, pruned_events
+                    blob_names.extend(self._blob_names_for_session(conn, session_key))
+                    conn.execute(
+                        "DELETE FROM session_event_raw_blobs WHERE session_key=?",
+                        (session_key,),
+                    )
+                    conn.execute(
+                        "DELETE FROM session_events WHERE session_key=?",
+                        (session_key,),
+                    )
+                    self._clear_usage_locked(conn, session_key)
+                    conn.execute(
+                        "DELETE FROM ingest_cursors WHERE session_key=?",
+                        (session_key,),
+                    )
+                    pruned_sessions += 1
+                    pruned_events += int(row_count)
+
+                remaining: list[tuple[str, float, int]] = []
+                age_cutoff = (current_now - keep_days * 86400.0) if keep_days > 0 else None
+                for row in activity_rows:
+                    key = str(row["session_key"])
+                    last_at = float(row["last_ingested_at"] or 0.0)
+                    row_count = int(row["row_count"] or 0)
+                    if key in protected:
+                        continue
+                    if age_cutoff is not None and last_at < age_cutoff:
+                        _evict_session(key, row_count)
+                    else:
+                        remaining.append((key, last_at, row_count))
+
+                if raw_days > 0 and remaining:
+                    raw_cutoff = current_now - raw_days * 86400.0
+                    for key, last_at, _ in remaining:
+                        if last_at >= raw_cutoff:
+                            continue
+                        session_blobs = self._blob_names_for_session(conn, key)
+                        raw_stats = conn.execute(
+                            "SELECT COUNT(*) AS cnt, COALESCE(SUM(length(CAST(raw AS BLOB))), 0) AS raw_bytes "
+                            "FROM session_events WHERE session_key=? AND raw IS NOT NULL",
+                            (key,),
+                        ).fetchone()
+                        cnt = int(raw_stats["cnt"] or 0) if raw_stats else 0
+                        raw_bytes = int(raw_stats["raw_bytes"] or 0) if raw_stats else 0
+                        blob_bytes_row = conn.execute(
+                            "SELECT COALESCE(SUM(byte_count), 0) AS bytes "
+                            "FROM session_event_raw_blobs WHERE session_key=?",
+                            (key,),
+                        ).fetchone()
+                        blob_bytes = int(blob_bytes_row["bytes"] or 0) if blob_bytes_row else 0
+                        if cnt == 0 and not session_blobs:
+                            continue
+                        if cnt > 0:
+                            conn.execute(
+                                "UPDATE session_events SET raw=NULL WHERE session_key=? AND raw IS NOT NULL",
+                                (key,),
+                            )
+                        if session_blobs:
+                            blob_names.extend(session_blobs)
+                            conn.execute(
+                                "DELETE FROM session_event_raw_blobs WHERE session_key=?",
+                                (key,),
+                            )
+                        reclaimed = raw_bytes + blob_bytes
+                        current_usage = self._session_usage_locked(conn, key)
+                        updated_usage = max(0, current_usage - reclaimed)
+                        conn.execute(
+                            "INSERT INTO session_event_storage_usage (session_key, byte_count) VALUES (?, ?) "
+                            "ON CONFLICT(session_key) DO UPDATE SET byte_count=excluded.byte_count",
+                            (key, updated_usage),
+                        )
+                        raw_stripped_sessions += 1
+                        raw_stripped_rows += cnt
+
+                if soft_cap > 0 and remaining:
+                    total_usage = self._total_usage_locked(conn)
+                    if total_usage > soft_cap:
+                        for key, _, row_count in remaining:
+                            if total_usage <= soft_cap:
+                                break
+                            session_bytes = self._session_usage_locked(conn, key)
+                            _evict_session(key, row_count)
+                            total_usage = max(0, total_usage - session_bytes)
+
+                conn.commit()
+                after_bytes = self._total_usage_locked(conn)
+                if pruned_sessions or raw_stripped_sessions:
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.Error:
+                        pass
+                    if vacuum:
+                        try:
+                            conn.execute("VACUUM")
+                        except sqlite3.Error:
+                            pass
+            if blob_names:
+                self._remove_blob_files(blob_names)
+
+        return {
+            "pruned_sessions": pruned_sessions,
+            "pruned_events": pruned_events,
+            "raw_stripped_sessions": raw_stripped_sessions,
+            "raw_stripped_rows": raw_stripped_rows,
+            "freed_bytes": max(0, before_bytes - after_bytes),
+            "remaining_bytes": after_bytes,
+        }

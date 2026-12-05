@@ -12,15 +12,22 @@ import json
 import os
 import re
 import stat
+import threading
 import unicodedata
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 try:  # Codex states a command as JavaScript; the transcript parser reads it.
-    from session_event_ingest import codex_exec_call as _codex_exec_call
+    from session_event_ingest import (
+        codex_exec_call as _codex_exec_call,
+        extract_antigravity_user_text as _extract_antigravity_user_text,
+        normalize_antigravity_tool_input as _normalize_antigravity_tool_input,
+    )
 except Exception:  # pragma: no cover - the parser is absent only in a broken install
     _codex_exec_call = None
+    _extract_antigravity_user_text = None
+    _normalize_antigravity_tool_input = None
 try:  # What a question tool asks and why a request failed, in one shape for every provider.
     from session_event_log import agent_questions as _agent_questions, error_line
 except Exception:  # pragma: no cover - absent only in a broken install
@@ -39,8 +46,13 @@ _MAX_PROCESS_RECORD_BYTES = 64 * 1024
 _MAX_CACHE_ENTRIES = 512
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
 
+_CACHE_LOCK = threading.Lock()
 # (provider, path, window) -> ((device, inode, size, mtime_ns), facts)
 _FACTS_CACHE: dict[tuple[str, str, int], tuple[tuple[int, int, int, int], dict]] = {}
+# path_str -> ((device, inode, size, mtime_ns), title_or_none)
+_OMP_TITLE_CACHE: dict[str, tuple[tuple[int, int, int, int], str | None]] = {}
+# path_str -> ((device, inode, size, mtime_ns), record_or_none)
+_CLAUDE_RECORD_CACHE: dict[str, tuple[tuple[int, int, int, int], dict | None]] = {}
 
 _CLAUDE_TURN_END_REASONS = frozenset({
     "end_turn", "stop_sequence", "max_tokens", "refusal",
@@ -180,6 +192,7 @@ class _Turn:
         self.state: str | None = None
         self.detail: str | None = None
         self.last_update: float | None = None
+        self.last_meaningful_turn_at: float | None = None
         self.turn_started_at: float | None = None
         self.model: str | None = None
         self.effort: str | None = None
@@ -194,6 +207,11 @@ class _Turn:
     def _touch(self, at: float | None) -> None:
         if at is not None:
             self.last_update = at
+
+    def note_meaningful(self, at: float | None) -> None:
+        if at is not None:
+            if self.last_meaningful_turn_at is None or at > self.last_meaningful_turn_at:
+                self.last_meaningful_turn_at = at
 
     def begin(self, at: float | None) -> None:
         self._pending.clear()
@@ -256,6 +274,7 @@ class _Turn:
             "tool": tool if self.state == "tool" else None,
             "detail": self.detail if busy else None,
             "last_update": self.last_update or fallback_update,
+            "last_meaningful_turn_at": self.last_meaningful_turn_at,
             "turn_started_at": self.turn_started_at if busy else None,
             "model": self.model,
             "effort": self.effort,
@@ -275,6 +294,27 @@ def _text_blocks(content) -> str:
         block["text"] for block in content
         if isinstance(block, dict) and isinstance(block.get("text"), str)
     )
+
+
+def _has_meaningful_assistant_text(content) -> bool:
+    texts: list[str] = []
+    if isinstance(content, str):
+        texts.append(content)
+    elif isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            block_type = str(block.get("type") or "text")
+            if block_type not in {"text", "input_text", "output_text"}:
+                continue
+            text = block.get("text") or block.get("content")
+            if isinstance(text, str):
+                texts.append(text)
+    for text in texts:
+        cleaned = text.strip()
+        if cleaned and cleaned != "." and not cleaned.startswith("<"):
+            return True
+    return False
 
 
 def _fold_claude(entries, turn: _Turn) -> None:
@@ -316,6 +356,8 @@ def _fold_claude(entries, turn: _Turn) -> None:
             if model and not model.startswith("<"):
                 turn.model = model
             turn.effort = _clean(entry.get("effort"), 32) or turn.effort
+            if _has_meaningful_assistant_text(content):
+                turn.note_meaningful(at)
             calls = [
                 block for block in content if isinstance(block, dict)
                 and block.get("type") == "tool_use"
@@ -397,6 +439,8 @@ def _fold_codex(entries, turn: _Turn) -> None:
             elif item == "message" and payload.get("role") == "assistant":
                 # An answer after an error: the turn went on.
                 turn.failed = None
+                if _has_meaningful_assistant_text(payload.get("content")):
+                    turn.note_meaningful(at)
 
 
 def _fold_omp(entries, turn: _Turn) -> None:
@@ -419,6 +463,8 @@ def _fold_omp(entries, turn: _Turn) -> None:
             turn.result(message.get("toolCallId"), at)
         elif role == "assistant":
             content = message.get("content")
+            if _has_meaningful_assistant_text(content):
+                turn.note_meaningful(at)
             calls = [
                 block for block in content if isinstance(block, dict)
                 and block.get("type") == "toolCall"
@@ -437,7 +483,78 @@ def _fold_omp(entries, turn: _Turn) -> None:
                 turn.end(at)
 
 
-_FOLDS = {"claude": _fold_claude, "codex": _fold_codex, "omp": _fold_omp}
+def _fold_antigravity(entries, turn: _Turn) -> None:
+    pending_call_ids: list[str] = []
+    for entry in entries:
+        source_kind = str(entry.get("source") or "").strip().upper()
+        step_type = str(entry.get("type") or "").strip().upper()
+        at = _epoch(entry.get("created_at"))
+        step_index = entry.get("step_index")
+        step_id = str(step_index) if isinstance(step_index, int) else "0"
+
+        if source_kind == "USER_EXPLICIT" and step_type == "USER_INPUT":
+            pending_call_ids.clear()
+            turn.begin(at)
+            raw_content = entry.get("content")
+            user_text = (
+                _extract_antigravity_user_text(raw_content)
+                if _extract_antigravity_user_text is not None
+                else str(raw_content or "").strip()
+            )
+            if user_text:
+                turn.note_meaningful(at)
+        elif source_kind == "MODEL" and step_type == "PLANNER_RESPONSE":
+            turn.model = _clean(entry.get("model"), 256) or turn.model
+            if isinstance(entry.get("content"), str) and entry.get("content").strip():
+                turn.note_meaningful(at)
+            raw_calls = entry.get("tool_calls")
+            if isinstance(raw_calls, str):
+                try:
+                    raw_calls = json.loads(raw_calls)
+                except (TypeError, ValueError):
+                    raw_calls = []
+            calls = [
+                call for call in (raw_calls if isinstance(raw_calls, list) else [])
+                if isinstance(call, dict) and str(call.get("name") or "").strip()
+            ]
+            if calls:
+                for idx, call in enumerate(calls):
+                    name = str(call.get("name") or "").strip()
+                    call_id = str(call.get("id") or f"agy-call-{step_id}-{idx}")
+                    pending_call_ids.append(call_id)
+                    raw_args = call.get("args")
+                    tool_input = (
+                        _normalize_antigravity_tool_input(name, raw_args)
+                        if _normalize_antigravity_tool_input is not None
+                        else (raw_args if isinstance(raw_args, dict) else {})
+                    )
+                    turn.call(
+                        call_id,
+                        name,
+                        tool_detail(name, tool_input),
+                        at,
+                        _asked(name, tool_input),
+                    )
+            else:
+                turn.end(at)
+        elif source_kind == "MODEL" and step_type == "GENERIC":
+            call_id = pending_call_ids.pop(0) if pending_call_ids else None
+            turn.result(call_id, at)
+        elif source_kind == "SYSTEM" and step_type == "ERROR_MESSAGE":
+            turn.fail(
+                entry.get("error") or entry.get("content"),
+                at,
+                calls=list(pending_call_ids),
+            )
+            pending_call_ids.clear()
+
+
+_FOLDS = {
+    "claude": _fold_claude,
+    "codex": _fold_codex,
+    "omp": _fold_omp,
+    "antigravity": _fold_antigravity,
+}
 
 
 def session_facts(provider: str, path, *, deep: bool = False) -> dict | None:
@@ -449,7 +566,8 @@ def session_facts(provider: str, path, *, deep: bool = False) -> dict | None:
         return None
     window = DEEP_TAIL_BYTES if deep else TAIL_BYTES
     cache_key = (provider, str(path), window)
-    cached = _FACTS_CACHE.get(cache_key)
+    with _CACHE_LOCK:
+        cached = _FACTS_CACHE.get(cache_key)
     if cached is not None:
         try:
             info = os.stat(path)
@@ -464,9 +582,10 @@ def session_facts(provider: str, path, *, deep: bool = False) -> dict | None:
     turn = _Turn()
     fold(_entries(lines), turn)
     facts = turn.facts(modified_at)
-    if len(_FACTS_CACHE) >= _MAX_CACHE_ENTRIES:
-        _FACTS_CACHE.clear()
-    _FACTS_CACHE[cache_key] = (file_key, facts)
+    with _CACHE_LOCK:
+        if len(_FACTS_CACHE) >= _MAX_CACHE_ENTRIES:
+            _FACTS_CACHE.clear()
+        _FACTS_CACHE[cache_key] = (file_key, facts)
     return dict(facts)
 
 
@@ -487,12 +606,53 @@ def omp_first_prompt(path) -> str | None:
 def omp_title(path) -> str | None:
     """The title at the head of an OMP session file. OMP rewrites that line in
     place once it has named the session, so it is read again on a change."""
-    read = _read_window(Path(path), 8192, from_end=False) if path else None
+    if not path:
+        return None
+    cache_key = str(path)
+    with _CACHE_LOCK:
+        cached = _OMP_TITLE_CACHE.get(cache_key)
+    if cached is not None:
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        if cached[0] == (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+            return cached[1]
+    read = _read_window(Path(path), 8192, from_end=False)
+    if read is None:
+        return None
+    lines, file_key, _ = read
+    title: str | None = None
+    for entry in _entries(lines):
+        if entry.get("type") == "title":
+            title = _title(entry.get("title"))
+            break
+    with _CACHE_LOCK:
+        if len(_OMP_TITLE_CACHE) >= _MAX_CACHE_ENTRIES:
+            _OMP_TITLE_CACHE.clear()
+        _OMP_TITLE_CACHE[cache_key] = (file_key, title)
+    return title
+
+
+def antigravity_first_prompt(path) -> str | None:
+    """First line of the first user request recorded in an Antigravity transcript."""
+    read = _read_window(Path(path), HEAD_BYTES, from_end=False) if path else None
     if read is None:
         return None
     for entry in _entries(read[0]):
-        if entry.get("type") == "title":
-            return _title(entry.get("title"))
+        if (
+            str(entry.get("source") or "").strip().upper() == "USER_EXPLICIT"
+            and str(entry.get("type") or "").strip().upper() == "USER_INPUT"
+        ):
+            raw = entry.get("content")
+            text = (
+                _extract_antigravity_user_text(raw)
+                if _extract_antigravity_user_text is not None
+                else str(raw or "")
+            )
+            line = _first_line(text, FIRST_PROMPT_MAX_CHARS)
+            if line:
+                return line
     return None
 
 
@@ -507,12 +667,24 @@ def claude_process_record(pid: int, *, home: Path | None = None) -> dict | None:
     if pid <= 0:
         return None
     path = (home or Path.home()) / ".claude" / "sessions" / f"{pid}.json"
+    cache_key = str(path)
+    with _CACHE_LOCK:
+        cached = _CLAUDE_RECORD_CACHE.get(cache_key)
+    if cached is not None:
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        if cached[0] == (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+            return dict(cached[1]) if cached[1] is not None else None
     descriptor = -1
+    file_key: tuple[int, int, int, int] | None = None
     try:
         descriptor = os.open(path, _OPEN_FLAGS)
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_PROCESS_RECORD_BYTES:
             return None
+        file_key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         record = json.loads(os.pread(descriptor, _MAX_PROCESS_RECORD_BYTES, 0))
     except (OSError, ValueError):
         return None
@@ -540,7 +712,7 @@ def claude_process_record(pid: int, *, home: Path | None = None) -> dict | None:
             return float(value) / 1000.0
         return None
 
-    return {
+    parsed = {
         "pid": pid,
         "session_id": session_id,
         "cwd": _clean(record.get("cwd"), 4096),
@@ -551,3 +723,9 @@ def claude_process_record(pid: int, *, home: Path | None = None) -> dict | None:
         "waiting_for": _clean(record.get("waitingFor"), 120),
         "path": str(path),
     }
+    if file_key is not None:
+        with _CACHE_LOCK:
+            if len(_CLAUDE_RECORD_CACHE) >= _MAX_CACHE_ENTRIES:
+                _CLAUDE_RECORD_CACHE.clear()
+            _CLAUDE_RECORD_CACHE[cache_key] = (file_key, parsed)
+    return dict(parsed)

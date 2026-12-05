@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -70,11 +71,16 @@ func run(args []string) int {
 	if defaultControlSocket == "" {
 		defaultControlSocket = filepath.Join(home, ".claude", "companion", "connectd-control.sock")
 	}
+	defaultPairlingControlSocket := strings.TrimSpace(os.Getenv("PAIRLING_CONTROL_SOCKET"))
+	if defaultPairlingControlSocket == "" {
+		defaultPairlingControlSocket = filepath.Join(home, ".claude", "companion", "control.sock")
+	}
 
 	upstreamRaw := fs.String("upstream", "http://127.0.0.1:7773", "Pairling daemon upstream URL")
 	listenAddr := fs.String("listen", ":7773", "tailnet-only service listen address")
 	statusAddr := fs.String("status-addr", "127.0.0.1:7774", "loopback status server address")
 	controlSocket := fs.String("control-socket", defaultControlSocket, "same-UID Unix status/control socket path")
+	pairlingControlSocket := fs.String("pairling-control-socket", defaultPairlingControlSocket, "pairlingd same-UID Unix control socket path")
 	stateDir := fs.String("state-dir", defaultStateDir, "tsnet state directory")
 	hostname := fs.String("hostname", defaultHostname, "tailnet hostname for this Pairling Connect node")
 	controlURL := fs.String("control-url", "", "advanced: custom Tailscale-compatible control server URL")
@@ -165,16 +171,17 @@ func run(args []string) int {
 		}
 	}
 
+	peerResolver := newTailscalePeerNodeResolver(func() (whoIsClient, error) {
+		return srv.LocalClient()
+	})
 	handler, err := gateway.NewHandler(gateway.Options{
-		Upstream:     upstream,
-		MaxBodyBytes: *maxBodyBytes,
-		Mode:         gateway.ExposureModePairlingConnect,
-		Logger:       gatewayLogger{store: statusStore},
-		RateLimiter:  gateway.NewMemoryRateLimiter(20, 5*time.Minute),
-		PeerNodeResolver: tailscalePeerNodeResolver{localClient: func() (whoIsClient, error) {
-			return srv.LocalClient()
-		}},
-		GatewayToken: gatewayToken,
+		Upstream:         upstream,
+		MaxBodyBytes:     *maxBodyBytes,
+		Mode:             gateway.ExposureModePairlingConnect,
+		Logger:           gatewayLogger{store: statusStore},
+		RateLimiter:      gateway.NewMemoryRateLimiter(20, 5*time.Minute),
+		PeerNodeResolver: peerResolver,
+		GatewayToken:     gatewayToken,
 	})
 	if err != nil {
 		log.Printf("cannot create gateway: %v", err)
@@ -189,7 +196,15 @@ func run(args []string) int {
 	}
 	defer srv.Close()
 	statusStore.SetListenerRunning(true)
-	go monitorTailnetState(ctx, srv, statusStore)
+	go monitorTailnetState(ctx, srv, statusStore, peerResolver)
+	go monitorUpstream(
+		ctx,
+		upstream,
+		*pairlingControlSocket,
+		statusStore,
+		upstreamHealthyProbeInterval,
+		upstreamRecoveryProbeInterval,
+	)
 
 	// Optional public Funnel listener for the pre-pair bootstrap claim, off by
 	// default. A SEPARATE handler in ExposureModeFunnelBootstrap,
@@ -267,6 +282,7 @@ func run(args []string) int {
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
@@ -276,11 +292,13 @@ func run(args []string) int {
 
 	select {
 	case <-ctx.Done():
+		peerResolver.Invalidate()
 		shutdownHTTPServer(server)
 		shutdownHTTPServer(funnelServer)
 		shutdownHTTPServer(sshServer)
 		return 0
 	case err := <-errCh:
+		peerResolver.Invalidate()
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			statusStore.SetLastError(err.Error())
 			log.Printf("tailnet server stopped: %v", err)
@@ -382,7 +400,13 @@ type gatewayLogger struct {
 }
 
 func (l gatewayLogger) Log(event gateway.Event) {
-	log.Printf("gateway method=%s path=%s status=%d outcome=%s", event.Method, event.Path, event.Status, event.Outcome)
+	isQuietChunk := event.Method == http.MethodPut &&
+		strings.HasPrefix(event.Path, "/pairdrop/uploads/") &&
+		strings.HasSuffix(event.Path, "/bytes") &&
+		event.Status >= 200 && event.Status < 300
+	if !isQuietChunk {
+		log.Printf("gateway method=%s path=%s status=%d outcome=%s", event.Method, event.Path, event.Status, event.Outcome)
+	}
 	if l.store != nil {
 		l.store.RecordGatewayEvent(event.Method, event.Path, event.Status, event.Outcome)
 	}
@@ -634,17 +658,26 @@ func shutdownHTTPServer(server *http.Server) {
 }
 
 type internalHookTokenCache struct {
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	home      string
 	token     string
 	checkedAt time.Time
 }
 
 func (cache *internalHookTokenCache) load() string {
+	now := time.Now()
+	cache.mu.RLock()
+	if !cache.checkedAt.IsZero() && now.Sub(cache.checkedAt) < 30*time.Second && cache.token != "" {
+		token := cache.token
+		cache.mu.RUnlock()
+		return token
+	}
+	cache.mu.RUnlock()
+
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	now := time.Now()
-	if !cache.checkedAt.IsZero() && now.Sub(cache.checkedAt) < time.Second {
+	now = time.Now()
+	if !cache.checkedAt.IsZero() && now.Sub(cache.checkedAt) < 30*time.Second && cache.token != "" {
 		return cache.token
 	}
 	cache.token = loadInternalHookToken(cache.home)
@@ -682,13 +715,16 @@ func monitorTailnetState(
 	ctx context.Context,
 	srv *tsnet.Server,
 	store *status.Store,
+	peerResolver tailscalePeerNodeResolver,
 ) {
 	for {
 		if ctx.Err() != nil {
+			peerResolver.Invalidate()
 			return
 		}
 		localClient, err := srv.LocalClient()
 		if err != nil {
+			peerResolver.Invalidate()
 			store.SetTailnetIP("")
 			store.SetTailnetIdentity("", nil, nil)
 			store.SetAuthPending("")
@@ -706,6 +742,7 @@ func monitorTailnetState(
 				ipn.NotifyInitialHealthState,
 		)
 		if err != nil {
+			peerResolver.Invalidate()
 			select {
 			case <-ctx.Done():
 				return
@@ -713,14 +750,16 @@ func monitorTailnetState(
 				continue
 			}
 		}
-		refreshTailnetStatus(ctx, srv, store)
+		refreshTailnetStatus(ctx, srv, store, peerResolver)
 		for {
 			notification, err := watcher.Next()
 			if err != nil {
+				peerResolver.Invalidate()
 				_ = watcher.Close()
 				break
 			}
 			if notification.ErrMessage != nil {
+				peerResolver.Invalidate()
 				store.SetTailnetIP("")
 				store.SetTailnetIdentity("", nil, nil)
 				store.SetAuthPending(*notification.ErrMessage)
@@ -728,13 +767,15 @@ func monitorTailnetState(
 			if notification.State != nil {
 				switch *notification.State {
 				case ipn.Running:
-					refreshTailnetStatus(ctx, srv, store)
+					refreshTailnetStatus(ctx, srv, store, peerResolver)
 				case ipn.NeedsLogin, ipn.NeedsMachineAuth,
 					ipn.Stopped, ipn.NoState:
+					peerResolver.Invalidate()
 					store.SetTailnetIP("")
 					store.SetTailnetIdentity("", nil, nil)
 					store.SetAuthPending("")
 				case ipn.Starting, ipn.InUseOtherUser:
+					peerResolver.Invalidate()
 					store.SetTailnetIP("")
 					store.SetTailnetIdentity("", nil, nil)
 				}
@@ -742,11 +783,15 @@ func monitorTailnetState(
 			if notification.NetMap != nil ||
 				notification.SelfChange != nil ||
 				notification.LoginFinished != nil {
-				refreshTailnetStatus(ctx, srv, store)
+				if notification.SelfChange != nil || notification.LoginFinished != nil {
+					peerResolver.Invalidate()
+				}
+				refreshTailnetStatus(ctx, srv, store, peerResolver)
 			}
 		}
 		select {
 		case <-ctx.Done():
+			peerResolver.Invalidate()
 			return
 		case <-time.After(time.Second):
 		}
@@ -757,9 +802,11 @@ func refreshTailnetStatus(
 	ctx context.Context,
 	srv *tsnet.Server,
 	store *status.Store,
+	peerResolver tailscalePeerNodeResolver,
 ) {
 	localClient, err := srv.LocalClient()
 	if err != nil {
+		peerResolver.Invalidate()
 		return
 	}
 	if lock, err := localClient.NetworkLockStatus(ctx); err == nil {
@@ -785,6 +832,7 @@ func refreshTailnetStatus(
 		store.SetAuthenticated()
 		return
 	}
+	peerResolver.Invalidate()
 	store.SetTailnetIP("")
 	store.SetTailnetIdentity("", nil, nil)
 }
@@ -799,11 +847,154 @@ type whoIsClient interface {
 	WhoIs(ctx context.Context, remoteAddr string) (*apitype.WhoIsResponse, error)
 }
 
+const (
+	defaultWhoIsCacheMaxEntries = 512
+	defaultWhoIsCacheTTL        = 60 * time.Second
+)
+
+type whoIsCacheEntry struct {
+	nodeID     string
+	provenance string
+	expiresAt  time.Time
+}
+
+type whoIsCache struct {
+	mu         sync.RWMutex
+	entries    map[string]whoIsCacheEntry
+	maxEntries int
+	ttl        time.Duration
+	now        func() time.Time
+}
+
+func newWhoIsCache(maxEntries int, ttl time.Duration) *whoIsCache {
+	if maxEntries <= 0 {
+		maxEntries = defaultWhoIsCacheMaxEntries
+	}
+	if ttl <= 0 {
+		ttl = defaultWhoIsCacheTTL
+	}
+	return &whoIsCache{
+		entries:    make(map[string]whoIsCacheEntry),
+		maxEntries: maxEntries,
+		ttl:        ttl,
+		now:        time.Now,
+	}
+}
+
+func normalizeWhoIsRemoteKey(remoteAddr string) string {
+	trimmed := strings.TrimSpace(remoteAddr)
+	if trimmed == "" {
+		return ""
+	}
+	if ap, err := netip.ParseAddrPort(trimmed); err == nil {
+		return ap.Addr().Unmap().String()
+	}
+	if host, _, err := net.SplitHostPort(trimmed); err == nil {
+		if addr, addrErr := netip.ParseAddr(strings.TrimSpace(host)); addrErr == nil {
+			return addr.Unmap().String()
+		}
+		return strings.ToLower(strings.TrimSpace(host))
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.Unmap().String()
+	}
+	return strings.ToLower(trimmed)
+}
+
+func (c *whoIsCache) get(key string) (string, string, bool) {
+	if c == nil || key == "" {
+		return "", "", false
+	}
+	now := c.now()
+	c.mu.RLock()
+	entry, exists := c.entries[key]
+	c.mu.RUnlock()
+	if !exists {
+		return "", "", false
+	}
+	if !entry.expiresAt.After(now) {
+		c.mu.Lock()
+		if cur, ok := c.entries[key]; ok && !cur.expiresAt.After(now) {
+			delete(c.entries, key)
+		}
+		c.mu.Unlock()
+		return "", "", false
+	}
+	return entry.nodeID, entry.provenance, true
+}
+
+func (c *whoIsCache) put(key, nodeID, provenance string) {
+	if c == nil || key == "" || nodeID == "" {
+		return
+	}
+	now := c.now()
+	expiresAt := now.Add(c.ttl)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]whoIsCacheEntry)
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxEntries {
+		for k, v := range c.entries {
+			if !v.expiresAt.After(now) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= c.maxEntries {
+			oldestKey := ""
+			var oldestExpiry time.Time
+			for k, v := range c.entries {
+				if oldestKey == "" || v.expiresAt.Before(oldestExpiry) {
+					oldestKey = k
+					oldestExpiry = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.entries, oldestKey)
+			}
+		}
+	}
+	c.entries[key] = whoIsCacheEntry{
+		nodeID:     nodeID,
+		provenance: provenance,
+		expiresAt:  expiresAt,
+	}
+}
+
+func (c *whoIsCache) invalidate() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
 type tailscalePeerNodeResolver struct {
 	localClient func() (whoIsClient, error)
+	cache       *whoIsCache
+}
+
+func newTailscalePeerNodeResolver(localClient func() (whoIsClient, error)) tailscalePeerNodeResolver {
+	return tailscalePeerNodeResolver{
+		localClient: localClient,
+		cache:       newWhoIsCache(defaultWhoIsCacheMaxEntries, defaultWhoIsCacheTTL),
+	}
+}
+
+func (r tailscalePeerNodeResolver) Invalidate() {
+	if r.cache != nil {
+		r.cache.invalidate()
+	}
 }
 
 func (r tailscalePeerNodeResolver) PeerNodeID(ctx context.Context, remoteAddr string) (string, string, bool) {
+	cacheKey := normalizeWhoIsRemoteKey(remoteAddr)
+	if r.cache != nil && cacheKey != "" {
+		if nodeID, provenance, ok := r.cache.get(cacheKey); ok {
+			return nodeID, provenance, true
+		}
+	}
 	if r.localClient == nil {
 		return "", "", false
 	}
@@ -813,9 +1004,14 @@ func (r tailscalePeerNodeResolver) PeerNodeID(ctx context.Context, remoteAddr st
 	}
 	who, err := lc.WhoIs(ctx, remoteAddr)
 	if err != nil {
+		// Never cache transient WhoIs failures so subsequent requests recover immediately.
 		return "", "", false
 	}
-	return peerNodeIDFromWhoIs(who)
+	nodeID, provenance, ok := peerNodeIDFromWhoIs(who)
+	if ok && r.cache != nil && cacheKey != "" {
+		r.cache.put(cacheKey, nodeID, provenance)
+	}
+	return nodeID, provenance, ok
 }
 
 // peerNodeIDFromWhoIs resolves a peer's tailnet node ID and its provenance from
@@ -875,4 +1071,134 @@ func nodeIdentityFromStatus(st *ipnstate.Status) NodeIdentity {
 		}
 	}
 	return identity
+}
+
+const (
+	upstreamHealthyProbeInterval  = 30 * time.Second
+	upstreamRecoveryProbeInterval = 5 * time.Second
+	upstreamProbeTimeout          = 3 * time.Second
+)
+
+func monitorUpstream(
+	ctx context.Context,
+	upstream *url.URL,
+	pairlingControlSocket string,
+	store *status.Store,
+	healthyInterval time.Duration,
+	unhealthyInterval time.Duration,
+) {
+	if healthyInterval <= 0 {
+		healthyInterval = upstreamHealthyProbeInterval
+	}
+	if unhealthyInterval <= 0 {
+		unhealthyInterval = upstreamRecoveryProbeInterval
+	}
+
+	probeOnce := func() bool {
+		return refreshUpstreamStatus(ctx, upstream, pairlingControlSocket, store)
+	}
+
+	healthy := probeOnce()
+	// On startup (or right when recovering), complete the recovery proof streak
+	// without making diagnostics wait a full steady-state interval.
+	if healthy && !store.Snapshot().GatewayHealthy {
+		for attempt := 1; attempt < status.GatewayRecoveryProofs; attempt++ {
+			if ctx.Err() != nil {
+				return
+			}
+			if !probeOnce() {
+				healthy = false
+				break
+			}
+			if store.Snapshot().GatewayHealthy {
+				break
+			}
+		}
+	}
+
+	nextDelay := func(ok bool) time.Duration {
+		if ok && store.Snapshot().GatewayHealthy {
+			return healthyInterval
+		}
+		return unhealthyInterval
+	}
+
+	timer := time.NewTimer(nextDelay(healthy))
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			healthy = probeOnce()
+			timer.Reset(nextDelay(healthy))
+		}
+	}
+}
+
+func refreshUpstreamStatus(
+	ctx context.Context,
+	upstream *url.URL,
+	pairlingControlSocket string,
+	store *status.Store,
+) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, upstreamProbeTimeout)
+	defer cancel()
+
+	socketPath := strings.TrimSpace(pairlingControlSocket)
+	if socketPath != "" {
+		if probePairlingRoute(probeCtx, socketPath, store) {
+			store.SetUpstreamReachable(true)
+			return true
+		}
+		if _, err := os.Lstat(socketPath); err == nil {
+			// The Unix control socket exists, so a failed /routez proof means
+			// upstream semantic readiness failed even if TCP accepts connections.
+			store.SetUpstreamReachable(false)
+			return false
+		}
+	}
+
+	if probeUpstreamReadyz(probeCtx, upstream) {
+		store.SetUpstreamReachable(true)
+		return true
+	}
+	store.SetUpstreamReachable(false)
+	return false
+}
+
+func probeUpstreamReadyz(ctx context.Context, upstream *url.URL) bool {
+	if upstream == nil {
+		return false
+	}
+	target := *upstream
+	target.Path = "/readyz"
+	target.RawPath = ""
+	target.RawQuery = ""
+	target.Fragment = ""
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return false
+	}
+	client := &http.Client{Timeout: upstreamProbeTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
+	if err != nil || len(body) > 64<<10 {
+		return false
+	}
+	var payload struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false
+	}
+	return payload.OK
 }

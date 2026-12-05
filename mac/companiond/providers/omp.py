@@ -6,8 +6,10 @@ import math
 import os
 import re
 import stat
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -60,6 +62,26 @@ _SESSION_METADATA_CACHE: dict[str, _SessionMetadataCacheEntry] = {}
 # Canonical path -> ((device, inode, size, mtime_ns), state or None).
 _SESSION_TURN_STATE_CACHE: dict[str, tuple[tuple[int, int, int, int], dict | None]] = {}
 
+_MAX_SESSION_HEADER_CACHE_ENTRIES = 4096
+_MAX_SAVED_SESSION_DIR_CACHE_ENTRIES = 1024
+_SAVED_SESSION_DIR_CACHE_TTL_SECONDS = 5.0
+_OMP_SESSION_SCAN_CACHE_LOCK = threading.Lock()
+# Keyed by (str(path), st_mtime_ns, st_size, st_ino) -> (header_tuple_or_None, resolved_path_str_or_None).
+_SESSION_HEADER_CACHE: OrderedDict[
+    tuple[str, int, int, int],
+    tuple[tuple[str, str, str | None] | None, str | None],
+] = OrderedDict()
+# Keyed by (dir_path_str, st_dev, st_ino, st_mtime_ns) -> (expires_at_monotonic, total_entries, jsonl_paths).
+_SAVED_SESSION_DIR_CACHE: OrderedDict[
+    tuple[str, int, int, int],
+    tuple[float, int, tuple[str, ...]],
+] = OrderedDict()
+# Keyed by (root_path_str, st_dev, st_ino, st_mtime_ns) -> (expires_at_monotonic, subdir_paths).
+_SAVED_SESSION_ROOT_CACHE: OrderedDict[
+    tuple[str, int, int, int],
+    tuple[float, tuple[str, ...]],
+] = OrderedDict()
+
 
 @dataclass(frozen=True)
 class OmpTerminalRecord:
@@ -95,14 +117,14 @@ def _canonical_existing_path(path: Path) -> Path | None:
         return None
 
 
-def _session_header(path: Path) -> tuple[str, str, str | None] | None:
+def _parse_session_header_file(path: Path) -> tuple[tuple[str, str, str | None] | None, os.stat_result | None]:
     descriptor = -1
     try:
         flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, flags)
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode):
-            return None
+            return None, None
         title = None
         consumed = 0
         with os.fdopen(descriptor, "rb", closefd=True) as handle:
@@ -110,18 +132,18 @@ def _session_header(path: Path) -> tuple[str, str, str | None] | None:
             for _ in range(64):
                 remaining = _MAX_SESSION_HEADER_BYTES - consumed
                 if remaining <= 0:
-                    return None
+                    return None, metadata
                 raw_line = handle.readline(remaining + 1)
                 if not raw_line or len(raw_line) > remaining:
-                    return None
+                    return None, metadata
                 consumed += len(raw_line)
                 line = raw_line.decode("utf-8")
                 try:
                     payload = json.loads(line)
                 except json.JSONDecodeError:
-                    return None
+                    return None, metadata
                 if not isinstance(payload, dict):
-                    return None
+                    return None, metadata
                 if payload.get("type") == "title":
                     value = payload.get("title")
                     if isinstance(value, str) and value.strip():
@@ -130,22 +152,73 @@ def _session_header(path: Path) -> tuple[str, str, str | None] | None:
                 if payload.get("type") != "session":
                     continue
                 if payload.get("version") not in _SUPPORTED_SESSION_VERSIONS:
-                    return None
+                    return None, metadata
                 raw_id = payload.get("id")
                 raw_cwd = payload.get("cwd")
                 if not isinstance(raw_id, str) or not isinstance(raw_cwd, str):
-                    return None
+                    return None, metadata
                 try:
                     session_id = str(uuid.UUID(raw_id))
                 except ValueError:
-                    return None
-                return session_id, raw_cwd, title
+                    return None, metadata
+                return (session_id, raw_cwd, title), metadata
+        return None, metadata
     except (OSError, UnicodeError):
-        return None
+        return None, None
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    return None
+
+
+def _session_header_cached(
+    path: Path,
+    *,
+    stat_meta: os.stat_result | None = None,
+) -> tuple[tuple[str, str, str | None] | None, str | None]:
+    try:
+        meta = stat_meta if stat_meta is not None else os.lstat(path)
+    except OSError:
+        return None, None
+    if not stat.S_ISREG(meta.st_mode):
+        return None, None
+    cache_key = (
+        str(path),
+        int(meta.st_mtime_ns),
+        int(meta.st_size),
+        int(meta.st_ino),
+    )
+    with _OMP_SESSION_SCAN_CACHE_LOCK:
+        cached = _SESSION_HEADER_CACHE.get(cache_key)
+        if cached is not None:
+            _SESSION_HEADER_CACHE.move_to_end(cache_key)
+            return cached
+
+    header, opened_meta = _parse_session_header_file(path)
+    if opened_meta is None:
+        return None, None
+    resolved = _canonical_existing_path(path)
+    resolved_str = str(resolved) if resolved is not None else None
+    actual_key = (
+        str(path),
+        int(opened_meta.st_mtime_ns),
+        int(opened_meta.st_size),
+        int(opened_meta.st_ino),
+    )
+    entry_val = (header, resolved_str)
+    with _OMP_SESSION_SCAN_CACHE_LOCK:
+        _SESSION_HEADER_CACHE[actual_key] = entry_val
+        _SESSION_HEADER_CACHE.move_to_end(actual_key)
+        while len(_SESSION_HEADER_CACHE) > _MAX_SESSION_HEADER_CACHE_ENTRIES:
+            _SESSION_HEADER_CACHE.popitem(last=False)
+    return entry_val
+
+
+def _session_header(path: Path) -> tuple[str, str, str | None] | None:
+    header, _ = _session_header_cached(path)
+    return header
+
+
+_DEFAULT_SESSION_HEADER_FN = _session_header
 
 def session_runtime_metadata(path: Path) -> dict[str, str | None]:
     """Read the latest explicit model and effort from an append-only OMP JSONL."""
@@ -493,6 +566,112 @@ def terminal_session_records(*, home: Path | None = None) -> list[OmpTerminalRec
     ]
 
 
+def _list_saved_session_subdirs(sessions_root: Path, now: float) -> tuple[str, ...]:
+    try:
+        root_stat = os.lstat(sessions_root)
+    except OSError:
+        return ()
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return ()
+    root_key = (
+        str(sessions_root),
+        int(root_stat.st_dev),
+        int(root_stat.st_ino),
+        int(root_stat.st_mtime_ns),
+    )
+    with _OMP_SESSION_SCAN_CACHE_LOCK:
+        cached = _SAVED_SESSION_ROOT_CACHE.get(root_key)
+        if cached is not None and cached[0] > now:
+            _SAVED_SESSION_ROOT_CACHE.move_to_end(root_key)
+            return cached[1]
+    subdirs: list[str] = []
+    examined_directories = 0
+    try:
+        with os.scandir(sessions_root) as directories:
+            for directory in directories:
+                if examined_directories >= _MAX_TERMINAL_RECORDS:
+                    break
+                examined_directories += 1
+                try:
+                    if not directory.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                subdirs.append(directory.path)
+    except OSError:
+        return ()
+    result = tuple(subdirs)
+    with _OMP_SESSION_SCAN_CACHE_LOCK:
+        _SAVED_SESSION_ROOT_CACHE[root_key] = (
+            now + _SAVED_SESSION_DIR_CACHE_TTL_SECONDS,
+            result,
+        )
+        _SAVED_SESSION_ROOT_CACHE.move_to_end(root_key)
+        while len(_SAVED_SESSION_ROOT_CACHE) > _MAX_SAVED_SESSION_DIR_CACHE_ENTRIES:
+            _SAVED_SESSION_ROOT_CACHE.popitem(last=False)
+    return result
+
+
+def _list_saved_session_dir_files(
+    dir_path: str,
+    remaining_budget: int,
+    now: float,
+) -> tuple[int, tuple[str, ...]]:
+    if remaining_budget <= 0:
+        return 0, ()
+    try:
+        dir_stat = os.lstat(dir_path)
+    except OSError:
+        return 0, ()
+    if not stat.S_ISDIR(dir_stat.st_mode):
+        return 0, ()
+    dir_key = (
+        dir_path,
+        int(dir_stat.st_dev),
+        int(dir_stat.st_ino),
+        int(dir_stat.st_mtime_ns),
+    )
+    with _OMP_SESSION_SCAN_CACHE_LOCK:
+        cached = _SAVED_SESSION_DIR_CACHE.get(dir_key)
+        if cached is not None and cached[0] > now:
+            _, cached_examined, cached_paths = cached
+            if cached_examined <= remaining_budget:
+                _SAVED_SESSION_DIR_CACHE.move_to_end(dir_key)
+                return cached_examined, cached_paths
+    jsonl_paths: list[str] = []
+    examined = 0
+    capped = False
+    try:
+        with os.scandir(dir_path) as files:
+            for entry in files:
+                if examined >= remaining_budget:
+                    capped = True
+                    break
+                examined += 1
+                if not entry.name.endswith(".jsonl"):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                jsonl_paths.append(entry.path)
+    except OSError:
+        return examined, ()
+    result = tuple(jsonl_paths)
+    if not capped:
+        with _OMP_SESSION_SCAN_CACHE_LOCK:
+            _SAVED_SESSION_DIR_CACHE[dir_key] = (
+                now + _SAVED_SESSION_DIR_CACHE_TTL_SECONDS,
+                examined,
+                result,
+            )
+            _SAVED_SESSION_DIR_CACHE.move_to_end(dir_key)
+            while len(_SAVED_SESSION_DIR_CACHE) > _MAX_SAVED_SESSION_DIR_CACHE_ENTRIES:
+                _SAVED_SESSION_DIR_CACHE.popitem(last=False)
+    return examined, result
+
+
 def saved_sessions(
     *,
     home: Path | None = None,
@@ -508,74 +687,77 @@ def saved_sessions(
     if project and (canonical_project is None or not canonical_project.is_dir()):
         return []
     result_limit = max(1, min(int(limit), 200))
-    candidates: list[OmpSavedSession] = []
-    examined_directories = 0
-    examined_files = 0
-    try:
-        with os.scandir(sessions_root) as directories:
-            for directory in directories:
-                if examined_directories >= _MAX_TERMINAL_RECORDS:
-                    break
-                examined_directories += 1
-                try:
-                    if not directory.is_dir(follow_symlinks=False):
-                        continue
-                except OSError:
-                    continue
-                try:
-                    with os.scandir(directory.path) as files:
-                        for entry in files:
-                            if examined_files >= 4096:
-                                break
-                            examined_files += 1
-                            if not entry.name.endswith(".jsonl"):
-                                continue
-                            try:
-                                if not entry.is_file(follow_symlinks=False):
-                                    continue
-                                metadata = entry.stat(follow_symlinks=False)
-                            except OSError:
-                                continue
-                            session_path = Path(entry.path)
-                            header = _session_header(session_path)
-                            if header is None:
-                                continue
-                            session_id, raw_cwd, title = header
-                            header_project = _canonical_existing_path(Path(raw_cwd))
-                            if (
-                                header_project is None
-                                or not header_project.is_dir()
-                                or (canonical_project is not None and header_project != canonical_project)
-                            ):
-                                continue
-                            resolved_session = _canonical_existing_path(session_path)
-                            if (
-                                resolved_session is None
-                                or not resolved_session.is_relative_to(sessions_root)
-                            ):
-                                continue
-                            candidates.append(OmpSavedSession(
-                                session_id=session_id,
-                                project=str(header_project),
-                                session_path=str(resolved_session),
-                                title=title,
-                                modified_at=metadata.st_mtime,
-                            ))
-                except OSError:
-                    continue
-                if examined_files >= 4096:
-                    break
-    except OSError:
+    now = time.monotonic()
+    subdirs = _list_saved_session_subdirs(sessions_root, now)
+    if not subdirs:
         return []
 
-    candidates.sort(key=lambda item: item.modified_at, reverse=True)
+    stat_candidates: list[tuple[int, os.stat_result, str]] = []
+    examined_files = 0
+    for dir_path in subdirs:
+        if examined_files >= 4096:
+            break
+        dir_examined, jsonl_paths = _list_saved_session_dir_files(
+            dir_path, 4096 - examined_files, now
+        )
+        examined_files += dir_examined
+        for raw_path in jsonl_paths:
+            try:
+                metadata = os.lstat(raw_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(metadata.st_mode):
+                continue
+            stat_candidates.append((int(metadata.st_mtime_ns), metadata, raw_path))
+
+    stat_candidates.sort(key=lambda item: item[0], reverse=True)
+
+    use_default_header_reader = _session_header is _DEFAULT_SESSION_HEADER_FN
+    project_cache: dict[str, Path | None] = {}
     unique: list[OmpSavedSession] = []
     seen: set[str] = set()
-    for candidate in candidates:
-        if candidate.session_id in seen:
+    for _, metadata, raw_path in stat_candidates:
+        session_path = Path(raw_path)
+        if use_default_header_reader:
+            header, resolved_session_str = _session_header_cached(
+                session_path, stat_meta=metadata
+            )
+        else:
+            header = _session_header(session_path)
+            resolved_p = _canonical_existing_path(session_path)
+            resolved_session_str = str(resolved_p) if resolved_p is not None else None
+        if header is None or resolved_session_str is None:
             continue
-        seen.add(candidate.session_id)
-        unique.append(candidate)
+        session_id, raw_cwd, title = header
+        if session_id in seen:
+            continue
+        if raw_cwd in project_cache:
+            header_project = project_cache[raw_cwd]
+        else:
+            resolved_proj = _canonical_existing_path(Path(raw_cwd))
+            header_project = (
+                resolved_proj
+                if resolved_proj is not None and resolved_proj.is_dir()
+                else None
+            )
+            project_cache[raw_cwd] = header_project
+        if header_project is None or (
+            canonical_project is not None and header_project != canonical_project
+        ):
+            continue
+        resolved_session = Path(resolved_session_str)
+        if not resolved_session.is_relative_to(sessions_root):
+            continue
+        seen.add(session_id)
+        unique.append(
+            OmpSavedSession(
+                session_id=session_id,
+                project=str(header_project),
+                session_path=resolved_session_str,
+                title=title,
+                modified_at=metadata.st_mtime,
+            )
+        )
         if len(unique) >= result_limit:
             break
     return unique
@@ -852,6 +1034,7 @@ class OmpProviderAdapter(ProviderAdapter):
             "terminal_surface",
             "terminal_control",
             "send_text",
+            "upload",
             "interrupt",
             "terminate",
             "resume",
@@ -868,17 +1051,28 @@ class OmpProviderAdapter(ProviderAdapter):
 
     def probe(self) -> ProviderProbeResult:
         env_var = _ENTRY.env_override if _ENTRY is not None else "PAIRLING_OMP_BIN"
+        version_command = (
+            list(_ENTRY.version_command) if _ENTRY is not None else ["--version"]
+        )
         resolved = resolve_executable("omp", self.candidates, env_var=env_var)
         installed = resolved is not None
         config_path = self.home / ".omp" / "agent" / "config.yml"
-        managed_probe = None
-        if installed and _ENTRY is not None:
-            from .acp import AcpProviderAdapter
-
-            managed_probe = AcpProviderAdapter(_ENTRY, home=self.home).probe()
-        managed_launchable = bool(
-            managed_probe is not None and managed_probe.availability.launchable
+        raw_version = (
+            cli_version(resolved.path, version_command) if resolved is not None else None
         )
+        version: str | None = None
+        if isinstance(raw_version, str) and raw_version:
+            version_match = re.fullmatch(r"(?:omp/)?(\d+\.\d+\.\d+)", raw_version.strip())
+            version = version_match.group(1) if version_match is not None else None
+        managed_launchable = False
+        managed_has_files = False
+        if installed and _ENTRY is not None:
+            from .acp_profiles import AcpLaunchProfile, reviewed_acp_profile
+
+            profile = reviewed_acp_profile("omp", version or "", "stable")
+            if isinstance(profile, AcpLaunchProfile):
+                managed_launchable = True
+                managed_has_files = bool(profile.managed_files)
         terminal_launchable = bool(
             installed and self.descriptor.terminal_launch is not None
         )
@@ -893,6 +1087,7 @@ class OmpProviderAdapter(ProviderAdapter):
             "terminal_surface",
             "terminal_control",
             "send_text",
+            "upload",
             "interrupt",
             "terminate",
             "resume",
@@ -903,9 +1098,15 @@ class OmpProviderAdapter(ProviderAdapter):
                 "OMP CLI not found in configured, known, or daemon PATH locations",
             )
             setup_actions = ("install_cli",)
-        elif managed_probe is not None:
-            notes = managed_probe.availability.notes
-            setup_actions = managed_probe.availability.setup_actions
+        elif managed_launchable:
+            notes = (
+                "ACP profile detected; managed launch and live capability "
+                "attestation remain required.",
+            )
+            setup_actions = ()
+        elif _ENTRY is not None:
+            notes = ("This provider has no implemented ACP launch profile.",)
+            setup_actions = ("provider_profile_required",)
         else:
             notes = ("OMP has no reviewed managed launch entry.",)
             setup_actions = ("provider_review_required",)
@@ -924,8 +1125,8 @@ class OmpProviderAdapter(ProviderAdapter):
                 auth_state="unknown" if installed else "missing_cli",
                 config_state=(
                     "pairling_managed"
-                    if managed_launchable
-                    else ("ready" if config_path.is_file() else "missing")
+                    if managed_launchable and managed_has_files
+                    else ("ready" if managed_launchable or config_path.is_file() else "missing")
                 ),
                 readable_sessions=0,
                 live_sessions=0,
@@ -937,11 +1138,7 @@ class OmpProviderAdapter(ProviderAdapter):
             diagnostics=ProviderDiagnostics(
                 cli_path=str(resolved.path) if resolved else None,
                 cli_path_source=resolved.source if resolved else None,
-                version=(
-                    managed_probe.diagnostics.version
-                    if managed_probe is not None
-                    else (cli_version(resolved.path) if resolved else None)
-                ),
+                version=version,
                 config_path=str(config_path),
                 config_exists=config_path.is_file(),
             ),

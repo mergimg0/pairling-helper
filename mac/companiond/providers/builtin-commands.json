@@ -18,7 +18,11 @@
         {"name": "/config",    "description": "Edit Claude Code config", "args": null},
         {"name": "/login",     "description": "Authenticate with Anthropic", "args": null},
         {"name": "/logout",    "description": "Sign out", "args": null},
-        {"name": "/mcp",       "description": "Inspect MCP server diagnostics", "args": null},
+        {"name": "/mcp",       "description": "Inspect and restart MCP servers", "args": null},
+        {"name": "/permissions", "description": "View and edit Claude Code permission rules", "args": null},
+        {"name": "/hooks",     "description": "View and edit Claude Code lifecycle hooks", "args": null},
+        {"name": "/memory",    "description": "Browse, create, and edit project memory entries", "args": null},
+        {"name": "/rename",    "description": "Rename this session", "args": "<name>"},
         {"name": "/agents",    "description": "List or run agents", "args": null},
         {"name": "/tools",     "description": "List available tools", "args": null},
         {"name": "/skills",    "description": "List available skills", "args": null},
@@ -38,6 +42,29 @@
         {"name": "/mcp", "description": "Inspect Codex MCP server diagnostics", "args": null},
         {"name": "/quit", "description": "Exit the Codex session", "args": null},
         {"name": "/exit", "description": "Exit the Codex session", "args": null}
+      ]
+    },
+    "omp": {
+      "verified_version": "0.1.0",
+      "commands": [
+        {"name": "/help", "description": "Show Oh My Pi help", "args": null},
+        {"name": "/model", "description": "Switch active OMP model", "args": "<model>"},
+        {"name": "/effort", "description": "Set thinking effort level", "args": "<level>"},
+        {"name": "/compact", "description": "Compact conversation context", "args": null},
+        {"name": "/clear", "description": "Clear conversation context", "args": null},
+        {"name": "/resume", "description": "Resume a previous OMP session", "args": "<session_id>"},
+        {"name": "/status", "description": "Show OMP session status", "args": null},
+        {"name": "/exit", "description": "Exit OMP session", "args": null}
+      ]
+    },
+    "antigravity": {
+      "verified_version": "1.0.0",
+      "commands": [
+        {"name": "/help", "description": "Show Antigravity commands", "args": null},
+        {"name": "/plan", "description": "Create a step-by-step plan", "args": null},
+        {"name": "/compact", "description": "Compact conversation context", "args": null},
+        {"name": "/status", "description": "Show session status", "args": null},
+        {"name": "/resume", "description": "Resume a previous session", "args": "<session_id>"}
       ]
     }
   }

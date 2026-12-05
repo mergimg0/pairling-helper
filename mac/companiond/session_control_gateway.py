@@ -2672,6 +2672,29 @@ class SessionControlGateway:
             "terminal": terminal,
         }
 
+    def protocol_event_wake_seq(self, protocol_session_id: str) -> int:
+        fn = getattr(self.store, "protocol_event_wake_seq", None)
+        return int(fn(protocol_session_id)) if callable(fn) else 0
+
+    def wait_for_protocol_events(
+        self,
+        protocol_session_id: str,
+        *,
+        last_wake_seq: int,
+        timeout: float = 2.0,
+    ) -> int:
+        fn = getattr(self.store, "wait_for_protocol_event", None)
+        if callable(fn):
+            return int(
+                fn(
+                    protocol_session_id,
+                    last_wake_seq=last_wake_seq,
+                    timeout=timeout,
+                )
+            )
+        time.sleep(max(0.0, min(float(timeout), 0.25)))
+        return last_wake_seq
+
     def encode_message(
         self,
         message: Mapping[str, Any],

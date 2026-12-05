@@ -57,6 +57,25 @@ _CLI_VERSION_CACHE: dict[
     tuple[tuple[int, int, int, int], float, str | None],
 ] = {}
 _CLI_VERSION_CACHE_LOCK = threading.Lock()
+_PINNED_EXECUTABLE_CACHE_MAX_ENTRIES = 64
+_PINNED_EXECUTABLE_CACHE: dict[
+    tuple[str, str, str],
+    tuple[tuple[int, int, int, int, int, int], bool],
+] = {}
+_EXTRA_CACHE_CLEAR_CALLBACKS: list = []
+
+_COMMAND_LINE_COUNT_DEFAULT_MCP_TTL_SECONDS = 120.0
+_COMMAND_LINE_COUNT_CACHE_MAX_ENTRIES = 128
+_COMMAND_LINE_COUNT_CACHE: dict[
+    tuple[str, tuple[str, ...], float, tuple[str, ...]],
+    tuple[tuple[object, ...], float, int | None],
+] = {}
+
+
+def register_probe_cache_clear_hook(callback) -> None:
+    with _CLI_VERSION_CACHE_LOCK:
+        if callback not in _EXTRA_CACHE_CLEAR_CALLBACKS:
+            _EXTRA_CACHE_CLEAR_CALLBACKS.append(callback)
 
 
 def managed_child_environment(
@@ -115,6 +134,7 @@ class TerminalLaunchProfile(str, Enum):
     CLAUDE_PHONE = "claude_phone"
     CODEX_WORKSPACE = "codex_workspace"
     OMP_WORKSPACE = "omp_workspace"
+    ANTIGRAVITY_WORKSPACE = "antigravity_workspace"
 
 
 @dataclass(frozen=True)
@@ -370,6 +390,23 @@ def resolve_pinned_executable(
             or not os.access(candidate, os.X_OK)
         ):
             return None
+        file_signature = (
+            int(metadata.st_dev),
+            int(metadata.st_ino),
+            int(metadata.st_size),
+            int(metadata.st_mtime_ns),
+            int(metadata.st_uid),
+            int(metadata.st_mode),
+        )
+        cache_key = (str(candidate), path_env_var, expected_digest)
+        with _CLI_VERSION_CACHE_LOCK:
+            cached_pin = _PINNED_EXECUTABLE_CACHE.get(cache_key)
+            if cached_pin is not None and cached_pin[0] == file_signature:
+                return (
+                    ResolvedExecutable(candidate, f"pinned:{path_env_var}")
+                    if cached_pin[1]
+                    else None
+                )
         digest = hashlib.sha256()
         while True:
             chunk = os.read(descriptor, 1024 * 1024)
@@ -381,7 +418,12 @@ def resolve_pinned_executable(
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    if not hmac.compare_digest(digest.hexdigest(), expected_digest):
+    matched = hmac.compare_digest(digest.hexdigest(), expected_digest)
+    with _CLI_VERSION_CACHE_LOCK:
+        if len(_PINNED_EXECUTABLE_CACHE) >= _PINNED_EXECUTABLE_CACHE_MAX_ENTRIES:
+            _PINNED_EXECUTABLE_CACHE.pop(next(iter(_PINNED_EXECUTABLE_CACHE)), None)
+        _PINNED_EXECUTABLE_CACHE[cache_key] = (file_signature, matched)
+    if not matched:
         return None
     return ResolvedExecutable(candidate, f"pinned:{path_env_var}")
 
@@ -447,6 +489,27 @@ def cli_version(
 def _clear_cli_version_cache_for_tests() -> None:
     with _CLI_VERSION_CACHE_LOCK:
         _CLI_VERSION_CACHE.clear()
+        _COMMAND_LINE_COUNT_CACHE.clear()
+        _PINNED_EXECUTABLE_CACHE.clear()
+        callbacks = list(_EXTRA_CACHE_CLEAR_CALLBACKS)
+    for callback in callbacks:
+        try:
+            callback()
+        except Exception:
+            pass
+
+
+def _stat_signature_or_none(path: Path | str) -> tuple[int, int, int, int] | None:
+    try:
+        st = Path(path).stat()
+        return (
+            int(st.st_dev),
+            int(st.st_ino),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+        )
+    except OSError:
+        return None
 
 
 def count_dirs(root: Path, excluded: set[str] | None = None) -> int:
@@ -459,12 +522,60 @@ def count_dirs(root: Path, excluded: set[str] | None = None) -> int:
         return 0
 
 
-def command_line_count(bin_path: Path | str | None, args: list[str], timeout: int = 5) -> int | None:
+def command_line_count(
+    bin_path: Path | str | None,
+    args: list[str],
+    timeout: int | float = 5,
+    *,
+    cache_ttl_seconds: float | None = None,
+    watch_paths: Iterable[Path | str] | None = None,
+) -> int | None:
     if not bin_path:
         return None
+    command_args = tuple(args)
+    ttl = (
+        float(cache_ttl_seconds)
+        if cache_ttl_seconds is not None
+        else (
+            _COMMAND_LINE_COUNT_DEFAULT_MCP_TTL_SECONDS
+            if command_args == ("mcp", "list")
+            else 0.0
+        )
+    )
+    watched_list: list[Path | str] = list(watch_paths) if watch_paths is not None else []
+    if not watched_list and command_args == ("mcp", "list"):
+        home = Path(os.environ.get("HOME") or str(Path.home()))
+        bin_name = Path(bin_path).name.lower()
+        if "claude" in bin_name:
+            watched_list = [
+                home / ".claude.json",
+                home / ".claude" / "settings.json",
+                home / ".claude" / "settings.local.json",
+            ]
+        elif "codex" in bin_name:
+            watched_list = [home / ".codex" / "config.toml"]
+    watched_keys = tuple(str(p) for p in watched_list)
+    cache_key = (str(bin_path), command_args, float(timeout), watched_keys)
+    signature: tuple[object, ...] | None = None
+    if ttl > 0.0:
+        signature = (
+            id(subprocess.run),
+            os.environ.get("HOME", ""),
+            _stat_signature_or_none(bin_path),
+            tuple(_stat_signature_or_none(p) for p in watched_list),
+        )
+        now = time.monotonic()
+        with _CLI_VERSION_CACHE_LOCK:
+            cached = _COMMAND_LINE_COUNT_CACHE.get(cache_key)
+            if cached is not None:
+                cached_sig, expires_at, cached_value = cached
+                if cached_sig == signature and expires_at > now:
+                    return cached_value
+                _COMMAND_LINE_COUNT_CACHE.pop(cache_key, None)
+
     try:
         proc = subprocess.run(
-            [str(bin_path), *args],
+            [str(bin_path), *command_args],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -472,22 +583,35 @@ def command_line_count(bin_path: Path | str | None, args: list[str], timeout: in
             env=managed_child_environment(),
         )
     except Exception:
-        return None
-    text = (proc.stdout or proc.stderr or "").strip()
-    if not text:
-        return 0 if proc.returncode == 0 else None
-    lines: list[str] = []
-    for line in text.splitlines():
-        s = line.strip()
-        low = s.lower()
-        if not s:
-            continue
-        if low.startswith("no ") or "no mcp" in low:
-            continue
-        if low.startswith("name ") or set(s) <= {"-", " "}:
-            continue
-        lines.append(s)
-    return len(lines)
+        value = None
+    else:
+        text = (proc.stdout or proc.stderr or "").strip()
+        if not text:
+            value = 0 if proc.returncode == 0 else None
+        else:
+            lines: list[str] = []
+            for line in text.splitlines():
+                s = line.strip()
+                low = s.lower()
+                if not s:
+                    continue
+                if low.startswith("no ") or "no mcp" in low:
+                    continue
+                if low.startswith("name ") or set(s) <= {"-", " "}:
+                    continue
+                lines.append(s)
+            value = len(lines)
+
+    if ttl > 0.0 and signature is not None:
+        with _CLI_VERSION_CACHE_LOCK:
+            if len(_COMMAND_LINE_COUNT_CACHE) >= _COMMAND_LINE_COUNT_CACHE_MAX_ENTRIES:
+                _COMMAND_LINE_COUNT_CACHE.pop(next(iter(_COMMAND_LINE_COUNT_CACHE)), None)
+            _COMMAND_LINE_COUNT_CACHE[cache_key] = (
+                signature,
+                time.monotonic() + ttl,
+                value,
+            )
+    return value
 
 
 def hook_command_count(obj) -> int:

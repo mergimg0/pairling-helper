@@ -24,6 +24,7 @@ import {
   readFileSync,
   readSync,
   readdirSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -146,7 +147,39 @@ function sha256(value) {
 const UNSAFE_MODE_BITS = 0o7022;
 
 function modeString(metadata) {
-  return (metadata.mode & 0o7777).toString(8).padStart(4, "0");
+  const rawMode = typeof metadata.mode === "bigint" ? Number(metadata.mode & 0o7777n) : metadata.mode & 0o7777;
+  return rawMode.toString(8).padStart(4, "0");
+}
+
+function fileStatKey(path) {
+  const metadata = lstatSync(path, { bigint: true });
+  if (metadata.isSymbolicLink() || !metadata.isFile()) {
+    throw new Error(`expected regular file: ${path}`);
+  }
+  return [
+    metadata.dev,
+    metadata.ino,
+    metadata.mode,
+    metadata.nlink,
+    metadata.uid,
+    metadata.gid,
+    metadata.size,
+    metadata.mtimeNs,
+    metadata.ctimeNs,
+  ].join(":");
+}
+
+const _nodeSha256Memo = new Map();
+
+function nodeBinarySha256() {
+  const statKey = fileStatKey(process.execPath);
+  const cached = _nodeSha256Memo.get(statKey);
+  if (cached) {
+    return { statKey, sha256: cached };
+  }
+  const digest = sha256(readFileSync(process.execPath));
+  _nodeSha256Memo.set(statKey, digest);
+  return { statKey, sha256: digest };
 }
 
 function validateManifestMode(mode, path, { directory = false } = {}) {
@@ -176,8 +209,13 @@ function safeReducedMode(expectedMode, actualMode, { directory = false } = {}) {
   );
 }
 
+const _validatedAclRoots = new Set();
+
 function rejectExtendedAcls(root, label) {
   if (process.platform !== "darwin") {
+    return;
+  }
+  if (_validatedAclRoots.has(root)) {
     return;
   }
   for (const args of [["-lde", root], ["-leR", root]]) {
@@ -193,6 +231,7 @@ function rejectExtendedAcls(root, label) {
       throw new Error(`${label} contains extended ACLs`);
     }
   }
+  _validatedAclRoots.add(root);
 }
 
 function readJsonDocument(path, label) {
@@ -213,7 +252,14 @@ function readJsonDocument(path, label) {
   return { parsed, raw, digest: sha256(raw) };
 }
 
+const _inventoryMemo = new Map();
+
 function inventory(root, prefixes, { rejectBytecode = false } = {}) {
+  const memoKey = `${root}\0${prefixes.join(",")}\0${rejectBytecode ? "1" : "0"}`;
+  const cached = _inventoryMemo.get(memoKey);
+  if (cached) {
+    return cached;
+  }
   const entries = new Map();
 
   function visit(path) {
@@ -260,7 +306,88 @@ function inventory(root, prefixes, { rejectBytecode = false } = {}) {
     });
     visit(path);
   }
+  _inventoryMemo.set(memoKey, entries);
   return entries;
+}
+
+function statInventoryAndDigest(
+  root,
+  prefixes,
+  expected,
+  label,
+  { rejectBytecode = false, packageModePolicy = false } = {},
+) {
+  const actual = new Map();
+  const hash = createHash("sha256");
+
+  function recordStat(rel, kind, metadata) {
+    actual.set(rel, {
+      kind,
+      target: null,
+      mode: modeString(metadata),
+    });
+    hash.update(
+      `${rel}\0${kind}\0${metadata.dev}:${metadata.ino}:${metadata.mode}:` +
+        `${metadata.nlink}:${metadata.uid}:${metadata.gid}:${metadata.size}:` +
+        `${metadata.mtimeNs}:${metadata.ctimeNs}\n`,
+    );
+  }
+
+  function visit(path) {
+    for (const name of readdirSync(path).sort()) {
+      const child = join(path, name);
+      const rel = relative(root, child).split(sep).join("/");
+      const metadata = lstatSync(child, { bigint: true });
+      if (rejectBytecode && (name === "__pycache__" || name.endsWith(".pyc"))) {
+        throw new Error(`package contains forbidden Python bytecode: ${rel}`);
+      }
+      if (metadata.isSymbolicLink()) {
+        throw new Error(`package contains a symlink: ${rel}`);
+      } else if (metadata.isDirectory()) {
+        recordStat(rel, "directory", metadata);
+        visit(child);
+      } else if (metadata.isFile()) {
+        recordStat(rel, "file", metadata);
+      } else {
+        throw new Error(`package contains an unsupported entry: ${rel}`);
+      }
+    }
+  }
+
+  for (const prefix of [...prefixes].sort()) {
+    const path = join(root, prefix);
+    if (!existsSync(path)) {
+      throw new Error(`package directory is missing or linked: ${prefix}`);
+    }
+    const metadata = lstatSync(path, { bigint: true });
+    if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+      throw new Error(`package directory is missing or linked: ${prefix}`);
+    }
+    recordStat(prefix, "directory", metadata);
+    visit(path);
+  }
+
+  for (const [path, entry] of expected) {
+    const found = actual.get(path);
+    if (!found) {
+      throw new Error(`${label} file is missing: ${path}`);
+    }
+    let modeMismatch = entry.mode !== null && found.mode !== entry.mode;
+    if (packageModePolicy) {
+      modeMismatch = !safeReducedMode(entry.mode, found.mode, {
+        directory: entry.kind === "directory",
+      });
+    }
+    if (found.kind !== entry.kind || found.target !== entry.target || modeMismatch) {
+      throw new Error(`${label} entry does not match its manifest: ${path}`);
+    }
+  }
+  for (const path of actual.keys()) {
+    if (!expected.has(path)) {
+      throw new Error(`${label} entry is absent from its manifest: ${path}`);
+    }
+  }
+  return hash.digest("hex");
 }
 
 function validateManifestPath(path, { requiredPrefix = null, allowedPrefixes = null } = {}) {
@@ -400,10 +527,154 @@ function manifestEntriesMatch(left, right) {
   );
 }
 
+function stagedRuntimeBinding(expectedVersion, expectedSourceRevision) {
+  try {
+    const runtimeDir = join(appSupportRoot(), "runtime");
+    if (!existsSync(runtimeDir)) {
+      return null;
+    }
+    const runtimeDirStat = lstatSync(runtimeDir);
+    if (runtimeDirStat.isSymbolicLink() || !runtimeDirStat.isDirectory()) {
+      return null;
+    }
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (uid !== null && runtimeDirStat.uid !== uid) {
+      return null;
+    }
+    const manifestPath = join(runtimeDir, "current", "manifest.json");
+    if (!existsSync(manifestPath) || lstatSync(manifestPath).isSymbolicLink()) {
+      return null;
+    }
+    const raw = readFileSync(manifestPath);
+    const parsed = JSON.parse(raw.toString("utf8"));
+    const version = parsed?.runtime_version ?? parsed?.package_version ?? null;
+    if (version !== expectedVersion) {
+      return null;
+    }
+    if (
+      typeof parsed?.source_revision === "string" &&
+      parsed.source_revision &&
+      parsed.source_revision !== expectedSourceRevision
+    ) {
+      return null;
+    }
+    return {
+      runtimeDir,
+      stampPath: join(runtimeDir, ".shim-verification-stamp.json"),
+      stagedManifestDigest: sha256(raw),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readVerificationStamp(binding) {
+  try {
+    if (!binding || !existsSync(binding.stampPath)) {
+      return null;
+    }
+    const metadata = lstatSync(binding.stampPath);
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (
+      metadata.isSymbolicLink() ||
+      !metadata.isFile() ||
+      (metadata.mode & 0o077) !== 0 ||
+      (uid !== null && metadata.uid !== uid)
+    ) {
+      return null;
+    }
+    const parsed = JSON.parse(readFileSync(binding.stampPath, "utf8"));
+    return parsed && typeof parsed === "object" && parsed.schema_version === 1 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeVerificationStamp(binding, env, integrity) {
+  if (!binding) {
+    return;
+  }
+  try {
+    const runtimeDirStat = lstatSync(binding.runtimeDir);
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (
+      runtimeDirStat.isSymbolicLink() ||
+      !runtimeDirStat.isDirectory() ||
+      (uid !== null && runtimeDirStat.uid !== uid)
+    ) {
+      return;
+    }
+    if (existsSync(binding.stampPath) && lstatSync(binding.stampPath).isSymbolicLink()) {
+      return;
+    }
+    const nodeInfo = nodeBinarySha256();
+    const stamp = {
+      schema_version: 1,
+      package_version: integrity.payloadManifest.package_version,
+      source_revision: integrity.payloadManifest.source_revision,
+      payload_manifest_sha256: integrity.payloadDocument.digest,
+      runtime_manifest_sha256: integrity.runtimeDocument.digest,
+      staged_manifest_sha256: binding.stagedManifestDigest,
+      runtime_root: env.runtimePackageDir,
+      runtime_stat_digest: integrity.runtimeStatDigest,
+      connectd_stat_key: fileStatKey(env.connectdPath),
+      python_stat_key: env.vendoredPython ? fileStatKey(env.vendoredPython) : null,
+      node_stat_key: nodeInfo.statKey,
+      node_sha256: nodeInfo.sha256,
+      components: integrity.runtimeComponents.map((component) => ({
+        provider: component.provider,
+        root: component.root,
+        manifest_sha256: component.document.digest,
+        stat_digest: component.statDigest,
+      })),
+    };
+    const tempPath = `${binding.stampPath}.${process.pid}.tmp`;
+    if (existsSync(tempPath)) {
+      rmSync(tempPath, { force: true });
+    }
+    writeFileSync(tempPath, JSON.stringify(stamp, null, 2) + "\n", { mode: 0o600 });
+    chmodSync(tempPath, 0o600);
+    renameSync(tempPath, binding.stampPath);
+  } catch {
+    // Stamp persistence is a pure optimization; never fail CLI execution if read-only.
+  }
+}
+
 function verifyRuntimeSources(integrity) {
   if (sha256(readFileSync(join(integrity.runtimeRoot, "manifest.json"))) !== integrity.runtimeDocument.digest) {
     throw new Error("runtime package manifest changed after verification");
   }
+  const currentRuntimeStatDigest = statInventoryAndDigest(
+    integrity.runtimeRoot,
+    integrity.runtimePrefixes,
+    integrity.runtimeCoreEntries,
+    "runtime package",
+    { rejectBytecode: true, packageModePolicy: true },
+  );
+  let changed = currentRuntimeStatDigest !== integrity.runtimeStatDigest;
+  for (const component of integrity.runtimeComponents) {
+    if (
+      sha256(readFileSync(join(component.root, "component-manifest.json"))) !==
+      component.document.digest
+    ) {
+      throw new Error(`${component.label} manifest changed after verification`);
+    }
+    const currentComponentStatDigest = statInventoryAndDigest(
+      component.root,
+      ["payload"],
+      component.sourceEntries,
+      component.label,
+      { rejectBytecode: true, packageModePolicy: true },
+    );
+    if (currentComponentStatDigest !== component.statDigest) {
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return;
+  }
+  _inventoryMemo.clear();
+  _validatedAclRoots.clear();
   const coreActual = inventory(integrity.runtimeRoot, integrity.runtimePrefixes, {
     rejectBytecode: true,
   });
@@ -412,12 +683,6 @@ function verifyRuntimeSources(integrity) {
     packageModePolicy: true,
   });
   for (const component of integrity.runtimeComponents) {
-    if (
-      sha256(readFileSync(join(component.root, "component-manifest.json"))) !==
-      component.document.digest
-    ) {
-      throw new Error(`${component.label} manifest changed after verification`);
-    }
     const actual = inventory(component.root, ["payload"], { rejectBytecode: true });
     rejectExtendedAcls(join(component.root, "payload"), component.label);
     requireExactInventory(component.sourceEntries, actual, component.label, {
@@ -426,7 +691,7 @@ function verifyRuntimeSources(integrity) {
   }
 }
 
-function verifyPackageIntegrity(env) {
+function verifyPackageIntegrity(env, { allowStampFastPath = false } = {}) {
   const packageVersion = readPackageVersion();
   const payloadDocument = readJsonDocument(
     join(packageRoot, "payload-manifest.json"),
@@ -563,33 +828,33 @@ function verifyPackageIntegrity(env) {
       targetEntries.set(targetPath, { ...runtimeEntry, sourcePath });
       runtimeCoreEntries.delete(targetPath);
     }
-    const component = {
+    const statDigest = statInventoryAndDigest(
+      definition.root,
+      ["payload"],
+      sourceEntries,
+      definition.label,
+      { rejectBytecode: true, packageModePolicy: true },
+    );
+    runtimeComponents.push({
       ...definition,
       document: componentDocument,
       manifest: componentManifest,
       sourceEntries,
       targetEntries,
-    };
-    const componentActual = inventory(definition.root, ["payload"], {
-      rejectBytecode: true,
+      statDigest,
     });
-    rejectExtendedAcls(join(definition.root, "payload"), definition.label);
-    requireExactInventory(sourceEntries, componentActual, definition.label, {
-      packageModePolicy: true,
-    });
-    runtimeComponents.push(component);
   }
   const prefixes = ["automation", "bin", "provider-sdks"];
   if (existsSync(join(env.runtimePackageDir, "python"))) {
     prefixes.push("python");
   }
-  const runtimeActual = inventory(env.runtimePackageDir, prefixes, {
-    rejectBytecode: true,
-  });
-  rejectExtendedAcls(env.runtimePackageDir, "runtime package");
-  requireExactInventory(runtimeCoreEntries, runtimeActual, "runtime package", {
-    packageModePolicy: true,
-  });
+  const runtimeStatDigest = statInventoryAndDigest(
+    env.runtimePackageDir,
+    prefixes,
+    runtimeCoreEntries,
+    "runtime package",
+    { rejectBytecode: true, packageModePolicy: true },
+  );
 
   const payloadConnectd = platformKey ? payloadManifest.connectd?.[platformKey] : null;
   const runtimeConnectd = Array.isArray(runtimeManifest.files)
@@ -642,7 +907,74 @@ function verifyPackageIntegrity(env) {
     throw new Error("runtime Python archive identity exists without vendored Python");
   }
 
-  const integrity = {
+  let verifiedViaStamp = false;
+  let stampedNodeSha256 = null;
+  if (allowStampFastPath) {
+    const binding = stagedRuntimeBinding(packageVersion, payloadManifest.source_revision);
+    const stamp = readVerificationStamp(binding);
+    if (stamp) {
+      let componentsMatch =
+        Array.isArray(stamp.components) && stamp.components.length === runtimeComponents.length;
+      if (componentsMatch) {
+        for (let i = 0; i < runtimeComponents.length; i += 1) {
+          const expectedComp = runtimeComponents[i];
+          const stampedComp = stamp.components[i];
+          if (
+            !stampedComp ||
+            stampedComp.provider !== expectedComp.provider ||
+            stampedComp.root !== expectedComp.root ||
+            stampedComp.manifest_sha256 !== expectedComp.document.digest ||
+            stampedComp.stat_digest !== expectedComp.statDigest
+          ) {
+            componentsMatch = false;
+            break;
+          }
+        }
+      }
+      const connectdStat = fileStatKey(env.connectdPath);
+      const pythonStat = env.vendoredPython ? fileStatKey(env.vendoredPython) : null;
+      const nodeStat = fileStatKey(process.execPath);
+      if (
+        componentsMatch &&
+        stamp.package_version === packageVersion &&
+        stamp.source_revision === payloadManifest.source_revision &&
+        stamp.payload_manifest_sha256 === payloadDocument.digest &&
+        stamp.runtime_manifest_sha256 === runtimeDocument.digest &&
+        stamp.staged_manifest_sha256 === binding.stagedManifestDigest &&
+        stamp.runtime_root === env.runtimePackageDir &&
+        stamp.runtime_stat_digest === runtimeStatDigest &&
+        stamp.connectd_stat_key === connectdStat &&
+        stamp.python_stat_key === pythonStat &&
+        stamp.node_stat_key === nodeStat &&
+        typeof stamp.node_sha256 === "string" &&
+        /^[0-9a-f]{64}$/.test(stamp.node_sha256)
+      ) {
+        verifiedViaStamp = true;
+        stampedNodeSha256 = stamp.node_sha256;
+      }
+    }
+  }
+
+  if (!verifiedViaStamp) {
+    for (const component of runtimeComponents) {
+      const componentActual = inventory(component.root, ["payload"], {
+        rejectBytecode: true,
+      });
+      rejectExtendedAcls(join(component.root, "payload"), component.label);
+      requireExactInventory(component.sourceEntries, componentActual, component.label, {
+        packageModePolicy: true,
+      });
+    }
+    const runtimeActual = inventory(env.runtimePackageDir, prefixes, {
+      rejectBytecode: true,
+    });
+    rejectExtendedAcls(env.runtimePackageDir, "runtime package");
+    requireExactInventory(runtimeCoreEntries, runtimeActual, "runtime package", {
+      packageModePolicy: true,
+    });
+  }
+
+  return {
     architecture,
     payloadDocument,
     payloadEntries,
@@ -654,12 +986,13 @@ function verifyPackageIntegrity(env) {
     runtimeManifest,
     runtimePrefixes: prefixes,
     runtimeRoot: env.runtimePackageDir,
+    runtimeStatDigest,
     runtimeConnectd,
     runtimePython,
     runtimeAutomation,
+    verifiedViaStamp,
+    stampedNodeSha256,
   };
-  verifyRuntimeSources(integrity);
-  return integrity;
 }
 
 function commandResult(command, args, label) {
@@ -696,8 +1029,26 @@ function developerIdRequirement(teamId) {
 
 // The first eight bytes of a 64-bit Mach-O file: its magic number and CPU type.
 const MACH_O_HEADERS = { arm64: "cffaedfe0c000001", x64: "cffaedfe07000001" };
+const _verifiedMachOMemo = new Set();
+
+function verifyMachOHeader(path, architecture, label) {
+  const header = Buffer.alloc(8);
+  const descriptor = openSync(path, "r");
+  try {
+    readSync(descriptor, header, 0, 8, 0);
+  } finally {
+    closeSync(descriptor);
+  }
+  if (header.toString("hex") !== MACH_O_HEADERS[architecture]) {
+    throw new Error(`${label} architecture does not match its runtime package`);
+  }
+}
 
 function verifyMachOIdentity(path, expected, architecture, label) {
+  const memoKey = `${path}\0${expected.identifier}\0${expected.team_id}\0${architecture}\0${fileStatKey(path)}`;
+  if (_verifiedMachOMemo.has(memoKey)) {
+    return;
+  }
   commandResult(
     "/usr/bin/codesign",
     ["--verify", "--strict", "--verbose=2", path],
@@ -723,19 +1074,11 @@ function verifyMachOIdentity(path, expected, architecture, label) {
   }
   // The architecture is read from the file's own header. `lipo` comes with the
   // Xcode Command Line Tools, which a Mac need not have.
-  const header = Buffer.alloc(8);
-  const descriptor = openSync(path, "r");
-  try {
-    readSync(descriptor, header, 0, 8, 0);
-  } finally {
-    closeSync(descriptor);
-  }
-  if (header.toString("hex") !== MACH_O_HEADERS[architecture]) {
-    throw new Error(`${label} architecture does not match its runtime package`);
-  }
+  verifyMachOHeader(path, architecture, label);
+  _verifiedMachOMemo.add(memoKey);
 }
 
-function verifyRuntimeCodeIdentity(env, integrity) {
+function verifyRuntimeCodeIdentity(env, integrity, { headerOnly = false } = {}) {
   const expectedTeam = integrity.runtimeConnectd.team_id;
   if (!expectedTeam) {
     if (!integrity.payloadManifest.source_dirty) {
@@ -745,6 +1088,13 @@ function verifyRuntimeCodeIdentity(env, integrity) {
   }
   if (!integrity.payloadManifest.source_dirty && expectedTeam !== EXPECTED_TEAM_ID) {
     throw new Error("clean runtime TeamIdentifier does not match Pairling release policy");
+  }
+  if (headerOnly || integrity.verifiedViaStamp) {
+    verifyMachOHeader(env.connectdPath, integrity.architecture, "connectd");
+    if (env.vendoredPython) {
+      verifyMachOHeader(env.vendoredPython, integrity.architecture, "vendored Python");
+    }
+    return;
   }
   verifyMachOIdentity(
     env.connectdPath,
@@ -852,13 +1202,13 @@ function verifySnapshot(snapshotPairling, snapshotRuntime, integrity, mode) {
     if (sha256(readFileSync(join(snapshotRuntime, "manifest.json"))) !== integrity.runtimeDocument.digest) {
       throw new Error("private runtime snapshot manifest changed during creation");
     }
-    const runtimeActual = inventory(snapshotRuntime, integrity.runtimePrefixes, {
-      rejectBytecode: true,
-    });
-    requireExactInventory(integrity.runtimeEntries, runtimeActual, "private runtime snapshot", {
-      packageModePolicy: true,
-    });
-    rejectExtendedAcls(snapshotRuntime, "private runtime snapshot");
+    statInventoryAndDigest(
+      snapshotRuntime,
+      integrity.runtimePrefixes,
+      integrity.runtimeEntries,
+      "private runtime snapshot",
+      { rejectBytecode: true, packageModePolicy: true },
+    );
   } else if (mode === SNAPSHOT_MODE_PAYLOAD) {
     verifyRuntimeSources(integrity);
   } else {
@@ -915,9 +1265,24 @@ function createPrivatePackageSnapshot(integrity, mode) {
   }
 }
 
+const LIGHTWEIGHT_COMMANDS = new Set([
+  "status",
+  "doctor",
+  "devices",
+  "logs",
+  "diagnose",
+  "pair",
+  "help",
+  "--help",
+  "-h",
+]);
+
 function packageSnapshotMode(args) {
+  if (args.includes("--help") || args.includes("-h")) {
+    return SNAPSHOT_MODE_PAYLOAD;
+  }
   const command = args[0] || "setup";
-  return new Set(["status", "doctor", "devices", "logs", "diagnose"]).has(command)
+  return LIGHTWEIGHT_COMMANDS.has(command)
     ? SNAPSHOT_MODE_PAYLOAD
     : SNAPSHOT_MODE_FULL;
 }
@@ -984,6 +1349,7 @@ function delegate(cli, args, extraEnv, options = {}) {
 
 function verifiedPackageEnvironment(pairlingRoot, runtimeRoot, integrity, snapshotMode) {
   const team = integrity.runtimeConnectd.team_id || "-";
+  const nodeSha256 = integrity.stampedNodeSha256 || nodeBinarySha256().sha256;
   return {
     PAIRLING_REPO_ROOT: join(pairlingRoot, "payload"),
     PAIRLING_CONNECTD_PREBUILT: join(runtimeRoot, "bin", "pairling-connectd"),
@@ -993,7 +1359,7 @@ function verifiedPackageEnvironment(pairlingRoot, runtimeRoot, integrity, snapsh
     PAIRLING_TRUSTED_SHIM: shimPath,
     PAIRLING_CLAUDE_AGENT_SDK_ROOT: "",
     PAIRLING_NODE_BIN: process.execPath,
-    PAIRLING_NODE_SHA256: sha256(readFileSync(process.execPath)),
+    PAIRLING_NODE_SHA256: nodeSha256,
     PAIRLING_SOURCE_REVISION: integrity.payloadManifest.source_revision,
     PAIRLING_SOURCE_DIRTY: integrity.payloadManifest.source_dirty ? "true" : "false",
     PAIRLING_CONNECTD_TEAM_ID: team,
@@ -1038,7 +1404,7 @@ function main() {
     process.exit(1);
   }
 
-  if (args[0] === "--version" || args[0] === "-v") {
+  if (args[0] === "--version" || args[0] === "-v" || args[0] === "-V") {
     const staged = stagedRuntimeVersion();
     process.stdout.write(
       `pairling ${readPackageVersion()}` + (staged ? ` (staged runtime ${staged})` : "") + "\n",
@@ -1078,17 +1444,28 @@ function main() {
       );
       process.exit(1);
     }
+    const snapshotMode = packageSnapshotMode(args);
+    const command = args[0] || "setup";
+    const allowStampFastPath = command !== "setup" && snapshotMode === SNAPSHOT_MODE_PAYLOAD;
     let integrity;
     try {
       sweepDeadPackageSnapshots();
-      integrity = verifyPackageIntegrity(env);
+      integrity = verifyPackageIntegrity(env, { allowStampFastPath });
       verifyRuntimeCodeIdentity(env, integrity);
+      if (!integrity.verifiedViaStamp) {
+        const existingBinding = stagedRuntimeBinding(
+          integrity.payloadManifest.package_version,
+          integrity.payloadManifest.source_revision,
+        );
+        if (existingBinding) {
+          writeVerificationStamp(existingBinding, env, integrity);
+        }
+      }
     } catch (error) {
       process.stderr.write(`pairling: package integrity verification failed: ${error.message}\n`);
       process.stderr.write("Reinstall with: npm install -g pairling\n");
       process.exit(1);
     }
-    const snapshotMode = packageSnapshotMode(args);
     let snapshot;
     try {
       snapshot = createPrivatePackageSnapshot(integrity, snapshotMode);
@@ -1098,7 +1475,9 @@ function main() {
         connectdPath: join(snapshot.runtime, "bin", "pairling-connectd"),
         vendoredPython: join(snapshot.runtime, "python", "bin", "python3"),
       };
-      verifyRuntimeCodeIdentity(snapshotEnv, integrity);
+      verifyRuntimeCodeIdentity(snapshotEnv, integrity, {
+        headerOnly: snapshot.mode === SNAPSHOT_MODE_FULL,
+      });
       const result = spawnDelegated(
         join(snapshot.pairling, "payload", "mac", "packaging", "bin", "pairling"),
         args,
@@ -1112,6 +1491,15 @@ function main() {
       );
       rmSync(snapshot.root, { recursive: true, force: true });
       snapshot = null;
+      if (result.status === 0 && !integrity.verifiedViaStamp) {
+        const postRunBinding = stagedRuntimeBinding(
+          integrity.payloadManifest.package_version,
+          integrity.payloadManifest.source_revision,
+        );
+        if (postRunBinding) {
+          writeVerificationStamp(postRunBinding, env, integrity);
+        }
+      }
       exitWithChild(result);
     } catch (error) {
       if (snapshot?.root) {

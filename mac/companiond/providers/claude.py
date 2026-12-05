@@ -29,6 +29,35 @@ _FALLBACK_DESCRIPTOR = ProviderDescriptor(
     docs_url="https://docs.anthropic.com/en/docs/claude-code",
 )
 _ENTRY = registry_data.entry_or_none("claude")
+_DEFAULT_COMMAND_LINE_COUNT = command_line_count
+
+
+def _count_claude_plugins(plugins_dir: Path) -> int:
+    """Count installed Claude plugins across direct plugin dirs and plugins/cache/<market>/<plugin>."""
+    if not plugins_dir.is_dir():
+        return 0
+    names: set[str] = set()
+    try:
+        for entry in plugins_dir.iterdir():
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            if entry.name in {"cache", "marketplaces"}:
+                continue
+            names.add(entry.name)
+    except OSError:
+        return 0
+    cache_dir = plugins_dir / "cache"
+    if cache_dir.is_dir():
+        try:
+            for marketplace in cache_dir.iterdir():
+                if not marketplace.is_dir() or marketplace.name.startswith("."):
+                    continue
+                for plugin in marketplace.iterdir():
+                    if plugin.is_dir() and not plugin.name.startswith("."):
+                        names.add(plugin.name)
+        except OSError:
+            pass
+    return len(names)
 
 
 class ClaudeProviderAdapter(ProviderAdapter):
@@ -88,7 +117,7 @@ class ClaudeProviderAdapter(ProviderAdapter):
             "semantic_index",
         }
 
-    def probe(self) -> ProviderProbeResult:
+    def probe(self, *, include_mcp: bool = True) -> ProviderProbeResult:
         env_var = _ENTRY.env_override if _ENTRY is not None else "PAIRLING_CLAUDE_BIN"
         resolved = resolve_executable("claude", self.candidates, env_var=env_var)
         config_path = self.home / ".claude" / "settings.json"
@@ -149,8 +178,26 @@ class ClaudeProviderAdapter(ProviderAdapter):
             config_exists=config_path.is_file(),
             hook_count=hook_count,
             hooks_configured=hook_count > 0,
-            mcp_count=command_line_count(resolved.path, ["mcp", "list"], timeout=0.75) if resolved else None,
-            plugin_count=count_dirs(self.home / ".claude" / "plugins", excluded={"cache"}),
+            mcp_count=(
+                (
+                    command_line_count(
+                        resolved.path,
+                        ["mcp", "list"],
+                        timeout=0.75,
+                        cache_ttl_seconds=120.0,
+                        watch_paths=(
+                            self.home / ".claude.json",
+                            config_path,
+                            self.home / ".claude" / "settings.local.json",
+                        ),
+                    )
+                    if command_line_count is _DEFAULT_COMMAND_LINE_COUNT
+                    else command_line_count(resolved.path, ["mcp", "list"], timeout=0.75)
+                )
+                if resolved and include_mcp
+                else None
+            ),
+            plugin_count=_count_claude_plugins(self.home / ".claude" / "plugins"),
         )
         return ProviderProbeResult(
             descriptor=self.descriptor,

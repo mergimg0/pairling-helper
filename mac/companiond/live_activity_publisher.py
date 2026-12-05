@@ -211,7 +211,10 @@ class LiveActivityTurnStatePublisher:
                         "registration_id": item.get("registration_id"),
                     }
                 raise
-            ok = bool(delivery.get("ok"))
+            delivery_outcome = str(
+                ((delivery.get("delivery") or {}).get("outcome") if isinstance(delivery, dict) else "") or ""
+            ).strip()
+            ok = bool(delivery.get("ok")) or delivery_outcome in {"queued", "pending", "sending"}
             with self._attempts_lock:
                 self._last_attempts[key] = {
                     "signature": signature,

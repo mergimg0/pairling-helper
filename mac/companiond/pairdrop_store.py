@@ -9,6 +9,7 @@ HTTP dependency so daemon tests can exercise the storage contract directly.
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import errno
 import fcntl
@@ -19,15 +20,68 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unicodedata
+import weakref
 from dataclasses import dataclass, field
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from public_diagnostics import redact_public_diagnostic
 from typing import Any
+
+
+_CLONEFILE_LOCK = threading.Lock()
+_CLONEFILE_FN: Any = None
+_CLONEFILE_INITIALIZED = False
+_CLONEFILE_NOFOLLOW = 0x0001
+_EVENTS_MAX_ROWS = 10_000
+_EVENTS_PRUNE_INTERVAL = 256
+_THUMBNAIL_IMAGE_EXTENSIONS = frozenset({
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif",
+    ".bmp", ".tif", ".tiff", ".jp2", ".psd", ".icns",
+})
+_THUMBNAIL_QUICKLOOK_EXTENSIONS = frozenset({
+    ".pdf", ".mov", ".mp4", ".m4v", ".avi", ".mkv", ".webm",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".pages", ".numbers", ".key", ".rtf", ".svg",
+})
+
+
+def _get_clonefile():
+    global _CLONEFILE_FN, _CLONEFILE_INITIALIZED
+    if _CLONEFILE_INITIALIZED:
+        return _CLONEFILE_FN
+    with _CLONEFILE_LOCK:
+        if _CLONEFILE_INITIALIZED:
+            return _CLONEFILE_FN
+        if sys.platform == "darwin":
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                fn = getattr(libc, "clonefile", None)
+                if fn is not None:
+                    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+                    fn.restype = ctypes.c_int
+                _CLONEFILE_FN = fn
+            except Exception:
+                _CLONEFILE_FN = None
+        _CLONEFILE_INITIALIZED = True
+        return _CLONEFILE_FN
+
+
+def _try_apfs_clonefile(source: Path, destination: Path) -> bool:
+    fn = _get_clonefile()
+    if fn is None:
+        return False
+    try:
+        rc = fn(os.fsencode(str(source)), os.fsencode(str(destination)), _CLONEFILE_NOFOLLOW)
+        return rc == 0
+    except OSError:
+        return False
 
 
 class PairDropStoreError(ValueError):
@@ -55,6 +109,8 @@ DEFAULT_ATTACHMENT_TTL_SECONDS = 24 * 60 * 60
 MAX_ATTACHMENT_TTL_SECONDS = 7 * 24 * 60 * 60
 SEND_STAGING_RETENTION_SECONDS = MAX_ATTACHMENT_TTL_SECONDS
 MAX_ATTACHMENT_IDEMPOTENCY_KEY_LENGTH = 200
+DEFAULT_MAX_SINGLE_ATTACHMENT_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES = 8 * 1024 * 1024
 ATTACHMENT_HANDLE_PATTERN = re.compile(r"att_[a-f0-9]{48}")
 PROVIDER_QUALIFIED_SESSION_PATTERN = re.compile(
     r"[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9._:-]{1,256}"
@@ -211,6 +267,18 @@ def _json_list(value: Any) -> str:
     return json.dumps(value if isinstance(value, list) else [])
 
 
+_PAIRDROP_SCHEMA_LOCK = threading.Lock()
+_PAIRDROP_BOOTSTRAPPED_INODES: set[tuple[str, int]] = set()
+UPLOAD_EXPIRY_SWEEP_INTERVAL_SECONDS = 15.0
+
+
+def _safe_close_pairdrop_conn(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 class PairDropStore:
     schema_version = 1
     sqlite_busy_timeout_ms = 10_000
@@ -226,6 +294,23 @@ class PairDropStore:
         free_space_provider: Callable[[Path], int] | None = None,
     ):
         self._schema_ready = False
+        self._local = threading.local()
+        self._connections_lock = threading.Lock()
+        self._open_connections: set[sqlite3.Connection] = set()
+        self._expiry_sweep_lock = threading.Lock()
+        self._last_expiry_sweep_monotonic: float | None = None
+        self._partial_cleanup_lock = threading.Lock()
+        self._last_partial_cleanup_monotonic: float | None = None
+        self._send_staging_cleanup_lock = threading.Lock()
+        self._last_send_staging_cleanup_monotonic: float | None = None
+        self._hashers_lock = threading.Lock()
+        self._upload_hashers: dict[str, tuple[int, tuple[int, ...] | None, Any]] = {}
+        self._verified_digest_lock = threading.Lock()
+        self._verified_digests: dict[tuple[int, int, int, int, int], str] = {}
+        self._event_condition = threading.Condition()
+        self._event_generation = 0
+        self._events_since_prune = 0
+        self._audit_parent_ready = False
         self.root = Path(root).expanduser()
         self.max_transfer_bytes = max(
             MIN_MAX_TRANSFER_BYTES,
@@ -245,6 +330,7 @@ class PairDropStore:
         self.exports_dir = self.root / "exports"
         self.send_staging_dir = self.root / "send-staging"
         self.db_path = self.root / "index.sqlite"
+        self._resolved_db_path = str(self.db_path.resolve(strict=False))
         self.audit_path = self.root / "audit.jsonl"
         if legacy_root is not None:
             self.legacy_root = Path(legacy_root).expanduser()
@@ -424,6 +510,7 @@ class PairDropStore:
         try:
             with (
                 self._owned_child_directory_fd("partials", "unsafe_partial_path") as partials_fd,
+                self._owned_child_directory_fd("objects", "unsafe_object_path") as objects_fd,
                 self._object_parent_directory_fd(
                     storage_relpath,
                     create_shard=True,
@@ -452,7 +539,8 @@ class PairDropStore:
                     dst_dir_fd=object_parent_fd,
                 )
                 moved = True
-            self._fsync_published_object(storage_relpath, len(data))
+                self._fsync_directory_pair(partials_fd, object_parent_fd)
+                os.fsync(objects_fd)
         except OSError as exc:
             if exc.errno in {errno.ELOOP, errno.EISDIR, errno.ENOTDIR}:
                 raise PairDropStoreError(
@@ -682,26 +770,135 @@ class PairDropStore:
             # cleanup_partials can collect it after the operation is terminal.
             return
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _open_raw_connection(self) -> tuple[sqlite3.Connection, int]:
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=self.sqlite_busy_timeout_ms / 1000,
+            check_same_thread=False,
         )
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.row_factory = sqlite3.Row
         try:
-            yield conn
-            conn.commit()
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={int(self.sqlite_busy_timeout_ms)}")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            ino = int(os.stat(self.db_path).st_ino)
+            return conn, ino
+        except BaseException:
+            conn.close()
+            raise
+
+    def close(self) -> None:
+        self._local.conn = None
+        self._local.conn_key = None
+        self._local.in_use = False
+        with self._connections_lock:
+            conns = list(self._open_connections)
+            self._open_connections.clear()
+        for conn in conns:
+            _safe_close_pairdrop_conn(conn)
+
+    def close_thread_connection(self) -> None:
+        cached: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        self._local.conn = None
+        self._local.conn_key = None
+        self._local.in_use = False
+        if cached is not None:
+            with self._connections_lock:
+                self._open_connections.discard(cached)
+            _safe_close_pairdrop_conn(cached)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
         except Exception:
-            conn.rollback()
+            pass
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        resolved_path = self._resolved_db_path
+        try:
+            current_ino: int | None = int(os.stat(self.db_path).st_ino)
+        except OSError:
+            current_ino = None
+        cached: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        cached_key: tuple[str, int] | None = getattr(self._local, "conn_key", None)
+        in_use = bool(getattr(self._local, "in_use", False))
+
+        if in_use:
+            ephemeral, _ = self._open_raw_connection()
+            try:
+                yield ephemeral
+                if ephemeral.in_transaction:
+                    ephemeral.commit()
+            except Exception:
+                if ephemeral.in_transaction:
+                    ephemeral.rollback()
+                raise
+            finally:
+                ephemeral.close()
+            return
+
+        if cached is not None and current_ino is not None and cached_key == (resolved_path, current_ino):
+            conn = cached
+        else:
+            if cached is not None:
+                self._local.conn = None
+                self._local.conn_key = None
+                with self._connections_lock:
+                    self._open_connections.discard(cached)
+                _safe_close_pairdrop_conn(cached)
+            conn, ino = self._open_raw_connection()
+            weakref.finalize(self, _safe_close_pairdrop_conn, conn)
+            self._local.conn = conn
+            self._local.conn_key = (resolved_path, ino)
+            with self._connections_lock:
+                self._open_connections.add(conn)
+
+        self._local.in_use = True
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+            yield conn
+            if conn.in_transaction:
+                conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
             raise
         finally:
-            conn.close()
+            self._local.in_use = False
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
-        if self._schema_ready:
+        resolved_path = self._resolved_db_path
+        try:
+            current_ino: int | None = int(os.stat(self.db_path).st_ino)
+        except OSError:
+            current_ino = None
+        if (
+            self._schema_ready
+            and current_ino is not None
+            and (resolved_path, current_ino) in _PAIRDROP_BOOTSTRAPPED_INODES
+        ):
             return
+        with _PAIRDROP_SCHEMA_LOCK:
+            if (
+                self._schema_ready
+                and current_ino is not None
+                and (resolved_path, current_ino) in _PAIRDROP_BOOTSTRAPPED_INODES
+            ):
+                return
+            self._run_schema_ddl(conn)
+            try:
+                final_ino = int(os.stat(self.db_path).st_ino)
+            except OSError:
+                final_ino = current_ino
+            if final_ino is not None:
+                if len(_PAIRDROP_BOOTSTRAPPED_INODES) >= 256:
+                    _PAIRDROP_BOOTSTRAPPED_INODES.clear()
+                _PAIRDROP_BOOTSTRAPPED_INODES.add((resolved_path, final_ino))
+            self._schema_ready = True
+
+    def _run_schema_ddl(self, conn: sqlite3.Connection) -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS files (
@@ -794,8 +991,15 @@ class PairDropStore:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_pairdrop_files_deleted ON files(deleted_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_pairdrop_files_created ON files(created_at)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pairdrop_files_active_created "
+            "ON files(deleted_at, created_at DESC, id DESC)"
+        )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_pairdrop_upload_sessions_state ON upload_sessions(state)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_pairdrop_upload_sessions_expires ON upload_sessions(expires_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pairdrop_upload_sessions_file_id ON upload_sessions(file_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pairdrop_events_file_id ON events(file_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pairdrop_events_type_seq ON events(type, seq)")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_attachment_handles_file "
             "ON attachment_handles(file_id, revoked_at)"
@@ -833,6 +1037,12 @@ class PairDropStore:
                 conn.execute(
                     f"ALTER TABLE attachment_handles ADD COLUMN {column} TEXT"
                 )
+        file_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(files)").fetchall()
+        }
+        for column in ("source_provider", "source_repository", "source_session_id"):
+            if column not in file_columns:
+                conn.execute(f"ALTER TABLE files ADD COLUMN {column} TEXT")
         conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_pairdrop_upload_create_idempotency
@@ -844,7 +1054,6 @@ class PairDropStore:
              WHERE create_idempotency_key IS NOT NULL
             """
         )
-        self._schema_ready = True
 
     def _migrate_legacy_vault(self) -> None:
         legacy_root = self.legacy_root
@@ -1378,6 +1587,7 @@ class PairDropStore:
         source_route: str = "pairling-connectd",
         session_hint: str = "",
         expected_sha256: str | None = None,
+        verified_sha256: str | None = None,
         parent_id: str | None = None,
     ) -> dict[str, Any]:
         if not data:
@@ -1387,7 +1597,10 @@ class PairDropStore:
         original_name = _validated_original_name(filename)
         normalized_content_type = _normalized_content_type(content_type)
         display_name = _safe_display_name(original_name)
-        digest = hashlib.sha256(data).hexdigest()
+        if verified_sha256 and re.fullmatch(r"[a-f0-9]{64}", verified_sha256.lower()):
+            digest = verified_sha256.lower()
+        else:
+            digest = hashlib.sha256(data).hexdigest()
         if expected_sha256 and expected_sha256.lower() != digest:
             raise PairDropStoreError("sha256_mismatch")
         if parent_id:
@@ -1399,13 +1612,22 @@ class PairDropStore:
         relpath = Path("objects") / digest[:2] / f"{file_id}.blob"
         partial = self.partials_dir / f"{file_id}.partial"
         now = _now_iso()
+        # Pre-check reserved capacity before writing bytes to disk so
+        # insufficient_storage fails fast without unnecessary I/O.
+        with self._connect() as conn:
+            self._ensure_schema(conn)
+            self._require_reserved_capacity(conn, additional_bytes=len(data))
+        object_written = False
         try:
+            # Perform file write + fsync + atomic rename outside SQLite's
+            # BEGIN IMMEDIATE lock so concurrent readers/writers don't stall.
+            self._write_inline_object(str(relpath), partial.name, data)
+            object_written = True
             with self._connect() as conn:
                 self._ensure_schema(conn)
                 conn.execute("BEGIN IMMEDIATE")
-                self._expire_upload_reservations(conn, now)
-                self._require_reserved_capacity(conn, additional_bytes=len(data))
-                self._write_inline_object(str(relpath), partial.name, data)
+                self._expire_upload_reservations_throttled(conn, now)
+                self._require_reserved_capacity(conn, additional_bytes=0)
                 conn.execute(
                     """
                     INSERT INTO files (
@@ -1445,10 +1667,11 @@ class PairDropStore:
                     partial.unlink(missing_ok=True)
                 except (OSError, TypeError):
                     pass
-                try:
-                    self._unlink_object_if_present(str(relpath))
-                except (OSError, PairDropStoreError):
-                    pass
+                if object_written:
+                    try:
+                        self._unlink_object_if_present(str(relpath))
+                    except (OSError, PairDropStoreError):
+                        pass
             if durable_row_state is True:
                 self._fsync_published_object(str(relpath), len(data))
             else:
@@ -1458,6 +1681,7 @@ class PairDropStore:
                 }:
                     raise PairDropStoreError("insufficient_storage") from exc
                 raise
+        self._notify_event_listeners()
         item = self.get_file(file_id)
         self._audit("file.created", {
             "file_id": file_id,
@@ -1497,84 +1721,116 @@ class PairDropStore:
         )
         if idempotency_key and (not source_device_id or not source_install_id):
             raise PairDropStoreError("create_idempotency_source_required")
-        # Reap terminal partials before evaluating current free space. Active
-        # sessions stay protected by cleanup_partials.
-        self.cleanup_partials(older_than_seconds=0)
+        # Reap terminal partials at most periodically (or on space pressure)
+        # rather than scanning & hashing stale files synchronously on every
+        # upload creation.
+        now_mono = time.monotonic()
+        run_cleanup = False
+        with self._partial_cleanup_lock:
+            if (
+                self._last_partial_cleanup_monotonic is not None
+                and (now_mono - self._last_partial_cleanup_monotonic) >= 60.0
+            ):
+                self._last_partial_cleanup_monotonic = now_mono
+                run_cleanup = True
+            elif self._last_partial_cleanup_monotonic is None:
+                self._last_partial_cleanup_monotonic = now_mono
+        if run_cleanup:
+            self.cleanup_partials(older_than_seconds=0)
         upload_id = "pu_" + secrets.token_hex(16)
         display_name = _safe_display_name(original_name)
         now = _now_iso()
         expires_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + max(60, int(expires_in_seconds))))
         reused_upload_id: str | None = None
-        with self._connect() as conn:
-            self._ensure_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            self._expire_upload_reservations(conn, now)
-            existing = None
-            if idempotency_key:
-                existing = conn.execute(
-                    """
-                    SELECT * FROM upload_sessions
-                     WHERE source_device_id = ?
-                       AND source_install_id = ?
-                       AND create_idempotency_key = ?
-                    """,
-                    (source_device_id, source_install_id, idempotency_key),
-                ).fetchone()
-            if existing is not None:
-                same_request = (
-                    existing["original_name"] == original_name
-                    and existing["content_type"] == normalized_content_type
-                    and existing["total_byte_count"] == total
-                    and existing["expected_sha256"] == digest
-                )
-                if not same_request:
-                    raise PairDropStoreError("create_idempotency_conflict")
-                if existing["state"] in {"cancelled", "expired", "failed_terminal"}:
-                    conn.execute(
-                        """
-                        UPDATE upload_sessions
-                           SET create_idempotency_key = NULL
-                         WHERE upload_id = ?
-                        """,
-                        (existing["upload_id"],),
-                    )
-                else:
-                    reused_upload_id = existing["upload_id"]
+        for attempt in range(2):
+            try:
+                with self._connect() as conn:
+                    self._ensure_schema(conn)
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._expire_upload_reservations_throttled(conn, now, force=True)
+                    existing = None
+                    if idempotency_key:
+                        existing = conn.execute(
+                            """
+                            SELECT * FROM upload_sessions
+                             WHERE source_device_id = ?
+                               AND source_install_id = ?
+                               AND create_idempotency_key = ?
+                            """,
+                            (source_device_id, source_install_id, idempotency_key),
+                        ).fetchone()
+                        if (
+                            existing is not None
+                            and existing["state"] not in {"completing", "committed", "cancelled", "expired", "failed_terminal"}
+                            and str(existing["expires_at"]) <= now
+                        ):
+                            self._expire_single_upload(conn, str(existing["upload_id"]), now)
+                            existing = conn.execute(
+                                "SELECT * FROM upload_sessions WHERE upload_id = ?",
+                                (existing["upload_id"],),
+                            ).fetchone()
+                    if existing is not None:
+                        same_request = (
+                            existing["original_name"] == original_name
+                            and existing["content_type"] == normalized_content_type
+                            and existing["total_byte_count"] == total
+                            and existing["expected_sha256"] == digest
+                        )
+                        if not same_request:
+                            raise PairDropStoreError("create_idempotency_conflict")
+                        if existing["state"] in {"cancelled", "expired", "failed_terminal"}:
+                            conn.execute(
+                                """
+                                UPDATE upload_sessions
+                                   SET create_idempotency_key = NULL
+                                 WHERE upload_id = ?
+                                """,
+                                (existing["upload_id"],),
+                            )
+                        else:
+                            reused_upload_id = existing["upload_id"]
 
-            if reused_upload_id is None:
-                self._require_reserved_capacity(conn, additional_bytes=total)
-                conn.execute(
-                    """
-                    INSERT INTO upload_sessions (
-                        upload_id, file_id, display_name, original_name, content_type,
-                        total_byte_count, expected_sha256, verified_offset,
-                        source_device_id, source_install_id, source_route,
-                        create_idempotency_key, state, last_error, created_at,
-                        updated_at, expires_at
-                    ) VALUES (?, NULL, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'created', NULL, ?, ?, ?)
-                    """,
-                    (
-                        upload_id,
-                        display_name,
-                        original_name,
-                        normalized_content_type,
-                        total,
-                        digest,
-                        source_device_id,
-                        source_install_id,
-                        source_route,
-                        idempotency_key,
-                        now,
-                        now,
-                        expires_at,
-                    ),
-                )
-                self._record_event(conn, "upload_session_created", None, {
-                    "upload_id": upload_id,
-                    "byte_size": total,
-                    "content_type": normalized_content_type,
-                })
-            conn.commit()
+                    if reused_upload_id is None:
+                        self._require_reserved_capacity(conn, additional_bytes=total)
+                        conn.execute(
+                            """
+                            INSERT INTO upload_sessions (
+                                upload_id, file_id, display_name, original_name, content_type,
+                                total_byte_count, expected_sha256, verified_offset,
+                                source_device_id, source_install_id, source_route,
+                                create_idempotency_key, state, last_error, created_at,
+                                updated_at, expires_at
+                            ) VALUES (?, NULL, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'created', NULL, ?, ?, ?)
+                            """,
+                            (
+                                upload_id,
+                                display_name,
+                                original_name,
+                                normalized_content_type,
+                                total,
+                                digest,
+                                source_device_id,
+                                source_install_id,
+                                source_route,
+                                idempotency_key,
+                                now,
+                                now,
+                                expires_at,
+                            ),
+                        )
+                        self._record_event(conn, "upload_session_created", None, {
+                            "upload_id": upload_id,
+                            "byte_size": total,
+                            "content_type": normalized_content_type,
+                        })
+                    conn.commit()
+                break
+            except PairDropStoreError as exc:
+                if exc.code == "insufficient_storage" and attempt == 0 and not run_cleanup:
+                    run_cleanup = True
+                    self.cleanup_partials(older_than_seconds=0)
+                    continue
+                raise
         if reused_upload_id is not None:
             return self.get_upload_session(
                 reused_upload_id,
@@ -1654,6 +1910,7 @@ class PairDropStore:
         idempotency_key: str,
         source_device_id: str,
         source_install_id: str,
+        verified_chunk_sha256: str | None = None,
     ) -> dict[str, Any]:
         # Reject invented or foreign IDs before creating the durable
         # cross-process lock file. Real sessions are bounded by capacity;
@@ -1673,7 +1930,61 @@ class PairDropStore:
                 idempotency_key=idempotency_key,
                 source_device_id=source_device_id,
                 source_install_id=source_install_id,
+                verified_chunk_sha256=verified_chunk_sha256,
             )
+
+    def _drop_upload_hasher(self, upload_id: str) -> None:
+        with self._hashers_lock:
+            self._upload_hashers.pop(upload_id, None)
+
+    def _advance_upload_hasher(
+        self,
+        upload_id: str,
+        offset: int,
+        data: bytes,
+        partial_identity: tuple[int, ...] | None,
+        *,
+        precomputed_full_digest: str | None = None,
+    ) -> None:
+        with self._hashers_lock:
+            if offset == 0:
+                if precomputed_full_digest is not None:
+                    state: Any = precomputed_full_digest
+                else:
+                    hasher = hashlib.sha256()
+                    hasher.update(data)
+                    state = hasher
+                if len(self._upload_hashers) >= 128 and upload_id not in self._upload_hashers:
+                    self._upload_hashers.pop(next(iter(self._upload_hashers)), None)
+                self._upload_hashers[upload_id] = (len(data), partial_identity, state)
+                return
+            entry = self._upload_hashers.get(upload_id)
+            if entry is not None and entry[0] == offset and not isinstance(entry[2], str):
+                hasher = entry[2]
+                hasher.update(data)
+                self._upload_hashers[upload_id] = (offset + len(data), partial_identity, hasher)
+            else:
+                self._upload_hashers.pop(upload_id, None)
+
+    def _partial_sha256_for_completion(
+        self,
+        upload_id: str,
+        partial: Path,
+        verified_identity: tuple[int, ...],
+        expected_size: int,
+    ) -> str:
+        with self._hashers_lock:
+            entry = self._upload_hashers.get(upload_id)
+            if (
+                entry is not None
+                and entry[0] == expected_size
+                and entry[1] is not None
+                and entry[1] == verified_identity
+            ):
+                if isinstance(entry[2], str):
+                    return entry[2]
+                return entry[2].copy().hexdigest()
+        return self._sha256_file(partial)
 
     def _write_upload_chunk_locked(
         self,
@@ -1686,6 +1997,7 @@ class PairDropStore:
         idempotency_key: str,
         source_device_id: str,
         source_install_id: str,
+        verified_chunk_sha256: str | None = None,
     ) -> dict[str, Any]:
         if not self._valid_upload_id(upload_id):
             raise PairDropStoreError("bad_upload_id")
@@ -1697,24 +2009,35 @@ class PairDropStore:
         chunk_hash = str(chunk_sha256 or "").strip().lower()
         if not re.fullmatch(r"[a-f0-9]{64}", chunk_hash):
             raise PairDropStoreError("bad_chunk_sha256")
-        actual_hash = hashlib.sha256(data).hexdigest()
+        if verified_chunk_sha256 and re.fullmatch(r"[a-f0-9]{64}", verified_chunk_sha256.lower()):
+            actual_hash = verified_chunk_sha256.lower()
+        else:
+            actual_hash = hashlib.sha256(data).hexdigest()
         if actual_hash != chunk_hash:
             raise PairDropStoreError("chunk_hash_mismatch")
         idem = str(idempotency_key or "").strip()
         if not idem or len(idem) > 160:
             raise PairDropStoreError("bad_idempotency_key")
 
+        check_now = _now_iso()
         with self._connect() as conn:
             self._ensure_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            self._expire_upload_reservations(conn, _now_iso())
             row = conn.execute("SELECT * FROM upload_sessions WHERE upload_id = ?", (upload_id,)).fetchone()
             if row is None:
                 raise PairDropStoreError("upload_not_found")
+            if (
+                row["state"] not in {"completing", "committed", "cancelled", "expired", "failed_terminal"}
+                and str(row["expires_at"]) <= check_now
+            ) or self._expiry_sweep_due():
+                conn.execute("BEGIN IMMEDIATE")
+                self._expire_upload_reservations_throttled(conn, check_now, target_upload_id=upload_id)
+                row = conn.execute("SELECT * FROM upload_sessions WHERE upload_id = ?", (upload_id,)).fetchone()
+                conn.commit()
+                if row is None:
+                    raise PairDropStoreError("upload_not_found")
             session = self._public_upload_row(row)
             self._assert_upload_source(session, source_device_id, source_install_id)
             if session["state"] in {"completing", "committed", "cancelled", "expired", "failed_terminal"}:
-                conn.commit()
                 raise PairDropStoreError("upload_not_writable")
             if (
                 declared_total_byte_count is not None
@@ -1730,7 +2053,9 @@ class PairDropStore:
             if partial_size is None and verified_offset > 0 or (
                 partial_size is not None and partial_size < verified_offset
             ):
+                self._drop_upload_hasher(upload_id)
                 partial.unlink(missing_ok=True)
+                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     """
                     UPDATE upload_sessions
@@ -1752,41 +2077,78 @@ class PairDropStore:
                 )
                 conn.commit()
                 raise PairDropStoreError("upload_restart_required")
-            if partial_size is not None and partial_size > verified_offset:
-                self._truncate_partial(upload_id, verified_offset)
 
             previous = conn.execute(
                 "SELECT * FROM upload_chunks WHERE upload_id = ? AND idempotency_key = ?",
                 (upload_id, idem),
             ).fetchone()
-            if previous is not None:
-                if previous["offset"] != offset or previous["byte_count"] != len(data) or previous["sha256"] != chunk_hash:
-                    raise PairDropStoreError("idempotency_conflict")
-                if self._partial_range_hash(upload_id, offset, len(data)) != chunk_hash:
-                    raise PairDropStoreError("chunk_mismatch")
-                return {
-                    **session,
-                    "idempotent": True,
-                    "verified_offset": max(session["verified_offset"], offset + len(data)),
-                }
+            if previous is None and offset >= verified_offset:
+                if offset != verified_offset:
+                    raise PairDropStoreError("unexpected_offset")
+                if offset + len(data) > int(session["total_byte_count"]):
+                    raise PairDropStoreError("chunk_exceeds_total")
+                self._require_reserved_capacity(conn)
 
-            if offset < verified_offset:
-                if self._partial_range_hash(upload_id, offset, len(data)) == chunk_hash:
-                    return {**session, "idempotent": True}
+        # File truncation, range verification, and chunk writes execute outside
+        # BEGIN IMMEDIATE SQLite locks while serialized per upload_id.
+        if partial_size is not None and partial_size > verified_offset:
+            if verified_offset > 0:
+                self._drop_upload_hasher(upload_id)
+            self._truncate_partial(upload_id, verified_offset)
+
+        if previous is not None:
+            if previous["offset"] != offset or previous["byte_count"] != len(data) or previous["sha256"] != chunk_hash:
+                raise PairDropStoreError("idempotency_conflict")
+            if self._partial_range_hash(upload_id, offset, len(data)) != chunk_hash:
                 raise PairDropStoreError("chunk_mismatch")
-            if offset != verified_offset:
-                raise PairDropStoreError("unexpected_offset")
-            if offset + len(data) > int(session["total_byte_count"]):
-                raise PairDropStoreError("chunk_exceeds_total")
+            return {
+                **session,
+                "idempotent": True,
+                "verified_offset": max(session["verified_offset"], offset + len(data)),
+            }
 
-            self._require_reserved_capacity(conn)
-            self._write_partial_range(upload_id, offset, data)
-            new_offset = offset + len(data)
-            now = _now_iso()
-            expires_at = time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ",
-                time.gmtime(time.time() + UPLOAD_LEASE_SECONDS),
-            )
+        if offset < verified_offset:
+            if self._partial_range_hash(upload_id, offset, len(data)) == chunk_hash:
+                return {**session, "idempotent": True}
+            raise PairDropStoreError("chunk_mismatch")
+
+        new_offset = offset + len(data)
+        total_bytes = int(session["total_byte_count"])
+        records_progress = (
+            new_offset == total_bytes
+            or new_offset // UPLOAD_PROGRESS_EVENT_BYTES
+            > verified_offset // UPLOAD_PROGRESS_EVENT_BYTES
+        )
+        sync_chunk = offset == 0 or records_progress
+        self._write_partial_range(upload_id, offset, data, sync=sync_chunk)
+        post_identity = self._file_identity(partial) if new_offset == total_bytes else None
+        self._advance_upload_hasher(
+            upload_id,
+            offset,
+            data,
+            post_identity,
+            precomputed_full_digest=(chunk_hash if offset == 0 and new_offset == total_bytes else None),
+        )
+
+        now = _now_iso()
+        expires_at = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ",
+            time.gmtime(time.time() + UPLOAD_LEASE_SECONDS),
+        )
+        with self._connect() as conn:
+            self._ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            current_row = conn.execute(
+                "SELECT state, verified_offset FROM upload_sessions WHERE upload_id = ?",
+                (upload_id,),
+            ).fetchone()
+            if current_row is None:
+                raise PairDropStoreError("upload_not_found")
+            if current_row["state"] in {"completing", "committed", "cancelled", "expired", "failed_terminal"}:
+                conn.commit()
+                raise PairDropStoreError("upload_not_writable")
+            if int(current_row["verified_offset"] or 0) != offset:
+                raise PairDropStoreError("unexpected_offset")
             conn.execute(
                 """
                 INSERT INTO upload_chunks (
@@ -1804,11 +2166,6 @@ class PairDropStore:
                 """,
                 (new_offset, now, expires_at, upload_id),
             )
-            records_progress = (
-                new_offset == int(session["total_byte_count"])
-                or new_offset // UPLOAD_PROGRESS_EVENT_BYTES
-                > verified_offset // UPLOAD_PROGRESS_EVENT_BYTES
-            )
             if records_progress:
                 self._record_event(conn, "upload_session_progress", None, {
                     "upload_id": upload_id,
@@ -1822,10 +2179,53 @@ class PairDropStore:
                 "verified_offset": new_offset,
                 "total_byte_count": session["total_byte_count"],
             })
-        updated = self.get_upload_session(upload_id)
-        return {**updated, "idempotent": False}
+        return {
+            **session,
+            "verified_offset": new_offset,
+            "state": "receiving",
+            "updated_at": now,
+            "expires_at": expires_at,
+            "last_error": None,
+            "idempotent": False,
+        }
+
+    def _expiry_sweep_due(self) -> bool:
+        with self._expiry_sweep_lock:
+            if self._last_expiry_sweep_monotonic is None:
+                return True
+            return (time.monotonic() - self._last_expiry_sweep_monotonic) >= UPLOAD_EXPIRY_SWEEP_INTERVAL_SECONDS
+
+    def _expire_single_upload(self, conn: sqlite3.Connection, upload_id: str, now: str) -> None:
+        changed = conn.execute(
+            """
+            UPDATE upload_sessions
+               SET state = 'expired', updated_at = ?
+             WHERE upload_id = ?
+               AND state NOT IN ('completing', 'committed', 'cancelled', 'expired', 'failed_terminal')
+               AND expires_at <= ?
+            """,
+            (now, upload_id, now),
+        ).rowcount
+        if changed:
+            self._drop_upload_hasher(upload_id)
+            conn.execute("DELETE FROM upload_chunks WHERE upload_id = ?", (upload_id,))
+
+    def _expire_upload_reservations_throttled(
+        self,
+        conn: sqlite3.Connection,
+        now: str,
+        *,
+        target_upload_id: str | None = None,
+        force: bool = False,
+    ) -> None:
+        if target_upload_id is not None:
+            self._expire_single_upload(conn, target_upload_id, now)
+        if force or self._expiry_sweep_due():
+            self._expire_upload_reservations(conn, now)
 
     def _expire_upload_reservations(self, conn: sqlite3.Connection, now: str) -> None:
+        with self._expiry_sweep_lock:
+            self._last_expiry_sweep_monotonic = time.monotonic()
         conn.execute(
             """
             UPDATE upload_sessions
@@ -1874,7 +2274,17 @@ class PairDropStore:
         except (OSError, TypeError, ValueError) as exc:
             raise PairDropStoreError("free_space_unavailable") from exc
         if available < required:
-            raise PairDropStoreError("insufficient_storage")
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+                self._expire_upload_reservations(conn, _now_iso())
+                reserved = self._reserved_upload_bytes(conn) + max(0, int(additional_bytes))
+                conn.commit()
+            else:
+                self._expire_upload_reservations(conn, _now_iso())
+                reserved = self._reserved_upload_bytes(conn) + max(0, int(additional_bytes))
+            required = reserved + self.free_space_reserve_bytes
+            if available < required:
+                raise PairDropStoreError("insufficient_storage")
 
     def complete_upload_session(
         self,
@@ -1905,7 +2315,11 @@ class PairDropStore:
         with self._connect() as conn:
             self._ensure_schema(conn)
             conn.execute("BEGIN IMMEDIATE")
-            self._expire_upload_reservations(conn, _now_iso())
+            self._expire_upload_reservations_throttled(
+                conn,
+                _now_iso(),
+                target_upload_id=upload_id,
+            )
             row = conn.execute(
                 "SELECT * FROM upload_sessions WHERE upload_id = ?",
                 (upload_id,),
@@ -1943,14 +2357,22 @@ class PairDropStore:
                 self._mark_upload_error(upload_id, "failed_retryable", "verified_offset_mismatch")
                 raise PairDropStoreError("verified_offset_mismatch")
             verified_partial_identity = self._file_identity(partial)
-            digest = self._sha256_file(partial)
+            digest = self._partial_sha256_for_completion(
+                upload_id,
+                partial,
+                verified_partial_identity,
+                byte_size,
+            )
             if self._file_identity(partial) != verified_partial_identity:
+                self._drop_upload_hasher(upload_id)
                 self._mark_upload_error(upload_id, "failed_retryable", "partial_changed")
                 raise PairDropStoreError("partial_changed")
             if digest != session["expected_sha256"]:
+                self._drop_upload_hasher(upload_id)
                 self._mark_upload_error(upload_id, "failed_terminal", "sha256_mismatch")
                 raise PairDropStoreError("sha256_mismatch")
             session = self._claim_upload_completion(session)
+            self._drop_upload_hasher(upload_id)
 
         file_id = str(session.get("file_id") or "")
         if session["state"] != "completing" or not self._valid_id(file_id):
@@ -2177,6 +2599,7 @@ class PairDropStore:
             )
             self._record_event(conn, event_type, file_id, {"upload_id": upload_id})
             conn.commit()
+        self._notify_event_listeners()
         item = self.get_file(file_id)
         audit_event = (
             "upload_session.committed"
@@ -2233,6 +2656,7 @@ class PairDropStore:
             )
             self._record_event(conn, "upload_session_cancelled", None, {"upload_id": upload_id})
             conn.commit()
+        self._drop_upload_hasher(upload_id)
         self._audit("upload_session.cancelled", {"upload_id": upload_id})
         return self.get_upload_session(
             upload_id,
@@ -2307,6 +2731,259 @@ class PairDropStore:
             raise PairDropStoreError("deleted")
         return self._public_row(row)
 
+    def create_folder(
+        self,
+        display_name: str,
+        *,
+        parent_id: str | None = None,
+        source_device_id: str | None = None,
+        source_install_id: str | None = None,
+        source_route: str | None = None,
+    ) -> dict[str, Any]:
+        clean_name = _safe_display_name(display_name)
+        if not clean_name or clean_name == "upload.bin":
+            raise PairDropStoreError("bad_folder_name", "Folder name is required.")
+        if parent_id is not None and not self._valid_id(parent_id):
+            raise PairDropStoreError("bad_parent_id")
+        now = _now_iso()
+        folder_id = "pd_" + secrets.token_hex(16)
+        with self._connect() as conn:
+            self._ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            if parent_id is not None:
+                parent_row = conn.execute(
+                    "SELECT id, kind, deleted_at FROM files WHERE id = ?",
+                    (parent_id,),
+                ).fetchone()
+                if parent_row is None or parent_row["deleted_at"] is not None:
+                    raise PairDropStoreError("parent_not_found")
+                if parent_row["kind"] != "folder":
+                    raise PairDropStoreError("parent_not_folder")
+            conn.execute(
+                """
+                INSERT INTO files (
+                    id, parent_id, kind, display_name, original_name, content_type,
+                    byte_size, sha256, storage_relpath, source_device_id,
+                    source_install_id, source_route, created_at, updated_at,
+                    deleted_at, last_opened_at, session_hint, tags_json
+                ) VALUES (?, ?, 'folder', ?, ?, 'inode/directory', 0, NULL, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, '[]')
+                """,
+                (
+                    folder_id,
+                    parent_id,
+                    clean_name,
+                    clean_name,
+                    source_device_id,
+                    source_install_id,
+                    source_route,
+                    now,
+                    now,
+                ),
+            )
+            self._record_event(conn, "folder_created", folder_id, {"display_name": clean_name})
+            row = conn.execute("SELECT * FROM files WHERE id = ?", (folder_id,)).fetchone()
+            conn.commit()
+        self._notify_event_listeners()
+        self._audit("folder.created", {"file_id": folder_id, "display_name": clean_name})
+        return self._public_row(row)
+
+    @staticmethod
+    def _normalize_tags(tags: Any) -> list[str]:
+        if not isinstance(tags, list):
+            raise PairDropStoreError("bad_tags", "tags must be a list of strings")
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in tags:
+            if not isinstance(raw, str):
+                continue
+            tag = " ".join(raw.strip().split())[:40]
+            if not tag:
+                continue
+            lowered = tag.lower()
+            if lowered in seen:
+                continue
+            seen.add(lowered)
+            out.append(tag)
+            if len(out) >= 20:
+                break
+        return out
+
+    def update_file_metadata(
+        self,
+        file_id: str,
+        *,
+        display_name: str | None = None,
+        tags: list[str] | None = None,
+        parent_id: str | None = None,
+        clear_parent: bool = False,
+    ) -> dict[str, Any]:
+        if not self._valid_id(file_id):
+            raise PairDropStoreError("bad_file_id")
+        updates: list[str] = []
+        params: list[Any] = []
+        if display_name is not None:
+            clean_name = _safe_display_name(display_name)
+            if not clean_name:
+                raise PairDropStoreError("bad_filename")
+            updates.append("display_name = ?")
+            params.append(clean_name)
+        if tags is not None:
+            normalized_tags = self._normalize_tags(tags)
+            updates.append("tags_json = ?")
+            params.append(json.dumps(normalized_tags, ensure_ascii=False))
+        if clear_parent:
+            updates.append("parent_id = NULL")
+        elif parent_id is not None:
+            if not self._valid_id(parent_id):
+                raise PairDropStoreError("bad_parent_id")
+            if parent_id == file_id:
+                raise PairDropStoreError("invalid_parent_cycle")
+            updates.append("parent_id = ?")
+            params.append(parent_id)
+        if not updates:
+            return self.get_file(file_id)
+        now = _now_iso()
+        updates.append("updated_at = ?")
+        params.append(now)
+        params.append(file_id)
+        with self._connect() as conn:
+            self._ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+            if current is None:
+                raise PairDropStoreError("not_found")
+            if current["deleted_at"] is not None:
+                raise PairDropStoreError("deleted")
+            if not clear_parent and parent_id is not None:
+                # Verify parent exists, is a live folder, and does not create a cycle.
+                cursor_id: str | None = parent_id
+                hops = 0
+                while cursor_id is not None:
+                    if cursor_id == file_id or hops > 32:
+                        raise PairDropStoreError("invalid_parent_cycle")
+                    parent_row = conn.execute(
+                        "SELECT id, parent_id, kind, deleted_at FROM files WHERE id = ?",
+                        (cursor_id,),
+                    ).fetchone()
+                    if parent_row is None or parent_row["deleted_at"] is not None:
+                        raise PairDropStoreError("parent_not_found")
+                    if hops == 0 and parent_row["kind"] != "folder":
+                        raise PairDropStoreError("parent_not_folder")
+                    cursor_id = parent_row["parent_id"]
+                    hops += 1
+            conn.execute(
+                f"UPDATE files SET {', '.join(updates)} WHERE id = ? AND deleted_at IS NULL",
+                params,
+            )
+            self._record_event(conn, "updated", file_id, {"updated_at": now})
+            row = conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+            conn.commit()
+        self._notify_event_listeners()
+        self._audit("file.updated", {"file_id": file_id})
+        return self._public_row(row)
+
+    def publish_file(
+        self,
+        source_path: Path,
+        *,
+        project_root: Path,
+        display_name: str | None = None,
+        tags: list[str] | None = None,
+        source_provider: str | None = None,
+        source_session_id: str | None = None,
+        source_repository: str | None = None,
+        source_device_id: str = "pairling-publish",
+        source_install_id: str = "local-mac",
+        source_route: str = "pairling-publish",
+    ) -> dict[str, Any]:
+        """Publish a file from inside `project_root` into PairDrop with source metadata."""
+        import mimetypes
+
+        root_resolved = Path(project_root).expanduser().resolve()
+        candidate = Path(source_path).expanduser()
+        if not candidate.is_absolute():
+            candidate = root_resolved / candidate
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise PairDropStoreError("source_open_failed", f"File not found: {candidate}") from exc
+        if not resolved.is_relative_to(root_resolved):
+            raise PairDropStoreError(
+                "outside_project_root",
+                f"Refusing to publish {resolved}: path is outside workspace {root_resolved}.",
+            )
+        if not resolved.is_file():
+            raise PairDropStoreError("bad_source_file", "Only regular files can be published.")
+        chosen_name = display_name.strip() if isinstance(display_name, str) and display_name.strip() else resolved.name
+        content_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+        imported = self.import_local_file(
+            resolved,
+            filename=chosen_name,
+            content_type=content_type,
+            source_device_id=source_device_id,
+            source_install_id=source_install_id,
+            source_route=source_route,
+        )
+        file_item = imported["file"]
+        file_id = str(file_item["id"])
+        clean_provider = str(source_provider or "").strip()[:48] or None
+        clean_repo = str(source_repository or root_resolved.name).strip()[:120] or None
+        clean_session = str(source_session_id or "").strip()[:160] or None
+        normalized_tags = self._normalize_tags(tags) if tags is not None else None
+        now = _now_iso()
+        with self._connect() as conn:
+            self._ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            if normalized_tags is not None:
+                conn.execute(
+                    """
+                    UPDATE files
+                       SET source_provider = ?, source_repository = ?, source_session_id = ?,
+                           tags_json = ?, updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (
+                        clean_provider,
+                        clean_repo,
+                        clean_session,
+                        json.dumps(normalized_tags, ensure_ascii=False),
+                        now,
+                        file_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE files
+                       SET source_provider = ?, source_repository = ?, source_session_id = ?,
+                           updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (clean_provider, clean_repo, clean_session, now, file_id),
+                )
+            self._record_event(
+                conn,
+                "published",
+                file_id,
+                {
+                    "byte_size": file_item.get("byte_size", 0),
+                    "source_provider": clean_provider,
+                    "source_repository": clean_repo,
+                },
+            )
+            row = conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+            conn.commit()
+        self._notify_event_listeners()
+        self._audit(
+            "file.published",
+            {
+                "file_id": file_id,
+                "source_provider": clean_provider,
+                "source_repository": clean_repo,
+            },
+        )
+        return self._public_row(row)
+
     def delete_file(self, file_id: str) -> dict[str, Any]:
         if not self._valid_id(file_id):
             raise PairDropStoreError("bad_file_id")
@@ -2357,7 +3034,9 @@ class PairDropStore:
             conn.commit()
         if item.get("kind") == "file":
             self._unlink_object_if_present(str(item.get("storage_relpath") or ""))
+            self._unlink_thumbnails_for_file(file_id, str(item.get("sha256") or ""))
         if newly_deleted:
+            self._notify_event_listeners()
             self._audit(
                 "file.deleted",
                 {"file_id": file_id, "byte_size": item.get("byte_size", 0)},
@@ -2368,6 +3047,417 @@ class PairDropStore:
             "deleted_at": deleted_at,
             "idempotent": not newly_deleted,
         }
+
+    def delete_files_batch(self, file_ids: list[str]) -> dict[str, Any]:
+        if not isinstance(file_ids, list) or not file_ids or len(file_ids) > 200:
+            raise PairDropStoreError("bad_batch_file_ids")
+        seen: set[str] = set()
+        normalized: list[str] = []
+        for raw_id in file_ids:
+            if not isinstance(raw_id, str) or not self._valid_id(raw_id):
+                raise PairDropStoreError("bad_file_id")
+            if raw_id not in seen:
+                seen.add(raw_id)
+                normalized.append(raw_id)
+        deleted_items: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        blobs_to_unlink: list[tuple[str, str, str]] = []
+        now = _now_iso()
+        any_newly_deleted = False
+        with self._connect() as conn:
+            self._ensure_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            for file_id in normalized:
+                row = conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+                if row is None:
+                    errors.append({"id": file_id, "code": "not_found"})
+                    continue
+                item = self._public_row(row)
+                deleted_at = str(row["deleted_at"] or "")
+                newly_deleted = False
+                if not deleted_at:
+                    deleted_at = now
+                    conn.execute(
+                        "UPDATE files SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+                        (deleted_at, deleted_at, file_id),
+                    )
+                    conn.execute(
+                        "UPDATE upload_sessions SET create_idempotency_key = NULL WHERE file_id = ?",
+                        (file_id,),
+                    )
+                    conn.execute(
+                        "UPDATE attachment_handles SET revoked_at = ? WHERE file_id = ? AND revoked_at IS NULL",
+                        (deleted_at, file_id),
+                    )
+                    self._record_event(
+                        conn,
+                        "deleted",
+                        file_id,
+                        {"byte_size": item.get("byte_size", 0)},
+                    )
+                    newly_deleted = True
+                    any_newly_deleted = True
+                if item.get("kind") == "file":
+                    blobs_to_unlink.append((file_id, str(item.get("storage_relpath") or ""), str(item.get("sha256") or "")))
+                deleted_items.append({
+                    "id": file_id,
+                    "deleted_at": deleted_at,
+                    "idempotent": not newly_deleted,
+                })
+            conn.commit()
+        for file_id, relpath, sha256 in blobs_to_unlink:
+            try:
+                self._unlink_object_if_present(relpath)
+            except (OSError, PairDropStoreError):
+                pass
+            self._unlink_thumbnails_for_file(file_id, sha256)
+        if any_newly_deleted:
+            self._notify_event_listeners()
+            self._audit("file.batch_deleted", {"count": len(deleted_items)})
+        return {
+            "ok": True,
+            "deleted": deleted_items,
+            "errors": errors,
+        }
+
+    def _unlink_thumbnails_for_file(self, file_id: str, sha256: str) -> None:
+        if not self._valid_id(file_id):
+            return
+        prefix = sha256[:2] if len(sha256) >= 2 and re.fullmatch(r"[a-f0-9]{2}", sha256[:2]) else None
+        dirs = [self.thumbnails_dir / prefix] if prefix else []
+        for directory in dirs:
+            if not directory.is_dir() or directory.is_symlink():
+                continue
+            try:
+                for entry in os.scandir(directory):
+                    if entry.name.startswith(f"{file_id}_") and entry.name.endswith(".jpg"):
+                        try:
+                            os.unlink(entry.path)
+                        except FileNotFoundError:
+                            pass
+            except OSError:
+                pass
+
+    def get_or_generate_thumbnail(self, file_id: str, *, max_px: int = 320) -> dict[str, Any]:
+        """Generate and cache a JPEG thumbnail under thumbnails/ for images and QuickLook-supported files."""
+        clamped_px = max(64, min(int(max_px or 320), 640))
+        item = self.get_file(file_id)
+        if item.get("kind") != "file":
+            raise PairDropStoreError("thumbnail_unavailable")
+        digest = str(item.get("sha256") or "")
+        if not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise PairDropStoreError("thumbnail_unavailable")
+        display_name = str(item.get("display_name") or "")
+        ext = Path(display_name).suffix.lower()
+        content_type = str(item.get("content_type") or "").split(";", 1)[0].strip().lower()
+        is_image = content_type.startswith("image/") or ext in _THUMBNAIL_IMAGE_EXTENSIONS
+        is_ql = (
+            content_type.startswith("video/")
+            or content_type == "application/pdf"
+            or ext in _THUMBNAIL_QUICKLOOK_EXTENSIONS
+        )
+        if not is_image and not is_ql:
+            raise PairDropStoreError("thumbnail_unavailable")
+
+        shard_dir = self.thumbnails_dir / digest[:2]
+        shard_dir.mkdir(parents=True, exist_ok=True)
+        cache_path = shard_dir / f"{file_id}_{clamped_px}.jpg"
+        etag = f'"thumb-{digest}-{clamped_px}"'
+        try:
+            st = cache_path.lstat()
+            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                return {
+                    "path": cache_path,
+                    "content_type": "image/jpeg",
+                    "byte_size": int(st.st_size),
+                    "etag": etag,
+                }
+        except FileNotFoundError:
+            pass
+
+        # Verify object exists and is a safe regular file before thumbnailing.
+        fd = self._open_committed_object_fd(item)
+        os.close(fd)
+        object_path = self.root / str(item.get("storage_relpath") or "")
+        if not object_path.is_file() or object_path.is_symlink():
+            raise PairDropStoreError("missing_object")
+
+        tmp_out = shard_dir / f".{file_id}_{clamped_px}_{secrets.token_hex(6)}.jpg"
+        generated = False
+        try:
+            if is_image and Path("/usr/bin/sips").is_file():
+                proc = subprocess.run(
+                    [
+                        "/usr/bin/sips",
+                        "-s", "format", "jpeg",
+                        "-s", "formatOptions", "78",
+                        "-Z", str(clamped_px),
+                        str(object_path),
+                        "--out", str(tmp_out),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                )
+                generated = proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0
+            if not generated and Path("/usr/bin/qlmanage").is_file():
+                with tempfile.TemporaryDirectory(prefix="pairdrop-thumb-", dir=str(shard_dir)) as ql_dir:
+                    # qlmanage detects type from extension; create a temp symlink/clone with real extension.
+                    safe_ext = re.sub(r"[^a-z0-9.]", "", ext) or ".bin"
+                    src_alias = Path(ql_dir) / f"src{safe_ext}"
+                    if not _try_apfs_clonefile(object_path, src_alias):
+                        os.symlink(object_path, src_alias)
+                    proc = subprocess.run(
+                        [
+                            "/usr/bin/qlmanage",
+                            "-t",
+                            "-s", str(clamped_px),
+                            "-o", ql_dir,
+                            str(src_alias),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=6.0,
+                        check=False,
+                    )
+                    ql_png = Path(ql_dir) / f"src{safe_ext}.png"
+                    if proc.returncode == 0 and ql_png.is_file() and ql_png.stat().st_size > 0:
+                        if Path("/usr/bin/sips").is_file():
+                            conv = subprocess.run(
+                                [
+                                    "/usr/bin/sips",
+                                    "-s", "format", "jpeg",
+                                    "-s", "formatOptions", "78",
+                                    str(ql_png),
+                                    "--out", str(tmp_out),
+                                ],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=5.0,
+                                check=False,
+                            )
+                            generated = conv.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0
+                        if not generated:
+                            os.replace(ql_png, tmp_out)
+                            generated = True
+            if not generated:
+                raise PairDropStoreError("thumbnail_unavailable")
+            os.chmod(tmp_out, 0o600)
+            os.replace(tmp_out, cache_path)
+            st = cache_path.stat()
+            return {
+                "path": cache_path,
+                "content_type": "image/jpeg",
+                "byte_size": int(st.st_size),
+                "etag": etag,
+            }
+        except subprocess.TimeoutExpired as exc:
+            raise PairDropStoreError("thumbnail_unavailable") from exc
+        finally:
+            try:
+                tmp_out.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def import_local_file(
+        self,
+        source_path: Path,
+        *,
+        filename: str | None = None,
+        content_type: str = "application/octet-stream",
+        source_device_id: str = "pairling-mac-cli",
+        source_install_id: str = "local-mac",
+        source_route: str = "pairling-mac-cli",
+        create_idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Single-pass local Mac ingest (uses APFS clonefile when possible; 1 read, 1 hash, 1 txn)."""
+        src_path = Path(source_path).expanduser()
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            src_fd = os.open(src_path, flags)
+        except OSError as exc:
+            raise PairDropStoreError("source_open_failed", str(exc)) from exc
+        try:
+            st = os.fstat(src_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PairDropStoreError("bad_source_file", "PairDrop can add regular files only.")
+            total = int(st.st_size)
+            if total <= 0:
+                raise PairDropStoreError("empty_body", "PairDrop cannot add an empty file.")
+            if total > self.max_transfer_bytes:
+                raise PairDropStoreError("transfer_too_large")
+            before_identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            original_name = _validated_original_name(filename or src_path.name)
+            normalized_content_type = _normalized_content_type(content_type)
+            display_name = _safe_display_name(original_name)
+
+            # Single-pass hash while staging into partials/ (or APFS clonefile + hash).
+            file_id = "pd_" + secrets.token_hex(16)
+            partial_name = f"{file_id}.partial"
+            partial_path = self.partials_dir / partial_name
+            cloned = False
+            digest_hasher = hashlib.sha256()
+            try:
+                if _try_apfs_clonefile(src_path, partial_path):
+                    cloned = True
+                    os.chmod(partial_path, 0o600)
+                    # Hash the cloned copy so we verify exact stored bytes once.
+                    clone_fd = os.open(partial_path, flags)
+                    try:
+                        while True:
+                            chunk = os.read(clone_fd, 4 * 1024 * 1024)
+                            if not chunk:
+                                break
+                            digest_hasher.update(chunk)
+                        os.fsync(clone_fd)
+                    finally:
+                        os.close(clone_fd)
+                else:
+                    dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                    dst_fd = os.open(partial_path, dst_flags, 0o600)
+                    try:
+                        copied = 0
+                        while True:
+                            chunk = os.read(src_fd, 4 * 1024 * 1024)
+                            if not chunk:
+                                break
+                            digest_hasher.update(chunk)
+                            view = memoryview(chunk)
+                            while view:
+                                written = os.write(dst_fd, view)
+                                if written <= 0:
+                                    raise OSError(errno.EIO, "short PairDrop local import write")
+                                view = view[written:]
+                            copied += len(chunk)
+                        if copied != total:
+                            raise PairDropStoreError("source_changed")
+                        os.fsync(dst_fd)
+                    finally:
+                        os.close(dst_fd)
+                after = os.fstat(src_fd)
+                if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != before_identity:
+                    raise PairDropStoreError("source_changed")
+                digest = digest_hasher.hexdigest()
+                idem_key = _normalized_create_idempotency_key(
+                    create_idempotency_key
+                    or (
+                        "mac-cli-"
+                        + hashlib.sha256(
+                            "\0".join((os.path.abspath(src_path), str(total), str(st.st_mtime_ns), digest)).encode("utf-8")
+                        ).hexdigest()
+                    )
+                )
+                relpath = Path("objects") / digest[:2] / f"{file_id}.blob"
+                now = _now_iso()
+                reused_file_id: str | None = None
+                moved = False
+                with self._connect() as conn:
+                    self._ensure_schema(conn)
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._expire_upload_reservations_throttled(conn, now)
+                    if idem_key:
+                        existing = conn.execute(
+                            """
+                            SELECT file_id, state FROM upload_sessions
+                             WHERE source_device_id = ?
+                               AND source_install_id = ?
+                               AND create_idempotency_key = ?
+                            """,
+                            (source_device_id, source_install_id, idem_key),
+                        ).fetchone()
+                        if existing is not None and existing["state"] == "committed" and existing["file_id"]:
+                            reused_file_id = str(existing["file_id"])
+                    if reused_file_id is None:
+                        self._require_reserved_capacity(conn, additional_bytes=(0 if cloned else total))
+                        with (
+                            self._owned_child_directory_fd("partials", "unsafe_partial_path") as partials_fd,
+                            self._owned_child_directory_fd("objects", "unsafe_object_path") as objects_fd,
+                            self._object_parent_directory_fd(str(relpath), create_shard=True) as (obj_parent_fd, obj_name),
+                        ):
+                            os.replace(partial_name, obj_name, src_dir_fd=partials_fd, dst_dir_fd=obj_parent_fd)
+                            moved = True
+                            self._fsync_directory_pair(partials_fd, obj_parent_fd)
+                            os.fsync(objects_fd)
+                        conn.execute(
+                            """
+                            INSERT INTO files (
+                                id, parent_id, kind, display_name, original_name, content_type,
+                                byte_size, sha256, storage_relpath, source_device_id,
+                                source_install_id, source_route, created_at, updated_at,
+                                deleted_at, last_opened_at, session_hint, tags_json
+                            ) VALUES (?, NULL, 'file', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', ?)
+                            """,
+                            (
+                                file_id,
+                                display_name,
+                                original_name,
+                                normalized_content_type,
+                                total,
+                                digest,
+                                str(relpath),
+                                source_device_id,
+                                source_install_id,
+                                source_route,
+                                now,
+                                now,
+                                _json_list([]),
+                            ),
+                        )
+                        if idem_key:
+                            upload_id = "pu_" + secrets.token_hex(16)
+                            conn.execute(
+                                """
+                                INSERT INTO upload_sessions (
+                                    upload_id, file_id, display_name, original_name, content_type,
+                                    total_byte_count, expected_sha256, verified_offset,
+                                    source_device_id, source_install_id, source_route,
+                                    create_idempotency_key, state, last_error, created_at,
+                                    updated_at, expires_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed', NULL, ?, ?, ?)
+                                """,
+                                (
+                                    upload_id,
+                                    file_id,
+                                    display_name,
+                                    original_name,
+                                    normalized_content_type,
+                                    total,
+                                    digest,
+                                    total,
+                                    source_device_id,
+                                    source_install_id,
+                                    source_route,
+                                    idem_key,
+                                    now,
+                                    now,
+                                    now,
+                                ),
+                            )
+                        self._record_event(conn, "created", file_id, {
+                            "byte_size": total,
+                            "content_type": normalized_content_type,
+                            "sha256": digest,
+                        })
+                    conn.commit()
+                if reused_file_id is not None:
+                    partial_path.unlink(missing_ok=True)
+                    return {"ok": True, "file": self.get_file(reused_file_id), "idempotent": True}
+                self._notify_event_listeners()
+                item = self.get_file(file_id)
+                self._audit("file.created", {
+                    "file_id": file_id,
+                    "byte_size": total,
+                    "content_type": normalized_content_type,
+                    "sha256": digest,
+                    "cloned": cloned,
+                })
+                return {"ok": True, "file": item, "idempotent": False}
+            except BaseException:
+                partial_path.unlink(missing_ok=True)
+                raise
+        finally:
+            os.close(src_fd)
 
     def purge_deleted_file(self, file_id: str, *, expected_display_name: str) -> dict[str, Any]:
         """Physically remove one known deleted fixture.
@@ -2582,6 +3672,14 @@ class PairDropStore:
                         "purge_cleanup_pending",
                         "PairDrop committed the purge but could not remove its recovery file; retry the exact purge.",
                     ) from exc
+        if committed:
+            try:
+                for shard in self.thumbnails_dir.iterdir():
+                    if shard.is_dir() and not shard.is_symlink():
+                        for entry in shard.glob(f"{file_id}_*.jpg"):
+                            entry.unlink(missing_ok=True)
+            except OSError:
+                pass
         self._audit("file.purged", {
             "file_id": file_id,
             "display_name_sha256": display_digest,
@@ -2624,6 +3722,38 @@ class PairDropStore:
         if float(row["expires_at"] or 0) <= time.time():
             raise PairDropStoreError("attachment_expired")
 
+    def lookup_attachment_handle_by_idempotency(
+        self,
+        *,
+        session_id: str,
+        source_device_id: str,
+        source_install_id: str,
+        idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        self._validate_attachment_owner(
+            session_id=session_id,
+            source_device_id=source_device_id,
+            source_install_id=source_install_id,
+        )
+        key = str(idempotency_key or "").strip()
+        if not key or len(key) > MAX_ATTACHMENT_IDEMPOTENCY_KEY_LENGTH or not re.fullmatch(r"[A-Za-z0-9._:-]{8,200}", key):
+            raise PairDropStoreError("bad_attachment_idempotency_key")
+        with self._connect() as conn:
+            self._ensure_schema(conn)
+            row = conn.execute(
+                """
+                SELECT * FROM attachment_handles
+                 WHERE session_id = ?
+                   AND source_device_id = ?
+                   AND source_install_id = ?
+                   AND idempotency_key = ?
+                """,
+                (session_id, source_device_id, source_install_id, key),
+            ).fetchone()
+        if row is None:
+            return None
+        return dict(row)
+
     def create_attachment_handle(
         self,
         file_id: str,
@@ -2633,6 +3763,7 @@ class PairDropStore:
         source_install_id: str,
         idempotency_key: str | None = None,
         expires_in_seconds: int = DEFAULT_ATTACHMENT_TTL_SECONDS,
+        already_verified_item: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._validate_attachment_owner(
             session_id=session_id,
@@ -2648,8 +3779,11 @@ class PairDropStore:
         if type(expires_in_seconds) is not int or expires_in_seconds <= 0:
             raise PairDropStoreError("bad_attachment_expiry")
         ttl = min(expires_in_seconds, MAX_ATTACHMENT_TTL_SECONDS)
-        descriptor = self.verified_read_descriptor(file_id)
-        item = descriptor["item"]
+        if already_verified_item is not None and str(already_verified_item.get("id") or "") == file_id:
+            item = already_verified_item
+        else:
+            descriptor = self.verified_read_descriptor(file_id)
+            item = descriptor["item"]
         now_epoch = time.time()
         now = _iso_from_epoch(now_epoch)
         expires_at = now_epoch + ttl
@@ -2872,12 +4006,62 @@ class PairDropStore:
             raise
 
 
+    def _verified_fd_matches_sha256(
+        self,
+        fd: int,
+        before: os.stat_result,
+        expected_sha256: str,
+        *,
+        changed_error: str,
+    ) -> None:
+        cache_key = (
+            int(before.st_dev),
+            int(before.st_ino),
+            int(before.st_size),
+            int(before.st_mtime_ns),
+            int(before.st_ctime_ns),
+        )
+        if before.st_size > 64 * 1024:
+            with self._verified_digest_lock:
+                cached = self._verified_digests.get(cache_key)
+            if cached == expected_sha256:
+                return
+        hasher = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+        after = os.fstat(fd)
+        if (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+        ) != (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mtime_ns,
+        ):
+            raise PairDropStoreError(changed_error)
+        digest = hasher.hexdigest()
+        if digest != expected_sha256:
+            raise PairDropStoreError("sha256_mismatch")
+        if before.st_size > 64 * 1024:
+            with self._verified_digest_lock:
+                if len(self._verified_digests) >= 256:
+                    self._verified_digests.pop(next(iter(self._verified_digests)), None)
+                self._verified_digests[cache_key] = digest
+
     @contextmanager
     def _open_prepared_attachment(
         self,
         file_id: str,
         expected_sha256: str,
         expected_size: int,
+        *,
+        skip_prehash: bool = False,
     ) -> Iterator[Any]:
         item = self.get_file(file_id)
         if (
@@ -2892,28 +4076,14 @@ class PairDropStore:
             before = os.fstat(fd)
             if before.st_size != expected_size:
                 raise PairDropStoreError("byte_size_mismatch")
-            hasher = hashlib.sha256()
-            while True:
-                chunk = os.read(fd, 1024 * 1024)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-            after = os.fstat(fd)
-            if (
-                before.st_dev,
-                before.st_ino,
-                before.st_size,
-                before.st_mtime_ns,
-            ) != (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                after.st_mtime_ns,
-            ):
-                raise PairDropStoreError("attachment_changed")
-            if hasher.hexdigest() != expected_sha256:
-                raise PairDropStoreError("sha256_mismatch")
-            os.lseek(fd, 0, os.SEEK_SET)
+            if not skip_prehash:
+                self._verified_fd_matches_sha256(
+                    fd,
+                    before,
+                    expected_sha256,
+                    changed_error="attachment_changed",
+                )
+                os.lseek(fd, 0, os.SEEK_SET)
             handle = os.fdopen(fd, "rb")
             fd = -1
             yield handle
@@ -2928,9 +4098,19 @@ class PairDropStore:
                 os.close(fd)
 
     def _cleanup_send_staging(self, *, now: float | None = None) -> None:
+        if now is None:
+            now_mono = time.monotonic()
+            with self._send_staging_cleanup_lock:
+                if (
+                    self._last_send_staging_cleanup_monotonic is not None
+                    and (now_mono - self._last_send_staging_cleanup_monotonic) < 30.0
+                ):
+                    return
+                self._last_send_staging_cleanup_monotonic = now_mono
         cutoff = (
             time.time() if now is None else float(now)
         ) - SEND_STAGING_RETENTION_SECONDS
+        removed_any = False
         with self._owned_child_directory_fd(
             "send-staging",
             "unsafe_send_staging_path",
@@ -2951,12 +4131,15 @@ class PairDropStore:
                     continue
                 if stat.S_ISLNK(entry.st_mode):
                     os.unlink(name, dir_fd=staging_fd)
+                    removed_any = True
                     continue
                 if not stat.S_ISREG(entry.st_mode):
                     raise PairDropStoreError("unsafe_send_staging_path")
                 if entry.st_mtime <= cutoff:
                     os.unlink(name, dir_fd=staging_fd)
-            os.fsync(staging_fd)
+                    removed_any = True
+            if removed_any:
+                os.fsync(staging_fd)
 
     def _materialize_prepared_attachment(
         self,
@@ -2977,6 +4160,7 @@ class PairDropStore:
                     file_id,
                     expected_sha256,
                     expected_size,
+                    skip_prehash=True,
                 ) as source,
                 self._owned_child_directory_fd(
                     "send-staging",
@@ -3060,11 +4244,23 @@ class PairDropStore:
         source_install_id: str,
         binding_id: str,
         client_action_id: str,
+        max_single_bytes: int | None = None,
+        max_total_bytes: int | None = None,
     ) -> tuple[PreparedAttachment, ...]:
         if not isinstance(records, list):
             raise PairDropStoreError("bad_attachment_records")
         if len(records) > 8:
             raise PairDropStoreError("too_many_attachments")
+        single_limit = (
+            DEFAULT_MAX_SINGLE_ATTACHMENT_BYTES
+            if max_single_bytes is None
+            else max(1, int(max_single_bytes))
+        )
+        total_limit = (
+            DEFAULT_MAX_TOTAL_ATTACHMENT_BYTES
+            if max_total_bytes is None
+            else max(1, int(max_total_bytes))
+        )
         prepared_rows: list[tuple[sqlite3.Row, dict[str, Any]]] = []
         aggregate_size = 0
         for record in records:
@@ -3094,10 +4290,10 @@ class PairDropStore:
                 or (display_name is not None and not isinstance(display_name, str))
             ):
                 raise PairDropStoreError("bad_attachment_records")
-            if size > 2 * 1024 * 1024:
+            if size > single_limit:
                 raise PairDropStoreError("attachment_too_large")
             aggregate_size += size
-            if aggregate_size > 8 * 1024 * 1024:
+            if aggregate_size > total_limit:
                 raise PairDropStoreError("attachments_too_large")
             row = self._attachment_row(
                 handle_id,
@@ -3172,6 +4368,18 @@ class PairDropStore:
                 (now, session_id),
             ).rowcount
 
+    def record_download_event(self, file_id: str, byte_size: int) -> None:
+        now = _now_iso()
+        with self._connect() as conn:
+            self._ensure_schema(conn)
+            conn.execute(
+                "UPDATE files SET last_opened_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, file_id),
+            )
+            self._record_event(conn, "downloaded", file_id, {"byte_size": int(byte_size or 0)})
+            conn.commit()
+        self._audit("file.downloaded", {"file_id": file_id, "byte_size": int(byte_size or 0)})
+
     def download_descriptor(self, file_id: str) -> dict[str, Any]:
         item = self.get_file(file_id)
         descriptor = self._open_committed_object_fd(item)
@@ -3182,35 +4390,28 @@ class PairDropStore:
         finally:
             os.close(descriptor)
         path = self.root / str(item.get("storage_relpath") or "")
-        now = _now_iso()
-        with self._connect() as conn:
-            self._ensure_schema(conn)
-            conn.execute(
-                "UPDATE files SET last_opened_at = ?, updated_at = ? WHERE id = ?",
-                (now, now, file_id),
-            )
-            self._record_event(conn, "downloaded", file_id, {"byte_size": item.get("byte_size", 0)})
-            conn.commit()
-        self._audit("file.downloaded", {"file_id": file_id, "byte_size": item.get("byte_size", 0)})
+        self.record_download_event(file_id, int(item.get("byte_size") or 0))
         updated = self.get_file(file_id)
         return {"item": updated, "path": path}
 
     @contextmanager
-    def open_download(self, file_id: str) -> Iterator[dict[str, Any]]:
-        """Open the audited object once and keep that verified inode for streaming."""
-        descriptor = self.download_descriptor(file_id)
-        item = descriptor["item"]
+    def open_download(self, file_id: str, *, record_download: bool = True) -> Iterator[dict[str, Any]]:
+        """Open the committed object once and keep that verified inode for streaming."""
+        item = self.get_file(file_id)
         fd = self._open_committed_object_fd(item)
         handle = None
         try:
             opened = os.fstat(fd)
             if int(item.get("byte_size") or 0) != opened.st_size:
                 raise PairDropStoreError("byte_size_mismatch")
+            path = self.root / str(item.get("storage_relpath") or "")
+            if record_download:
+                self.record_download_event(file_id, int(item.get("byte_size") or 0))
             handle = os.fdopen(fd, "rb", closefd=True)
             fd = -1
             yield {
                 "item": item,
-                "path": descriptor["path"],
+                "path": path,
                 "handle": handle,
                 "stat": opened,
             }
@@ -3249,41 +4450,39 @@ class PairDropStore:
             expected_sha256 = str(item.get("sha256") or "")
             if not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
                 raise PairDropStoreError("missing_sha256")
-            hasher = hashlib.sha256()
-            while True:
-                chunk = os.read(fd, 1024 * 1024)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-            after = os.fstat(fd)
-            if (
-                before.st_dev,
-                before.st_ino,
-                before.st_size,
-                before.st_mtime_ns,
-            ) != (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                after.st_mtime_ns,
-            ):
-                raise PairDropStoreError("object_changed")
-            if hasher.hexdigest() != expected_sha256:
-                raise PairDropStoreError("sha256_mismatch")
+            self._verified_fd_matches_sha256(
+                fd,
+                before,
+                expected_sha256,
+                changed_error="object_changed",
+            )
+            verified_stat_identity = (
+                int(before.st_dev),
+                int(before.st_ino),
+                int(before.st_size),
+                int(before.st_mtime_ns),
+            )
         finally:
             os.close(fd)
-        return {"item": item, "path": path}
+        return {"item": item, "path": path, "verified_stat_identity": verified_stat_identity}
 
     def events_since(self, seq: int = 0, limit: int = 100) -> list[dict[str, Any]]:
+        return self.events_page(seq=seq, limit=limit)["events"]
+
+    def events_page(self, seq: int = 0, limit: int = 100) -> dict[str, Any]:
         seq = max(0, int(seq or 0))
         limit = max(1, min(int(limit or 100), 500))
         with self._connect() as conn:
             self._ensure_schema(conn)
             rows = conn.execute(
                 "SELECT * FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
-                (seq, limit),
+                (seq, limit + 1),
             ).fetchall()
-        return [
+            latest_row = conn.execute("SELECT MAX(seq) AS max_seq FROM events").fetchone()
+            latest_seq = int(latest_row["max_seq"] or 0) if latest_row is not None else 0
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        events = [
             {
                 "seq": row["seq"],
                 "type": row["type"],
@@ -3291,8 +4490,33 @@ class PairDropStore:
                 "created_at": row["created_at"],
                 "summary": json.loads(row["summary_json"] or "{}"),
             }
-            for row in rows
+            for row in page_rows
         ]
+        return {
+            "events": events,
+            "has_more": has_more,
+            "latest_seq": latest_seq,
+        }
+
+    def _notify_event_listeners(self) -> None:
+        with self._event_condition:
+            self._event_generation += 1
+            self._event_condition.notify_all()
+
+    def wait_for_events(self, after_seq: int, *, timeout: float = 15.0, limit: int = 100) -> dict[str, Any]:
+        """Block until events with seq > after_seq arrive or timeout expires."""
+        page = self.events_page(seq=after_seq, limit=limit)
+        if page["events"]:
+            return page
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._event_condition:
+            gen = self._event_generation
+            while self._event_generation == gen:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._event_condition.wait(timeout=remaining)
+        return self.events_page(seq=after_seq, limit=limit)
 
     def recover_stale_completions(
         self,
@@ -3550,7 +4774,14 @@ class PairDropStore:
             raise PairDropStoreError("unsafe_partial_path")
         return path
 
-    def _write_partial_range(self, upload_id: str, offset: int, data: bytes) -> None:
+    def _write_partial_range(
+        self,
+        upload_id: str,
+        offset: int,
+        data: bytes,
+        *,
+        sync: bool = True,
+    ) -> None:
         if not self._valid_upload_id(upload_id):
             raise PairDropStoreError("bad_upload_id")
         partial_name = f"{upload_id}.partial"
@@ -3572,11 +4803,12 @@ class PairDropStore:
                     handle.seek(offset)
                     handle.write(data)
                     handle.flush()
-                    os.fsync(handle.fileno())
-                # The SQLite offset is not allowed to become durable before
-                # the partial's directory entry. This matters on the first
-                # chunk, when the file itself has just been created.
-                os.fsync(partials_fd)
+                    if sync:
+                        os.fsync(handle.fileno())
+                if sync:
+                    # The SQLite offset is not allowed to become durable before
+                    # the partial's directory entry on creation or checkpoint.
+                    os.fsync(partials_fd)
         except OSError as exc:
             if exc.errno in {errno.ELOOP, errno.EISDIR, errno.ENOTDIR}:
                 raise PairDropStoreError("unsafe_partial_path") from exc
@@ -3675,6 +4907,8 @@ class PairDropStore:
     def _mark_upload_error(self, upload_id: str, state: str, error: str) -> None:
         if state not in {"failed_retryable", "failed_terminal"}:
             raise PairDropStoreError("bad_upload_error_state")
+        if state == "failed_terminal":
+            self._drop_upload_hasher(upload_id)
         now = _now_iso()
         with self._connect() as conn:
             self._ensure_schema(conn)
@@ -3695,6 +4929,7 @@ class PairDropStore:
             conn.commit()
 
     def _public_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "id": row["id"],
             "parent_id": row["parent_id"],
@@ -3706,6 +4941,9 @@ class PairDropStore:
             "source_device_id": row["source_device_id"],
             "source_install_id": row["source_install_id"],
             "source_route": row["source_route"],
+            "source_provider": row["source_provider"] if "source_provider" in keys else None,
+            "source_repository": row["source_repository"] if "source_repository" in keys else None,
+            "source_session_id": row["source_session_id"] if "source_session_id" in keys else None,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
             "deleted_at": row["deleted_at"],
@@ -3738,14 +4976,28 @@ class PairDropStore:
     def _record_event(self, conn: sqlite3.Connection, event_type: str, file_id: str | None, summary: dict[str, Any]) -> None:
         conn.execute(
             "INSERT INTO events (type, file_id, created_at, summary_json) VALUES (?, ?, ?, ?)",
-            (event_type, file_id, _now_iso(), json.dumps(summary, sort_keys=True)),
+            (event_type, file_id, _now_iso(), json.dumps(summary, sort_keys=True, separators=(",", ":"))),
         )
+        self._events_since_prune += 1
+        if self._events_since_prune >= _EVENTS_PRUNE_INTERVAL:
+            self._events_since_prune = 0
+            conn.execute(
+                """
+                DELETE FROM events
+                 WHERE seq <= (
+                     SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?
+                 )
+                """,
+                (_EVENTS_MAX_ROWS,),
+            )
 
     def _audit(self, event: str, detail: dict[str, Any]) -> bool:
         """Write the secondary JSONL audit without changing primary operation truth."""
 
         try:
-            self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._audit_parent_ready:
+                self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+                self._audit_parent_ready = True
             safe_detail = redact_public_diagnostic({
                 key: value for key, value in detail.items()
                 if key not in {"path", "body", "request_body", "contents"}
@@ -3755,8 +5007,25 @@ class PairDropStore:
                 "event": event,
                 "detail": safe_detail,
             }
-            with self.audit_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
+            try:
+                if self.audit_path.stat().st_size >= 10 * 1024 * 1024:
+                    backup2 = self.audit_path.with_name(self.audit_path.name + ".2")
+                    backup1 = self.audit_path.with_name(self.audit_path.name + ".1")
+                    if backup1.exists():
+                        os.replace(backup1, backup2)
+                    os.replace(self.audit_path, backup1)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+            line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+            try:
+                with self.audit_path.open("a", encoding="utf-8") as handle:
+                    handle.write(line)
+            except FileNotFoundError:
+                self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.audit_path.open("a", encoding="utf-8") as handle:
+                    handle.write(line)
             return True
         except (OSError, TypeError, ValueError):
             # Every state-changing operation also records its durable event in

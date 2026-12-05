@@ -196,9 +196,9 @@ func TestAllowedSessionSourceDiagnosticsIsGetOnly(t *testing.T) {
 	}
 }
 
-func TestAllowedMCPDiagnosticsAreReadOnlyAndRestartIsAbsent(t *testing.T) {
+func TestAllowedMCPDiagnosticsAndRestartRoute(t *testing.T) {
 	if !Allowed(http.MethodGet, "/pickers/mcp") {
-		t.Fatal("GET /pickers/mcp should remain available for read-only diagnostics")
+		t.Fatal("GET /pickers/mcp should remain available for MCP inspection")
 	}
 	if Allowed(http.MethodPost, "/pickers/mcp") {
 		t.Fatal("POST /pickers/mcp must not be allowed")
@@ -207,8 +207,11 @@ func TestAllowedMCPDiagnosticsAreReadOnlyAndRestartIsAbsent(t *testing.T) {
 		"/pickers/mcp/server/restart",
 		"/pickers/mcp/plugin:semgrep:semgrep/restart",
 	} {
-		if Allowed(http.MethodGet, path) || Allowed(http.MethodPost, path) {
-			t.Fatalf("MCP restart route must be absent: %s", path)
+		if Allowed(http.MethodGet, path) {
+			t.Fatalf("GET MCP restart route must not be allowed: %s", path)
+		}
+		if !Allowed(http.MethodPost, path) {
+			t.Fatalf("POST MCP restart route should be allowed: %s", path)
 		}
 	}
 }
@@ -784,4 +787,154 @@ func newTestHandlerWithMode(t *testing.T, upstream string, maxBody int64, logger
 		t.Fatal(err)
 	}
 	return handler
+}
+
+func TestReverseProxyTransportPoolBufferPoolAndInstantSSEFlush(t *testing.T) {
+	firstFrameSent := make(chan struct{})
+	releaseStream := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: ping\ndata: one\n\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(firstFrameSent)
+		<-releaseStream
+		_, _ = w.Write([]byte("event: ping\ndata: two\n\n"))
+	}))
+	defer upstream.Close()
+
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewHandler(Options{
+		Upstream: upstreamURL,
+		Mode:     ExposureModePairlingConnect,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handler.proxy.BufferPool == nil {
+		t.Fatal("ReverseProxy BufferPool must be configured")
+	}
+	transport, ok := handler.proxy.Transport.(*http.Transport)
+	if !ok || transport == nil {
+		t.Fatalf("ReverseProxy Transport = %T, want *http.Transport", handler.proxy.Transport)
+	}
+	if transport.MaxIdleConns != 128 || transport.MaxIdleConnsPerHost != 64 || transport.IdleConnTimeout != 90*time.Second || !transport.DisableCompression {
+		t.Fatalf("unexpected loopback transport pooling config: %+v", transport)
+	}
+
+	proxyServer := httptest.NewServer(handler)
+	defer proxyServer.Close()
+
+	req, err := http.NewRequest(http.MethodGet, proxyServer.URL+"/device-events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer device-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	<-firstFrameSent
+	buf := make([]byte, 64)
+	type readResult struct {
+		n   int
+		err error
+	}
+	ch := make(chan readResult, 1)
+	go func() {
+		n, rerr := resp.Body.Read(buf)
+		ch <- readResult{n: n, err: rerr}
+	}()
+	select {
+	case res := <-ch:
+		if res.err != nil || !strings.Contains(string(buf[:res.n]), "data: one") {
+			t.Fatalf("SSE first frame read = %q, err = %v", string(buf[:res.n]), res.err)
+		}
+	case <-time.After(time.Second):
+		close(releaseStream)
+		t.Fatal("ReverseProxy buffered SSE frame instead of flushing immediately")
+	}
+	close(releaseStream)
+}
+
+func TestPairDropBodyLimitsHonorOneMiBChunksAndTenMiBSmallFiles(t *testing.T) {
+	handler := &Handler{maxBodyBytes: defaultMaxBodyBytes}
+	if got := handler.requestBodyLimit(http.MethodPost, "/pairdrop/files"); got != pairDropSmallFileMaxBodyBytes {
+		t.Fatalf("POST /pairdrop/files body limit = %d, want %d", got, pairDropSmallFileMaxBodyBytes)
+	}
+	if got := handler.requestBodyLimit(http.MethodPut, "/pairdrop/uploads/pu_123/bytes"); got != pairDropUploadChunkMaxBodyBytes {
+		t.Fatalf("PUT /pairdrop/uploads/*/bytes body limit = %d, want %d", got, pairDropUploadChunkMaxBodyBytes)
+	}
+}
+
+func TestMemoryRateLimiterLazyKeyPruningPeriodicSweepAndScoping(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	limiter := NewMemoryRateLimiter(2, time.Minute)
+	limiter.now = func() time.Time { return now }
+	limiter.sweepInterval = 60 * time.Second
+
+	if !limiter.Allow("100.64.0.10:1000", http.MethodPost, "/pair/psk-claim-v2") {
+		t.Fatal("first request rejected")
+	}
+	if !limiter.Allow("100.64.0.11:1000", http.MethodPost, "/pair/psk-claim-v2") {
+		t.Fatal("second peer request rejected")
+	}
+
+	// Advance 30s (within window and before 60s sweep): first peer hits route limit on 3rd call.
+	now = now.Add(30 * time.Second)
+	if !limiter.Allow("100.64.0.10:1000", http.MethodPost, "/pair/psk-claim-v2") {
+		t.Fatal("second request for peer 1 rejected")
+	}
+	if limiter.Allow("100.64.0.10:1000", http.MethodPost, "/pair/psk-claim-v2") {
+		t.Fatal("third request for peer 1 within window should be rejected")
+	}
+
+	// Advance 35s more (total 65s >= 60s window & sweepInterval): periodic sweep evicts idle peer .11
+	// and lazy key pruning admits peer .10 again.
+	now = now.Add(35 * time.Second)
+	if !limiter.Allow("100.64.0.10:1000", http.MethodPost, "/pair/psk-claim-v2") {
+		t.Fatal("request after window expiry should pass")
+	}
+	limiter.mu.Lock()
+	_, idleStillPresent := limiter.hits["100.64.0.11|*"]
+	limiter.mu.Unlock()
+	if idleStillPresent {
+		t.Fatal("periodic 60s sweep did not evict expired idle peer keys")
+	}
+
+	// Verify PairlingConnect scopes strict rate limiting to /pair/* while post-pair bearer traffic is unthrottled.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	strictLimiter := NewMemoryRateLimiter(1, 5*time.Minute)
+	connectHandler := newTestHandlerWithMode(t, upstream.URL, defaultMaxBodyBytes, nil, ExposureModePairlingConnect, strictLimiter)
+
+	for i := range 10 {
+		req := httptest.NewRequest(http.MethodGet, "http://pairling-connect.local/sessions-catalog", nil)
+		req.RemoteAddr = "100.64.0.50:12345"
+		req.Header.Set("Authorization", "Bearer paired-token")
+		rec := httptest.NewRecorder()
+		connectHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("authenticated post-pair request %d hit pre-pair rate limiter: %d", i+1, rec.Code)
+		}
+	}
+	for i, want := range []int{http.StatusOK, http.StatusTooManyRequests} {
+		req := httptest.NewRequest(http.MethodPost, "http://pairling-connect.local/pair/reauth-challenge", strings.NewReader(`{}`))
+		req.RemoteAddr = "100.64.0.50:12345"
+		rec := httptest.NewRecorder()
+		connectHandler.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("reauth request %d status = %d, want %d", i+1, rec.Code, want)
+		}
+	}
 }

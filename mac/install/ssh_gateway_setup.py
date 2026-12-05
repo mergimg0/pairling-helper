@@ -88,7 +88,7 @@ def main(argv: list[str]) -> int:
     # host fingerprint without re-running setup. `public-key <file>` prints
     # the hardened authorized_keys line for a given public key.
     if not argv:
-        print("usage: ssh_gateway_setup.py {print-authorized-keys <pubkey-file> | host-fingerprint}", flush=True)
+        print("usage: ssh_gateway_setup.py {print-authorized-keys <pubkey-file> | host-fingerprint | host-public-key | print-ssh-info}", flush=True)
         return 2
     cmd = argv[0]
     if cmd == "print-authorized-keys":
@@ -109,6 +109,27 @@ def main(argv: list[str]) -> int:
             print("error: no OpenSSH host key found under /etc/ssh", flush=True)
             return 1
         print(host_key_fingerprint(host_key), flush=True)
+        return 0
+    if cmd == "host-public-key":
+        host_key = _read_first_host_key()
+        if host_key is None:
+            print("error: no OpenSSH host key found under /etc/ssh", flush=True)
+            return 1
+        print(host_key, flush=True)
+        return 0
+    if cmd == "print-ssh-info":
+        host_key = _read_first_host_key()
+        if host_key is None:
+            print("error: no OpenSSH host key found under /etc/ssh", flush=True)
+            return 1
+        print(f"Host Public Key (paste into Pairling iPhone SSH route):\n{host_key}", flush=True)
+        print(f"SHA256 Fingerprint:\n{host_key_fingerprint(host_key)}", flush=True)
+        print(
+            "Restricted ~/.ssh/authorized_keys prefix for the iPhone client key:\n"
+            + ",".join(_FORCED_OPTIONS)
+            + " <iphone-ssh-public-key>",
+            flush=True,
+        )
         return 0
     print(f"error: unknown command {cmd!r}", flush=True)
     return 2

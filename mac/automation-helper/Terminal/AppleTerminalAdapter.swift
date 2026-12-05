@@ -27,6 +27,7 @@ enum TerminalSpecialKey: String, CaseIterable, Sendable {
     case right
     case tab
     case controlC = "ctrl_c"
+    case backspace
 
     var virtualKey: CGKeyCode {
         switch self {
@@ -46,6 +47,8 @@ enum TerminalSpecialKey: String, CaseIterable, Sendable {
             48
         case .controlC:
             8
+        case .backspace:
+            51
         }
     }
 
@@ -76,6 +79,20 @@ protocol TerminalKeyPosting {
 
 protocol TerminalTextPosting {
     func post(_ text: String, to processIdentifier: pid_t) throws
+}
+
+protocol FrontmostApplicationChecking {
+    func isTerminalFrontmost(processIdentifier: pid_t) -> Bool
+}
+
+struct SystemFrontmostApplicationChecker: FrontmostApplicationChecking {
+    func isTerminalFrontmost(processIdentifier: pid_t) -> Bool {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else {
+            return false
+        }
+        return frontmost.bundleIdentifier == PairlingAutomationConstants.appleTerminalBundleID
+            && frontmost.processIdentifier == processIdentifier
+    }
 }
 
 struct SystemTerminalProcessFinder: TerminalProcessFinding {
@@ -156,21 +173,40 @@ protocol TerminalControlling {
 }
 
 final class AppleTerminalAdapter: TerminalControlling {
+    private struct SelectedTabSelection: Equatable {
+        let tty: String
+        let windowID: String
+        let tabIndex: Int
+        let processIdentifier: pid_t
+        let selectedAt: Date
+    }
+
     private let scriptExecutor: any TerminalScriptExecuting
     private let processFinder: any TerminalProcessFinding
     private let keyPoster: any TerminalKeyPosting
     private let textPoster: any TerminalTextPosting
+    private let frontmostChecker: any FrontmostApplicationChecking
+    private let now: () -> Date
+    private let tabSelectionCacheTTL: TimeInterval
+    private let selectionLock = NSLock()
+    private var lastSelectedTab: SelectedTabSelection?
 
     init(
         scriptExecutor: any TerminalScriptExecuting = SystemTerminalScriptExecutor(),
         processFinder: any TerminalProcessFinding = SystemTerminalProcessFinder(),
         keyPoster: any TerminalKeyPosting = SystemTerminalKeyPoster(),
-        textPoster: any TerminalTextPosting = SystemTerminalTextPoster()
+        textPoster: any TerminalTextPosting = SystemTerminalTextPoster(),
+        frontmostChecker: any FrontmostApplicationChecking = SystemFrontmostApplicationChecker(),
+        now: @escaping () -> Date = Date.init,
+        tabSelectionCacheTTL: TimeInterval = 2.0
     ) {
         self.scriptExecutor = scriptExecutor
         self.processFinder = processFinder
         self.keyPoster = keyPoster
         self.textPoster = textPoster
+        self.frontmostChecker = frontmostChecker
+        self.now = now
+        self.tabSelectionCacheTTL = tabSelectionCacheTTL
     }
 
     func probe() throws {
@@ -223,18 +259,40 @@ final class AppleTerminalAdapter: TerminalControlling {
     func typeSegments(tty: String, segments: [TerminalInputSegment]) throws {
         // Every segment is checked before the tab is touched.
         let posts = try segments.map(Self.posts(for:))
-        let selection = try run(
-            TerminalScriptTemplate.selectTerminalTabForInput,
-            arguments: [tty]
-        )
-        guard let selected = selection.listValue,
-              selected.count == 2,
-              selected[0] == "ok",
-              selected[1] == tty else {
-            throw responseError(for: selection)
-        }
-        guard let processIdentifier = processFinder.terminalProcessIdentifier() else {
-            throw AppleTerminalAdapterError.terminalProcessUnavailable
+        let processIdentifier: pid_t
+        if let cachedPID = reusableFrontmostSelectionPID(for: tty) {
+            processIdentifier = cachedPID
+        } else {
+            let selection: TerminalScriptResult
+            do {
+                selection = try run(
+                    TerminalScriptTemplate.selectTerminalTabForInput,
+                    arguments: [tty]
+                )
+            } catch {
+                invalidateSelectedTabCache()
+                throw error
+            }
+            guard let selected = selection.listValue,
+                  (selected.count == 2 || selected.count == 4),
+                  selected[0] == "ok",
+                  selected[1] == tty else {
+                invalidateSelectedTabCache()
+                throw responseError(for: selection)
+            }
+            guard let pid = processFinder.terminalProcessIdentifier() else {
+                invalidateSelectedTabCache()
+                throw AppleTerminalAdapterError.terminalProcessUnavailable
+            }
+            let windowID = selected.count == 4 ? selected[2] : ""
+            let tabIndex = selected.count == 4 ? (Int(selected[3]) ?? 0) : 0
+            recordSelectedTab(
+                tty: tty,
+                windowID: windowID,
+                tabIndex: tabIndex,
+                processIdentifier: pid
+            )
+            processIdentifier = pid
         }
 
         for (completedSegments, segmentPosts) in posts.enumerated() {
@@ -248,9 +306,55 @@ final class AppleTerminalAdapter: TerminalControlling {
                     }
                 }
             } catch {
+                invalidateSelectedTabCache()
                 throw TerminalSegmentsFailure(completedSegments: completedSegments)
             }
         }
+    }
+
+    private func reusableFrontmostSelectionPID(for tty: String) -> pid_t? {
+        guard tabSelectionCacheTTL > 0 else { return nil }
+        let cached: SelectedTabSelection?
+        selectionLock.lock()
+        cached = lastSelectedTab
+        selectionLock.unlock()
+        guard let cached, cached.tty == tty else {
+            return nil
+        }
+        let elapsed = now().timeIntervalSince(cached.selectedAt)
+        guard elapsed >= 0, elapsed <= tabSelectionCacheTTL else {
+            return nil
+        }
+        guard let currentPID = processFinder.terminalProcessIdentifier(),
+              currentPID == cached.processIdentifier,
+              frontmostChecker.isTerminalFrontmost(processIdentifier: currentPID)
+        else {
+            return nil
+        }
+        return currentPID
+    }
+
+    private func recordSelectedTab(
+        tty: String,
+        windowID: String,
+        tabIndex: Int,
+        processIdentifier: pid_t
+    ) {
+        selectionLock.lock()
+        lastSelectedTab = SelectedTabSelection(
+            tty: tty,
+            windowID: windowID,
+            tabIndex: tabIndex,
+            processIdentifier: processIdentifier,
+            selectedAt: now()
+        )
+        selectionLock.unlock()
+    }
+
+    private func invalidateSelectedTabCache() {
+        selectionLock.lock()
+        lastSelectedTab = nil
+        selectionLock.unlock()
     }
 
     private enum TerminalPost {
@@ -281,6 +385,9 @@ final class AppleTerminalAdapter: TerminalControlling {
                 case "\t":
                     flushLiteral()
                     posts.append(.key(.tab))
+                case "\u{7F}":
+                    flushLiteral()
+                    posts.append(.key(.backspace))
                 default:
                     if character.unicodeScalars.contains(where: {
                         $0.value < 0x20 || $0.value == 0x7F
@@ -299,6 +406,7 @@ final class AppleTerminalAdapter: TerminalControlling {
         guard let specialKey = TerminalSpecialKey(rawValue: key) else {
             throw AppleTerminalAdapterError.unsupportedSpecialKey
         }
+        invalidateSelectedTabCache()
         let selection = try run(
             TerminalScriptTemplate.selectTerminalTab,
             arguments: [tty]
@@ -315,6 +423,7 @@ final class AppleTerminalAdapter: TerminalControlling {
     }
 
     func startPairlingSession(command: String, ownershipMarker: String) throws -> String {
+        invalidateSelectedTabCache()
         let result = try run(
             TerminalScriptTemplate.startPairlingSession,
             arguments: [command, ownershipMarker]
@@ -330,6 +439,7 @@ final class AppleTerminalAdapter: TerminalControlling {
     }
 
     func closeOwnedSession(tty: String, ownershipMarker: String) throws {
+        invalidateSelectedTabCache()
         let result = try run(
             TerminalScriptTemplate.closePairlingSession,
             arguments: [tty, ownershipMarker]

@@ -16,6 +16,7 @@ import plistlib
 import socket
 import stat
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -33,9 +34,53 @@ AUTOMATION_HELPER_SCHEMA_VERSION = 1
 AUTOMATION_HELPER_MAX_REQUEST_BYTES = 64 * 1024
 AUTOMATION_HELPER_MAX_RESPONSE_BYTES = 512 * 1024
 AUTOMATION_HELPER_DEFAULT_TIMEOUT_MILLISECONDS = 3_000
+AUTOMATION_HELPER_TYPE_SEGMENTS_TIMEOUT_MILLISECONDS = 6_000
 AUTOMATION_HELPER_MIN_TIMEOUT_MILLISECONDS = 250
 AUTOMATION_HELPER_MAX_TIMEOUT_MILLISECONDS = 15_000
-AUTOMATION_HELPER_CAPABILITY_CACHE_SECONDS = 3.0
+AUTOMATION_HELPER_CAPABILITY_CACHE_SECONDS = 60.0
+AUTOMATION_HELPER_SUPPORTED_SPECIAL_KEYS = frozenset({
+    "enter",
+    "escape",
+    "up",
+    "down",
+    "left",
+    "right",
+    "tab",
+    "ctrl_c",
+    "backspace",
+})
+_IDENTITY_INVALIDATION_ERROR_CODES = frozenset({
+    "automation_helper_invalid",
+    "automation_helper_missing",
+})
+_INFO_PLIST_CACHE_LOCK = threading.Lock()
+_INFO_PLIST_CACHE: dict[Path, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+_AUTH_RETRY_ERROR_CODES = frozenset({
+    "unauthorized",
+    "authentication_failed",
+    "invalid_authentication",
+})
+_PERMISSION_ERROR_CODES = frozenset({
+    "mac_permissions_needed",
+    "accessibility_not_granted",
+    "accessibility_permission_required",
+    "terminal_automation_not_granted",
+    "terminal_automation_not_permitted",
+    "terminal_automation_denied",
+    "automation_not_permitted",
+    "permission_denied",
+    "permissions_needed",
+})
+
+
+def _regular_file_signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        return None
+    return (metadata.st_mtime_ns, metadata.st_size, metadata.st_ino)
 
 
 class AutomationHelperError(RuntimeError):
@@ -62,13 +107,31 @@ def _unavailable(code: str = "automation_helper_unavailable") -> AutomationHelpe
 def _verify_signed_helper(app_path: Path) -> None:
     """Verify the immutable app identity before trusting its socket response."""
 
+    info_path = app_path / "Contents" / "Info.plist"
     try:
         app_stat = os.lstat(app_path)
         executable = app_path / "Contents" / "MacOS" / "PairlingAutomation"
         executable_stat = os.lstat(executable)
-        info = plistlib.loads((app_path / "Contents" / "Info.plist").read_bytes())
-    except (OSError, plistlib.InvalidFileException) as exc:
+        info_stat = os.lstat(info_path)
+    except OSError as exc:
         raise _unavailable("automation_helper_missing") from exc
+    if stat.S_ISLNK(info_stat.st_mode) or not stat.S_ISREG(info_stat.st_mode):
+        raise _unavailable("automation_helper_invalid")
+    info_sig = (info_stat.st_mtime_ns, info_stat.st_size, info_stat.st_ino)
+    with _INFO_PLIST_CACHE_LOCK:
+        cached_info = _INFO_PLIST_CACHE.get(info_path)
+    if cached_info is not None and cached_info[0] == info_sig:
+        info: Any = cached_info[1]
+    else:
+        try:
+            info = plistlib.loads(info_path.read_bytes())
+        except (OSError, plistlib.InvalidFileException) as exc:
+            raise _unavailable("automation_helper_missing") from exc
+        if isinstance(info, dict):
+            with _INFO_PLIST_CACHE_LOCK:
+                if len(_INFO_PLIST_CACHE) >= 32:
+                    _INFO_PLIST_CACHE.clear()
+                _INFO_PLIST_CACHE[info_path] = (info_sig, info)
     if (
         not stat.S_ISDIR(app_stat.st_mode)
         or stat.S_ISLNK(app_stat.st_mode)
@@ -138,6 +201,43 @@ class AutomationHelperClient:
         self._identity_validator = identity_validator
         self._capability_cache: tuple[float, dict[str, Any]] | None = None
         self._identity_verified_at = 0.0
+        self._identity_verified_stat: tuple[int, int, int] | None = None
+        self._secret_cache: tuple[tuple[int, int, int], bytes] | None = None
+
+    def _invalidate_caches(self, *, include_identity: bool = False) -> None:
+        self._capability_cache = None
+        self._secret_cache = None
+        if include_identity:
+            self._identity_verified_at = 0.0
+            self._identity_verified_stat = None
+
+    def _has_fresh_ready_capability(self, now: float | None = None) -> bool:
+        if self._capability_cache is None:
+            return False
+        current = time.monotonic() if now is None else now
+        cached_at, cached = self._capability_cache
+        return (
+            current - cached_at <= AUTOMATION_HELPER_CAPABILITY_CACHE_SECONDS
+            and self._capability_response_is_ready(cached)
+            and not self._needs_fresh_identity(current)
+        )
+
+    def _needs_fresh_identity(self, now: float | None = None) -> bool:
+        current = time.monotonic() if now is None else now
+        if self._identity_verified_at <= 0.0 or self._identity_verified_stat is None:
+            return True
+        if current - self._identity_verified_at > AUTOMATION_HELPER_CAPABILITY_CACHE_SECONDS:
+            return True
+        current_stat = _regular_file_signature(self._executable_path)
+        return current_stat is None or current_stat != self._identity_verified_stat
+
+    @staticmethod
+    def _capability_response_is_ready(response: dict[str, Any]) -> bool:
+        if response.get("ok") is not True:
+            return False
+        result = response.get("result")
+        capability = result.get("terminal_capability") if isinstance(result, dict) else None
+        return isinstance(capability, dict) and capability.get("terminal_control_ready") is True
 
     def capability(
         self,
@@ -148,15 +248,18 @@ class AutomationHelperClient:
         now = time.monotonic()
         if not fresh and self._capability_cache is not None:
             cached_at, cached = self._capability_cache
-            if now - cached_at <= AUTOMATION_HELPER_CAPABILITY_CACHE_SECONDS:
+            if (
+                now - cached_at <= AUTOMATION_HELPER_CAPABILITY_CACHE_SECONDS
+                and not self._needs_fresh_identity(now)
+            ):
                 return cached
         response = self._request(
             "status",
             {},
             timeout_ms=timeout_ms,
-            fresh_identity=fresh,
+            fresh_identity=fresh or self._needs_fresh_identity(now),
         )
-        self._capability_cache = (now, response)
+        self._capability_cache = (time.monotonic(), response)
         return response
 
     def probe(
@@ -169,14 +272,18 @@ class AutomationHelperClient:
         if prompt:
             if not setup_capability:
                 raise ValueError("setup capability is required to request permissions")
-            return self._request(
+            response = self._request(
                 "requestPermissions",
                 {"openAccessibilitySettings": True},
                 timeout_ms=timeout_ms,
                 setup_capability=setup_capability,
                 fresh_identity=True,
             )
-        return self._request("probeTerminal", {}, timeout_ms=timeout_ms, fresh_identity=True)
+        else:
+            response = self._request("probeTerminal", {}, timeout_ms=timeout_ms, fresh_identity=True)
+        if self._capability_response_is_ready(response):
+            self._capability_cache = (time.monotonic(), response)
+        return response
 
     def read_tab(self, tty: str, *, timeout_ms: int) -> dict[str, Any]:
         return self._request("readTerminalTab", {"tty": tty}, timeout_ms=timeout_ms)
@@ -191,9 +298,9 @@ class AutomationHelperClient:
     ) -> dict[str, Any]:
         if not isinstance(bracketed_paste, bool):
             raise ValueError("bracketed_paste must be a bool")
-        if (blocked := self._fresh_mutation_capability(timeout_ms=timeout_ms)) is not None:
+        if (blocked := self._mutation_capability(timeout_ms=timeout_ms)) is not None:
             return blocked
-        return self._request(
+        response = self._request(
             "sendTerminalText",
             {
                 "tty": tty,
@@ -202,59 +309,87 @@ class AutomationHelperClient:
             },
             mutation=True,
             timeout_ms=timeout_ms,
-            fresh_identity=True,
+            fresh_identity=self._needs_fresh_identity(),
         )
+        return self._finalize_mutation_response(response)
+
+    @staticmethod
+    def _normalize_segment(segment: Any) -> tuple[str, str]:
+        if isinstance(segment, dict):
+            seg_type = segment.get("type")
+            if seg_type in ("text", "key"):
+                value = segment.get(seg_type)
+                if isinstance(value, str) and value:
+                    return (seg_type, value)
+                raise ValueError("segments must be non-empty text or key pairs")
+            if len(segment) == 1:
+                kind, value = next(iter(segment.items()))
+                if kind in ("text", "key") and isinstance(value, str) and value:
+                    return (kind, value)
+            raise ValueError("segments must be non-empty text or key pairs")
+        if isinstance(segment, (tuple, list)) and len(segment) == 2:
+            kind, value = segment
+            if kind in ("text", "key") and isinstance(value, str) and value:
+                return (kind, value)
+        raise ValueError("segments must be non-empty text or key pairs")
 
     def type_segments(
         self,
         tty: str,
-        segments: list[tuple[str, str]],
+        segments: list[tuple[str, str]] | list[dict[str, str]],
         *,
-        timeout_ms: int,
+        timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Type ("text", literal) and ("key", name) pairs in order, in one request.
 
         The helper's `result.completed_segments` says how many it posted.
         """
-        if not segments or any(
-            kind not in ("text", "key") or not isinstance(value, str) or not value
-            for kind, value in segments
-        ):
+        if not segments:
             raise ValueError("segments must be non-empty text or key pairs")
-        if (blocked := self._fresh_mutation_capability(timeout_ms=timeout_ms)) is not None:
-            return blocked
-        return self._request(
+        normalized = [self._normalize_segment(segment) for segment in segments]
+        if timeout_ms is None:
+            effective_timeout_ms = AUTOMATION_HELPER_TYPE_SEGMENTS_TIMEOUT_MILLISECONDS
+        else:
+            resolved = self._resolve_timeout(timeout_ms)
+            effective_timeout_ms = max(resolved, AUTOMATION_HELPER_TYPE_SEGMENTS_TIMEOUT_MILLISECONDS)
+        if not self._has_fresh_ready_capability():
+            if (blocked := self._mutation_capability(timeout_ms=effective_timeout_ms)) is not None:
+                return blocked
+        response = self._request(
             "typeTerminalSegments",
             {
                 "tty": tty,
-                "segments": [{kind: value} for kind, value in segments],
+                "segments": [{kind: value} for kind, value in normalized],
             },
             mutation=True,
-            timeout_ms=timeout_ms,
-            fresh_identity=True,
+            timeout_ms=effective_timeout_ms,
+            fresh_identity=self._needs_fresh_identity(),
         )
+        return self._finalize_mutation_response(response)
 
     def send_escape(self, tty: str, *, timeout_ms: int) -> dict[str, Any]:
-        if (blocked := self._fresh_mutation_capability(timeout_ms=timeout_ms)) is not None:
+        if (blocked := self._mutation_capability(timeout_ms=timeout_ms)) is not None:
             return blocked
-        return self._request(
+        response = self._request(
             "sendSpecialKey",
             {"tty": tty, "key": "escape"},
             mutation=True,
             timeout_ms=timeout_ms,
-            fresh_identity=True,
+            fresh_identity=self._needs_fresh_identity(),
         )
+        return self._finalize_mutation_response(response)
 
     def send_special_key(self, tty: str, key: str, *, timeout_ms: int) -> dict[str, Any]:
-        if (blocked := self._fresh_mutation_capability(timeout_ms=timeout_ms)) is not None:
+        if (blocked := self._mutation_capability(timeout_ms=timeout_ms)) is not None:
             return blocked
-        return self._request(
+        response = self._request(
             "sendSpecialKey",
             {"tty": tty, "key": key},
             mutation=True,
             timeout_ms=timeout_ms,
-            fresh_identity=True,
+            fresh_identity=self._needs_fresh_identity(),
         )
+        return self._finalize_mutation_response(response)
 
     def start_session(
         self,
@@ -281,13 +416,14 @@ class AutomationHelperClient:
                 blocked = self._fresh_mutation_capability(timeout_ms=timeout_ms)
         if blocked is not None:
             return blocked
-        return self._request(
+        response = self._request(
             "startPairlingSession",
             {"command": command, "ownershipMarker": ownership_marker},
             mutation=True,
             timeout_ms=timeout_ms,
-            fresh_identity=True,
+            fresh_identity=self._needs_fresh_identity(),
         )
+        return self._finalize_mutation_response(response)
 
     def inspect_tab(self, tty: str, *, timeout_ms: int) -> dict[str, Any]:
         return self._request("inspectTerminalTab", {"tty": tty}, timeout_ms=timeout_ms)
@@ -301,18 +437,31 @@ class AutomationHelperClient:
     ) -> dict[str, Any]:
         if (blocked := self._fresh_mutation_capability(timeout_ms=timeout_ms)) is not None:
             return blocked
-        return self._request(
+        response = self._request(
             "closePairlingSession",
             {"tty": tty, "ownershipMarker": ownership_marker},
             mutation=True,
             timeout_ms=timeout_ms,
-            fresh_identity=True,
+            fresh_identity=self._needs_fresh_identity(),
         )
+        return self._finalize_mutation_response(response)
 
-    def _fresh_mutation_capability(self, *, timeout_ms: int) -> dict[str, Any] | None:
+    def _mutation_capability(
+        self,
+        *,
+        timeout_ms: int,
+        fresh: bool = False,
+    ) -> dict[str, Any] | None:
+        if (
+            not fresh
+            and self._capability_cache is not None
+            and not self._capability_response_is_ready(self._capability_cache[1])
+        ):
+            fresh = True
         try:
-            response = self.capability(fresh=True, timeout_ms=timeout_ms)
+            response = self.capability(fresh=fresh, timeout_ms=timeout_ms)
         except AutomationHelperError as exc:
+            self._capability_cache = None
             return {
                 "requestID": None,
                 "ok": False,
@@ -322,11 +471,13 @@ class AutomationHelperClient:
                 "result": None,
             }
         if response.get("ok") is not True:
+            self._capability_cache = None
             return response
         result = response.get("result")
         capability = result.get("terminal_capability") if isinstance(result, dict) else None
         if isinstance(capability, dict) and capability.get("terminal_control_ready") is True:
             return None
+        self._capability_cache = None
         return {
             "requestID": response.get("requestID"),
             "ok": False,
@@ -338,6 +489,35 @@ class AutomationHelperClient:
             "helper": response.get("helper"),
             "result": result if isinstance(result, dict) else None,
         }
+
+    def _fresh_mutation_capability(self, *, timeout_ms: int) -> dict[str, Any] | None:
+        return self._mutation_capability(timeout_ms=timeout_ms, fresh=True)
+
+    def _finalize_mutation_response(self, response: dict[str, Any]) -> dict[str, Any]:
+        if response.get("ok") is True:
+            return response
+        result = response.get("result")
+        capability = result.get("terminal_capability") if isinstance(result, dict) else None
+        error = response.get("error") if isinstance(response.get("error"), dict) else {}
+        error_code = str(error.get("code") or "")
+        if (
+            (isinstance(capability, dict) and capability.get("terminal_control_ready") is not True)
+            or error_code in _PERMISSION_ERROR_CODES
+        ):
+            self._capability_cache = None
+            return {
+                "requestID": response.get("requestID"),
+                "ok": False,
+                "error": {
+                    "code": "mac_permissions_needed",
+                    "safeMessage": "Finish Pairling setup on the Mac before controlling Terminal.",
+                },
+                "mutationOutcome": response.get("mutationOutcome") or "failed_before_mutation",
+                "helper": response.get("helper"),
+                "result": result if isinstance(result, dict) else None,
+            }
+        return response
+
     def _request(
         self,
         operation: str,
@@ -349,32 +529,51 @@ class AutomationHelperClient:
         fresh_identity: bool = False,
     ) -> dict[str, Any]:
         timeout = self._resolve_timeout(timeout_ms)
-        request_id = str(uuid.uuid4()).upper()
-        try:
-            self._verify_local_identity(fresh=fresh_identity)
-            local_secret = self._load_local_secret()
-            payload: dict[str, Any] = {
-                "schemaVersion": AUTOMATION_HELPER_SCHEMA_VERSION,
-                "requestID": request_id,
-                "operation": operation,
-                "arguments": arguments,
-                "timeoutMilliseconds": timeout,
-                "authentication": base64.urlsafe_b64encode(local_secret).decode("ascii").rstrip("="),
-            }
-            if setup_capability is not None:
-                payload["setupCapability"] = setup_capability
-            response = self._send(payload, timeout_ms=timeout)
-            self._validate_response(response, request_id=request_id)
-            return response
-        except AutomationHelperMutationIndeterminate:
-            raise
-        except AutomationHelperError as exc:
-            if mutation:
-                raise AutomationHelperMutationIndeterminate(
-                    exc.code,
-                    "Pairling could not determine whether Terminal received the request.",
-                ) from exc
-            raise
+        attempt_fresh = fresh_identity
+        for attempt in range(2):
+            request_id = str(uuid.uuid4()).upper()
+            try:
+                self._verify_local_identity(fresh=attempt_fresh)
+                local_secret = self._load_local_secret()
+                payload: dict[str, Any] = {
+                    "schemaVersion": AUTOMATION_HELPER_SCHEMA_VERSION,
+                    "requestID": request_id,
+                    "operation": operation,
+                    "arguments": arguments,
+                    "timeoutMilliseconds": timeout,
+                    "authentication": base64.urlsafe_b64encode(local_secret).decode("ascii").rstrip("="),
+                }
+                if setup_capability is not None:
+                    payload["setupCapability"] = setup_capability
+                response = self._send(payload, timeout_ms=timeout)
+                self._validate_response(response, request_id=request_id)
+                error = response.get("error") if isinstance(response.get("error"), dict) else {}
+                if (
+                    attempt == 0
+                    and not attempt_fresh
+                    and response.get("ok") is False
+                    and str(error.get("code") or "") in _AUTH_RETRY_ERROR_CODES
+                ):
+                    self._invalidate_caches(include_identity=True)
+                    attempt_fresh = True
+                    continue
+                return response
+            except AutomationHelperMutationIndeterminate as exc:
+                self._invalidate_caches(
+                    include_identity=exc.code in _IDENTITY_INVALIDATION_ERROR_CODES
+                )
+                raise
+            except AutomationHelperError as exc:
+                self._invalidate_caches(
+                    include_identity=exc.code in _IDENTITY_INVALIDATION_ERROR_CODES
+                )
+                if mutation:
+                    raise AutomationHelperMutationIndeterminate(
+                        exc.code,
+                        "Pairling could not determine whether Terminal received the request.",
+                    ) from exc
+                raise
+        raise _unavailable("automation_helper_unavailable")
 
     def _resolve_timeout(self, timeout_ms: int | None) -> int:
         timeout = self._default_timeout_milliseconds if timeout_ms is None else timeout_ms
@@ -385,20 +584,33 @@ class AutomationHelperClient:
     def _verify_local_identity(self, *, fresh: bool) -> None:
         self._require_secure_directory(self._root)
         now = time.monotonic()
-        if not fresh and now - self._identity_verified_at <= AUTOMATION_HELPER_CAPABILITY_CACHE_SECONDS:
+        current_stat = _regular_file_signature(self._executable_path)
+        if (
+            not fresh
+            and current_stat is not None
+            and current_stat == self._identity_verified_stat
+            and self._identity_verified_at > 0.0
+            and now - self._identity_verified_at <= AUTOMATION_HELPER_CAPABILITY_CACHE_SECONDS
+        ):
             return
         try:
             self._identity_validator(self._app_path)
         except AutomationHelperError:
+            self._identity_verified_at = 0.0
+            self._identity_verified_stat = None
             raise
         except Exception as exc:
+            self._identity_verified_at = 0.0
+            self._identity_verified_stat = None
             raise _unavailable("automation_helper_invalid") from exc
-        self._identity_verified_at = now
+        self._identity_verified_at = time.monotonic()
+        self._identity_verified_stat = _regular_file_signature(self._executable_path)
 
     def _load_local_secret(self) -> bytes:
         try:
             metadata = os.lstat(self._secret_path)
         except OSError as exc:
+            self._secret_cache = None
             raise _unavailable("automation_helper_missing") from exc
         if (
             not stat.S_ISREG(metadata.st_mode)
@@ -406,13 +618,20 @@ class AutomationHelperClient:
             or metadata.st_uid != os.geteuid()
             or stat.S_IMODE(metadata.st_mode) != 0o600
         ):
+            self._secret_cache = None
             raise _unavailable("automation_helper_invalid")
+        secret_sig = (metadata.st_mtime_ns, metadata.st_size, metadata.st_ino)
+        if self._secret_cache is not None and self._secret_cache[0] == secret_sig:
+            return self._secret_cache[1]
         try:
             secret = self._secret_path.read_bytes()
         except OSError as exc:
+            self._secret_cache = None
             raise _unavailable("automation_helper_unreachable") from exc
         if len(secret) != 32:
+            self._secret_cache = None
             raise _unavailable("automation_helper_invalid")
+        self._secret_cache = (secret_sig, secret)
         return secret
 
     @staticmethod

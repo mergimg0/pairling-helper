@@ -9,15 +9,15 @@ from pathlib import Path
 PROVIDER_RUNTIME_ASSETS = (
     (
         "claude_agent_sidecar.mjs",
-        "b954174325421c182fb961af57109facb929b76fc3ce51010ab05f87695e22f9",
+        "c22b1d058d7a7e7f002d9b815181f207e965ec615c27118d178b67bc4d94b8c1",
     ),
     (
         "copilot_sdk_sidecar.mjs",
-        "56a172ac502c7d160c0b3b5c042db2187ed6a1e04aa80501f285bf554c92ce27",
+        "ad5dc04ec2eb9ca19f6f3bd3ee610e760c714c871145c91ab162a2ddaddd8905",
     ),
     (
         "qwen_sdk_sidecar.mjs",
-        "342a99ddba666f0f227d46885d47c0f0e1c2d1256de193d7706d7b8dcb5db2bc",
+        "bb9a8d82a02399b99e26fc05246788cc2fed0c4e0cd28d99713f79564b3a0cae",
     ),
     (
         "gemini-seatbelt.sb",
@@ -25,7 +25,7 @@ PROVIDER_RUNTIME_ASSETS = (
     ),
     (
         "omp_ask_extension.mjs",
-        "18af5bd23b39aea54f5a0e5b01f3b429cc0e0b04b72c162fe41b084ea87b7adf",
+        "3ff16c6508abfc7a8020d9c63d5b68fb424b8a1752f660d3dc9963ecc3c5de5c",
     ),
 )
 PROVIDER_RUNTIME_ASSET_DIGESTS = dict(PROVIDER_RUNTIME_ASSETS)

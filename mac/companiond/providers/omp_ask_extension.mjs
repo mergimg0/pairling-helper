@@ -140,8 +140,22 @@ function likeTheBuiltIn() {
 
 function answerFromPairling(answerFile, pending, signal) {
 	return new Promise(resolve => {
+		if (signal?.aborted) {
+			drop(pending);
+			return;
+		}
 		let watcher;
+		let closed = false;
+		const closeWatcher = () => {
+			if (closed) return;
+			closed = true;
+			watcher?.close();
+		};
 		const read = () => {
+			if (closed || signal?.aborted) {
+				closeWatcher();
+				return;
+			}
 			let answer;
 			try {
 				answer = JSON.parse(readFileSync(answerFile, "utf8"));
@@ -150,7 +164,7 @@ function answerFromPairling(answerFile, pending, signal) {
 				return;
 			}
 			if (answer && answer.data && typeof answer.data === "object" && Array.isArray(answer.answers)) {
-				watcher.close();
+				closeWatcher();
 				resolve(answer);
 			}
 		};
@@ -163,10 +177,18 @@ function answerFromPairling(answerFile, pending, signal) {
 			return;
 		}
 		watcher.on("error", () => {
-			watcher.close();
+			closeWatcher();
 			drop(pending);
 		});
-		signal.addEventListener("abort", () => watcher.close(), { once: true });
+		signal?.addEventListener("abort", () => {
+			closeWatcher();
+			drop(pending);
+		}, { once: true });
+		if (signal?.aborted) {
+			closeWatcher();
+			drop(pending);
+			return;
+		}
 		read();
 	});
 }
@@ -176,6 +198,9 @@ async function ask(callId, params, signal, ctx) {
 		// OMP hands this over only to a tool that shadows a built-in.
 		report(false, "this OMP gave the stand-in no way to run the built-in ask (ctx.invokeTool)");
 		throw new Error("The ask tool is unavailable in this session.");
+	}
+	if (signal?.aborted) {
+		return ctx.invokeTool(params, { signal });
 	}
 	const sessionId = String(ctx.sessionManager?.getSessionId?.() ?? "");
 	if (!existsSync(COMPANION) || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) {

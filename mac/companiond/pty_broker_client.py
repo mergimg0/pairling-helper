@@ -9,6 +9,7 @@ import signal
 import socket
 import stat
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -105,6 +106,72 @@ class PTYBrokerClient:
         self.socket_path = socket_path
         self.token = token
         self.timeout = timeout
+        self._local = threading.local()
+        self._sockets_lock = threading.Lock()
+        self._open_sockets: set[socket.socket] = set()
+
+    @staticmethod
+    def _is_peer_closed(conn: socket.socket) -> bool:
+        try:
+            conn.setblocking(False)
+            peeked = conn.recv(1, socket.MSG_PEEK)
+            return peeked == b""
+        except BlockingIOError:
+            return False
+        except InterruptedError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return False
+            return True
+
+    def _get_or_connect(self, remaining: float) -> tuple[socket.socket, bool]:
+        conn: socket.socket | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            if conn.fileno() >= 0 and not self._is_peer_closed(conn):
+                conn.settimeout(max(0.001, remaining))
+                return conn, True
+            self._discard_thread_conn()
+
+        fresh = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            fresh.settimeout(max(0.001, remaining))
+            fresh.connect(str(self.socket_path))
+        except BaseException:
+            fresh.close()
+            raise
+        self._local.conn = fresh
+        with self._sockets_lock:
+            self._open_sockets.add(fresh)
+        return fresh, False
+
+    def _discard_thread_conn(self) -> None:
+        conn: socket.socket | None = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            with self._sockets_lock:
+                self._open_sockets.discard(conn)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._local.conn = None
+        with self._sockets_lock:
+            sockets = list(self._open_sockets)
+            self._open_sockets.clear()
+        for conn in sockets:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _rpc(
         self,
@@ -118,36 +185,59 @@ class PTYBrokerClient:
         request_frame = _encode_frame(request)
         timeout = self.timeout if rpc_timeout is None else max(0.05, float(rpc_timeout))
         deadline = time.time() + timeout
+        reconnected_stale = False
         while True:
             request_may_have_reached_broker = False
             response_received = False
+            reused = False
             try:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        raise socket.timeout("broker RPC deadline exceeded")
-                    conn.settimeout(max(0.001, remaining))
-                    conn.connect(str(self.socket_path))
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        raise socket.timeout("broker RPC deadline exceeded")
-                    conn.settimeout(max(0.001, remaining))
-                    # sendall can fail after a partial write. From this point a
-                    # mutating request has an unknown outcome unless the broker
-                    # returns a complete response.
-                    request_may_have_reached_broker = True
-                    conn.sendall(request_frame)
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        raise socket.timeout("broker RPC deadline exceeded")
-                    conn.settimeout(max(0.001, remaining))
-                    response = _read_frame(conn)
-                    response_received = True
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise socket.timeout("broker RPC deadline exceeded")
+                conn, reused = self._get_or_connect(remaining)
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise socket.timeout("broker RPC deadline exceeded")
+                conn.settimeout(max(0.001, remaining))
+                # sendall can fail after a partial write. From this point a
+                # mutating request has an unknown outcome unless the broker
+                # returns a complete response.
+                request_may_have_reached_broker = True
+                conn.sendall(request_frame)
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise socket.timeout("broker RPC deadline exceeded")
+                conn.settimeout(max(0.001, remaining))
+                response = _read_frame(conn)
+                response_received = True
                 if not response.get("ok"):
                     error = response.get("error") if isinstance(response.get("error"), dict) else {}
                     raise RuntimeError(str(error.get("message") or error.get("code") or "broker RPC failed"))
                 return response
+            except EOFError as exc:
+                self._discard_thread_conn()
+                if reused and not reconnected_stale and not mutating and time.time() < deadline:
+                    reconnected_stale = True
+                    continue
+                if mutating and request_may_have_reached_broker and not response_received:
+                    raise PTYBrokerOutcomeUnknownError(
+                        f"PTY broker {op} outcome unknown after request transmission: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
+                if time.time() >= deadline:
+                    raise RuntimeError(f"PTY broker unavailable: {type(exc).__name__}: {exc}") from exc
+                time.sleep(0.02)
             except (FileNotFoundError, ConnectionRefusedError, socket.timeout, OSError) as exc:
+                self._discard_thread_conn()
+                if (
+                    reused
+                    and not reconnected_stale
+                    and not mutating
+                    and isinstance(exc, (BrokenPipeError, ConnectionResetError))
+                    and time.time() < deadline
+                ):
+                    reconnected_stale = True
+                    continue
                 if mutating and request_may_have_reached_broker and not response_received:
                     raise PTYBrokerOutcomeUnknownError(
                         f"PTY broker {op} outcome unknown after request transmission: "
@@ -155,7 +245,7 @@ class PTYBrokerClient:
                     ) from exc
                 if (
                     isinstance(exc, OSError)
-                    and not isinstance(exc, (FileNotFoundError, ConnectionRefusedError, socket.timeout))
+                    and not isinstance(exc, (FileNotFoundError, ConnectionRefusedError, socket.timeout, BrokenPipeError, ConnectionResetError))
                     and exc.errno not in _RETRYABLE_SOCKET_ERRNOS
                 ):
                     raise RuntimeError(
@@ -165,6 +255,8 @@ class PTYBrokerClient:
                     raise RuntimeError(f"PTY broker unavailable: {type(exc).__name__}: {exc}") from exc
                 time.sleep(0.05)
             except Exception as exc:
+                if not response_received:
+                    self._discard_thread_conn()
                 if mutating and request_may_have_reached_broker and not response_received:
                     raise PTYBrokerOutcomeUnknownError(
                         f"PTY broker {op} outcome unknown after request transmission: "
@@ -243,6 +335,12 @@ class PTYBrokerClient:
             since_generation=max(0, int(since_generation or 0)),
             public_session_id=public_session_id or "",
         ).get("delta")
+
+    def raw_offset(self, session_id: str) -> int | None:
+        value = self._read_rpc("raw_offset", session_id=session_id).get("raw_offset")
+        if value is None:
+            return None
+        return int(value)
 
     def raw_tail(self, session_id: str, since: int = 0) -> tuple[bytes, int, int, bool, int, float | None] | None:
         tail = self._read_rpc("raw_tail", session_id=session_id, since=max(0, int(since or 0))).get("tail")

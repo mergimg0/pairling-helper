@@ -99,11 +99,15 @@ function manifestForEntry(entry, expectedName) {
   throw new ProtocolError(expectedName === "@qwen-code/sdk" ? "sdk_missing" : "cli_manifest_missing");
 }
 
+function sanitizeString(value) {
+  return value.length <= 64 * 1024 ? value : value.slice(0, 64 * 1024);
+}
+
 function sanitize(value, depth = 0, key = "") {
-  if (SENSITIVE_KEY.test(key)) return "[redacted]";
+  if (key && SENSITIVE_KEY.test(key)) return "[redacted]";
+  if (typeof value === "string") return sanitizeString(value);
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  if (typeof value === "string") return value.slice(0, 64 * 1024);
   if (depth >= 8) return "[truncated]";
   if (Array.isArray(value)) return value.slice(0, 256).map((item) => sanitize(item, depth + 1));
   if (value && typeof value === "object") {
@@ -116,8 +120,9 @@ function sanitize(value, depth = 0, key = "") {
   return String(value).slice(0, 1024);
 }
 
-function writeMessage(message) {
-  const line = `${JSON.stringify(sanitize(message))}\n`;
+function writeMessage(message, { preSanitized = false } = {}) {
+  const safeFrame = preSanitized ? message : sanitize(message);
+  const line = `${JSON.stringify(safeFrame)}\n`;
   if (Buffer.byteLength(line) > MAX_OUTPUT_BYTES) {
     process.stdout.write(`${JSON.stringify({ type: "fatal", error: { code: "output_too_large", message: "output_too_large" } })}\n`);
     process.exitCode = 1;
@@ -169,21 +174,42 @@ const sessions = new Map();
 const pendingApprovals = new Map();
 let cursor = 0;
 
+function evictSession(session) {
+  if (!session?.sessionId) return;
+  if (sessions.get(session.sessionId) === session) {
+    sessions.delete(session.sessionId);
+  }
+  for (const [approvalId, pending] of pendingApprovals) {
+    if (pending.sessionId === session.sessionId) {
+      pendingApprovals.delete(approvalId);
+      clearTimeout(pending.timer);
+    }
+  }
+}
+
 function emitEvent(sessionId, eventType, payload) {
   cursor += 1;
-  const publicPayload = sanitize(payload);
-  writeMessage({
-    type: "event",
-    cursor,
-    event_id: randomUUID(),
-    session_id: sessionId,
-    provider: "qwen_code",
-    event_type: eventType,
-    observed_at: Date.now() / 1000,
-    payload: publicPayload && typeof publicPayload === "object" && !Array.isArray(publicPayload)
-      ? publicPayload
-      : { value: publicPayload },
-  });
+  const publicPayload = typeof payload === "string"
+    ? { value: sanitizeString(payload) }
+    : (() => {
+        const sanitized = sanitize(payload, 1);
+        return sanitized && typeof sanitized === "object" && !Array.isArray(sanitized)
+          ? sanitized
+          : { value: sanitized };
+      })();
+  writeMessage(
+    {
+      type: "event",
+      cursor,
+      event_id: randomUUID(),
+      session_id: sessionId,
+      provider: "qwen_code",
+      event_type: eventType,
+      observed_at: Date.now() / 1000,
+      payload: publicPayload,
+    },
+    { preSanitized: true },
+  );
 }
 
 function sessionFor(sessionId, { allowEnded = false } = {}) {
@@ -223,7 +249,7 @@ function permissionHandler(sessionId) {
       emitEvent(sessionId, "permission_requested", {
         approval_id: approvalId,
         tool_name: pending.toolName,
-        input: sanitize(input),
+        input,
       });
       const signal = options?.signal;
       if (signal && typeof signal.addEventListener === "function") {
@@ -240,7 +266,7 @@ function permissionHandler(sessionId) {
 
 async function consumeSession(session) {
   try {
-    for await (const message of session.query) emitEvent(session.sessionId, "sdk_message", sanitize(message));
+    for await (const message of session.query) emitEvent(session.sessionId, "sdk_message", message);
     if (session.state === "live") {
       session.state = "ended";
       emitEvent(session.sessionId, "session_ended", { reason: "provider_stream_closed" });
@@ -249,6 +275,8 @@ async function consumeSession(session) {
     session.state = "failed";
     denySessionApprovals(session.sessionId, "Provider stream failed");
     emitEvent(session.sessionId, "session_failed", { code: "provider_stream_failed" });
+  } finally {
+    evictSession(session);
   }
 }
 
@@ -379,6 +407,7 @@ async function handleOperation(operation, payload) {
     session.state = "ended";
     session.queue.close();
     await session.query.close();
+    evictSession(session);
     emitEvent(session.sessionId, "session_ended", { reason: "terminated" });
     return { terminated: true };
   }
@@ -433,7 +462,7 @@ async function handleOperation(operation, payload) {
     exactObject(payload, ["session_id"], ["session_id"]);
     const session = sessionFor(safeString(payload.session_id, 64));
     const raw = await session.query.getAvailableModels();
-    return { models: session.models, provider_data: sanitize(raw) };
+    return { models: session.models, provider_data: raw };
   }
   if (operation === "provider.usage.read") {
     exactObject(payload, ["session_id"], ["session_id"]);
@@ -442,12 +471,12 @@ async function handleOperation(operation, payload) {
       session.query.getContextUsage(false),
       session.query.getUsageInfo("today"),
     ]);
-    return { context: sanitize(context), usage: sanitize(usage) };
+    return { context, usage };
   }
   if (operation === "provider.mcp.read") {
     exactObject(payload, ["session_id"], ["session_id"]);
     const session = sessionFor(safeString(payload.session_id, 64));
-    return { status: sanitize(await session.query.mcpServerStatus()) };
+    return { status: await session.query.mcpServerStatus() };
   }
   throw new ProtocolError("operation_not_supported");
 }

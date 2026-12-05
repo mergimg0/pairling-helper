@@ -20,7 +20,7 @@ const prePairMaxBodyBytes int64 = 16 * 1024
 const funnelBodyAdmissionSlots = 8
 const composeSyncMaxBodyBytes int64 = 2 * 1024 * 1024
 const pairDropSmallFileMaxBodyBytes int64 = 10 * 1024 * 1024
-const pairDropUploadChunkMaxBodyBytes int64 = 1024 * 1024
+const pairDropUploadChunkMaxBodyBytes int64 = 8 * 1024 * 1024
 const peerNodeHeader = "X-Pairling-Peer-Node"
 const internalTokenHeader = "X-Pairling-Internal-Token"
 
@@ -125,6 +125,29 @@ type RateLimiter interface {
 	Allow(remoteAddr, method, path string) bool
 }
 
+const proxyBufferSize = 256 * 1024
+
+type proxyBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *proxyBufferPool) Get() []byte {
+	if buf, ok := p.pool.Get().(*[]byte); ok && buf != nil && len(*buf) >= proxyBufferSize {
+		return *buf
+	}
+	return make([]byte, proxyBufferSize)
+}
+
+func (p *proxyBufferPool) Put(b []byte) {
+	if cap(b) < proxyBufferSize {
+		return
+	}
+	b = b[:proxyBufferSize]
+	p.pool.Put(&b)
+}
+
+var sharedProxyBufferPool = &proxyBufferPool{}
+
 func NewHandler(opts Options) (*Handler, error) {
 	if opts.Upstream == nil {
 		return nil, errors.New("upstream is required")
@@ -162,10 +185,26 @@ func NewHandler(opts Options) (*Handler, error) {
 		funnelLimiter:    opts.FunnelLimiter,
 		funnelAdmission:  processFunnelBodyAdmission,
 	}
+	transport := &http.Transport{
+		Proxy:               nil,
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:   false,
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 64,
+		IdleConnTimeout:     90 * time.Second,
+		ReadBufferSize:      128 * 1024,
+		WriteBufferSize:     128 * 1024,
+		DisableCompression:  true,
+	}
+	// FlushInterval: 0 lets httputil.ReverseProxy flush text/event-stream and
+	// ContentLength == -1 streaming responses immediately (-1) while avoiding
+	// per-chunk Flush() syscalls on bounded JSON and binary responses.
 	h.proxy = &httputil.ReverseProxy{
 		Rewrite:       h.rewrite,
 		ErrorHandler:  h.proxyError,
-		FlushInterval: -1,
+		Transport:     transport,
+		BufferPool:    sharedProxyBufferPool,
+		FlushInterval: 0,
 	}
 	return h, nil
 }
@@ -621,11 +660,11 @@ func (h *Handler) requestBodyLimit(method, path string) int64 {
 		}
 	}
 	if method == http.MethodPost && path == "/pairdrop/files" {
-		if h.maxBodyBytes <= 0 || pairDropSmallFileMaxBodyBytes < h.maxBodyBytes {
+		if h.maxBodyBytes <= 0 || h.maxBodyBytes < pairDropSmallFileMaxBodyBytes {
 			return pairDropSmallFileMaxBodyBytes
 		}
 	}
-	if method == http.MethodPost && path == "/compose/recordings/sync" {
+	if method == http.MethodPost && (path == "/compose/recordings/sync" || path == "/outbox/drafts/sync" || path == "/outbox/transcripts/clean" || path == "/outbox/think/turn" || path == "/outbox/think/compare" || path == "/outbox/think/merge" || path == "/outbox/think/distill") {
 		if h.maxBodyBytes <= 0 || h.maxBodyBytes < composeSyncMaxBodyBytes {
 			return composeSyncMaxBodyBytes
 		}
@@ -636,7 +675,7 @@ func (h *Handler) requestBodyLimit(method, path string) int64 {
 		}
 	}
 	if method == http.MethodPut && pairDropUploadBytesPath(path) {
-		if h.maxBodyBytes <= 0 || pairDropUploadChunkMaxBodyBytes < h.maxBodyBytes {
+		if h.maxBodyBytes <= 0 || h.maxBodyBytes < pairDropUploadChunkMaxBodyBytes {
 			return pairDropUploadChunkMaxBodyBytes
 		}
 	}
@@ -647,7 +686,9 @@ func (h *Handler) rateLimitPath(method, path string) bool {
 	if h.mode == ExposureModeSSH {
 		return true
 	}
-	return method == http.MethodPost && isPrePairClaimPath(path) && (h.mode == ExposureModePrePair || h.mode == ExposureModePairlingConnect || h.mode == ExposureModeFunnelBootstrap)
+	return method == http.MethodPost &&
+		(isPrePairClaimPath(path) || isReauthPath(path)) &&
+		(h.mode == ExposureModePrePair || h.mode == ExposureModePairlingConnect || h.mode == ExposureModeFunnelBootstrap)
 }
 
 func prePairAllowed(method, path string) bool {
@@ -751,11 +792,11 @@ func localUpstream(upstream *url.URL) bool {
 }
 
 func dynamicGETPath(path string) bool {
-	return sessionExportPath(path) || pairDropFileContentPath(path) || pairDropFileItemPath(path) || pairDropUploadItemPath(path) || promptPresetItemPath(path) || raceItemPath(path)
+	return sessionExportPath(path) || pairDropFileContentPath(path) || pairDropFileThumbnailPath(path) || pairDropFileItemPath(path) || pairDropUploadItemPath(path) || pickerMemoryItemPath(path) || promptPresetItemPath(path) || raceItemPath(path)
 }
 
 func dynamicPOSTPath(path string) bool {
-	return pairDropAttachPath(path) || pairDropUploadCompletePath(path) || raceFinishPath(path)
+	return pairDropAttachPath(path) || pairDropFileUpdatePath(path) || pairDropUploadCompletePath(path) || pickerMemoryItemPath(path) || pickerMcpRestartPath(path) || raceFinishPath(path)
 }
 
 func dynamicPUTPath(path string) bool {
@@ -763,7 +804,7 @@ func dynamicPUTPath(path string) bool {
 }
 
 func dynamicDELETEPath(path string) bool {
-	return pairDropFileItemPath(path) || pairDropUploadItemPath(path) || promptPresetItemPath(path)
+	return pairDropFileItemPath(path) || pairDropUploadItemPath(path) || pickerMemoryItemPath(path) || promptPresetItemPath(path)
 }
 
 // raceItemPath matches /sessions/race/{id}: one segment, no nesting.
@@ -798,12 +839,38 @@ func sessionExportPath(path string) bool {
 	return strings.HasPrefix(path, "/sessions/") && strings.HasSuffix(path, "/export")
 }
 
+func pickerMemoryItemPath(path string) bool {
+	if !strings.HasPrefix(path, "/pickers/memory/") {
+		return false
+	}
+	suffix := strings.TrimPrefix(path, "/pickers/memory/")
+	return suffix != "" && !strings.Contains(suffix, "/")
+}
+
+func pickerMcpRestartPath(path string) bool {
+	if !strings.HasPrefix(path, "/pickers/mcp/") || !strings.HasSuffix(path, "/restart") {
+		return false
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(path, "/pickers/mcp/"), "/restart")
+	inner = strings.Trim(inner, "/")
+	return inner != "" && !strings.Contains(inner, "/")
+}
+
 func pairDropFileItemPath(path string) bool {
 	if !strings.HasPrefix(path, "/pairdrop/files/") {
 		return false
 	}
 	suffix := strings.TrimPrefix(path, "/pairdrop/files/")
-	return suffix != "" && !strings.Contains(suffix, "/")
+	return suffix != "" && suffix != "batch-delete" && suffix != "folders" && !strings.Contains(suffix, "/")
+}
+
+func pairDropFileUpdatePath(path string) bool {
+	if !strings.HasPrefix(path, "/pairdrop/files/") || !strings.HasSuffix(path, "/update") {
+		return false
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(path, "/pairdrop/files/"), "/update")
+	inner = strings.Trim(inner, "/")
+	return inner != "" && !strings.Contains(inner, "/")
 }
 
 func pairDropFileContentPath(path string) bool {
@@ -811,6 +878,15 @@ func pairDropFileContentPath(path string) bool {
 		return false
 	}
 	inner := strings.TrimSuffix(strings.TrimPrefix(path, "/pairdrop/files/"), "/content")
+	inner = strings.Trim(inner, "/")
+	return inner != "" && !strings.Contains(inner, "/")
+}
+
+func pairDropFileThumbnailPath(path string) bool {
+	if !strings.HasPrefix(path, "/pairdrop/files/") || !strings.HasSuffix(path, "/thumbnail") {
+		return false
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(path, "/pairdrop/files/"), "/thumbnail")
 	inner = strings.Trim(inner, "/")
 	return inner != "" && !strings.Contains(inner, "/")
 }
@@ -870,16 +946,19 @@ var prePairPostPaths = map[string]bool{
 const (
 	memoryRateLimiterMaxKeys          = 512
 	memoryRateLimiterGlobalMultiplier = 16
+	defaultRateLimiterSweepInterval   = 60 * time.Second
 )
 
 type MemoryRateLimiter struct {
-	mu          sync.Mutex
-	limit       int
-	globalLimit int
-	maxKeys     int
-	window      time.Duration
-	hits        map[string][]time.Time
-	now         func() time.Time
+	mu            sync.Mutex
+	limit         int
+	globalLimit   int
+	maxKeys       int
+	window        time.Duration
+	sweepInterval time.Duration
+	lastSweep     time.Time
+	hits          map[string][]time.Time
+	now           func() time.Time
 }
 
 func NewMemoryRateLimiter(limit int, window time.Duration) *MemoryRateLimiter {
@@ -894,12 +973,13 @@ func NewMemoryRateLimiter(limit int, window time.Duration) *MemoryRateLimiter {
 		globalLimit = limit
 	}
 	return &MemoryRateLimiter{
-		limit:       limit,
-		globalLimit: globalLimit,
-		maxKeys:     memoryRateLimiterMaxKeys,
-		window:      window,
-		hits:        map[string][]time.Time{},
-		now:         time.Now,
+		limit:         limit,
+		globalLimit:   globalLimit,
+		maxKeys:       memoryRateLimiterMaxKeys,
+		window:        window,
+		sweepInterval: defaultRateLimiterSweepInterval,
+		hits:          map[string][]time.Time{},
+		now:           time.Now,
 	}
 }
 
@@ -911,39 +991,106 @@ func (l *MemoryRateLimiter) Allow(remoteAddr, method, path string) bool {
 	defer l.mu.Unlock()
 	now := l.now()
 	cutoff := now.Add(-l.window)
-	for key, timestamps := range l.hits {
-		kept := timestamps[:0]
-		for _, ts := range timestamps {
-			if ts.After(cutoff) {
-				kept = append(kept, ts)
-			}
+
+	sweepInterval := l.sweepInterval
+	if sweepInterval <= 0 {
+		sweepInterval = defaultRateLimiterSweepInterval
+	}
+	if l.lastSweep.IsZero() {
+		l.lastSweep = now
+	} else if now.Sub(l.lastSweep) >= sweepInterval {
+		l.sweepExpiredLocked(cutoff)
+		l.lastSweep = now
+	}
+
+	source := rateLimitSource(remoteAddr)
+	globalKey := source + "|*"
+	routeKey := source + "|" + method + "|" + rateLimitRouteClass(path)
+
+	gHits := l.pruneKeyLocked(globalKey, cutoff)
+	rHits := l.pruneKeyLocked(routeKey, cutoff)
+	if len(gHits) >= l.globalLimit || len(rHits) >= l.limit {
+		return false
+	}
+
+	newKeys := l.missingKeyCountLocked(globalKey, routeKey)
+	if len(l.hits)+newKeys > l.maxKeys {
+		// Reclaim any expired idle keys before rejecting on capacity.
+		l.sweepExpiredLocked(cutoff)
+		l.lastSweep = now
+		gHits = l.hits[globalKey]
+		rHits = l.hits[routeKey]
+		newKeys = l.missingKeyCountLocked(globalKey, routeKey)
+		if len(l.hits)+newKeys > l.maxKeys {
+			return false
 		}
+	}
+
+	l.hits[globalKey] = append(gHits, now)
+	l.hits[routeKey] = append(rHits, now)
+	return true
+}
+
+func (l *MemoryRateLimiter) missingKeyCountLocked(globalKey, routeKey string) int {
+	newKeys := 0
+	if _, exists := l.hits[globalKey]; !exists {
+		newKeys++
+	}
+	if routeKey != globalKey {
+		if _, exists := l.hits[routeKey]; !exists {
+			newKeys++
+		}
+	}
+	return newKeys
+}
+
+func (l *MemoryRateLimiter) pruneKeyLocked(key string, cutoff time.Time) []time.Time {
+	timestamps, exists := l.hits[key]
+	if !exists {
+		return nil
+	}
+	kept := pruneChronologicalTimes(timestamps, cutoff)
+	if len(kept) == 0 {
+		delete(l.hits, key)
+		return nil
+	}
+	l.hits[key] = kept
+	return kept
+}
+
+func (l *MemoryRateLimiter) sweepExpiredLocked(cutoff time.Time) {
+	for key, timestamps := range l.hits {
+		kept := pruneChronologicalTimes(timestamps, cutoff)
 		if len(kept) == 0 {
 			delete(l.hits, key)
 		} else {
 			l.hits[key] = kept
 		}
 	}
+}
 
-	source := rateLimitSource(remoteAddr)
-	globalKey := source + "|*"
-	routeKey := source + "|" + method + "|" + rateLimitRouteClass(path)
-	if len(l.hits[globalKey]) >= l.globalLimit || len(l.hits[routeKey]) >= l.limit {
-		return false
+// pruneChronologicalTimes drops timestamps <= cutoff in amortized O(1) per
+// request by advancing the slice head over monotonic entries, compacting only
+// when slack capacity grows large.
+func pruneChronologicalTimes(timestamps []time.Time, cutoff time.Time) []time.Time {
+	n := len(timestamps)
+	if n == 0 {
+		return nil
 	}
-	newKeys := 0
-	if _, exists := l.hits[globalKey]; !exists {
-		newKeys++
+	if !timestamps[n-1].After(cutoff) {
+		return nil
 	}
-	if _, exists := l.hits[routeKey]; !exists {
-		newKeys++
+	idx := 0
+	for idx < n && !timestamps[idx].After(cutoff) {
+		idx++
 	}
-	if len(l.hits)+newKeys > l.maxKeys {
-		return false
+	kept := timestamps[idx:]
+	if cap(kept) > 64 && len(kept)*2 < cap(kept) {
+		compacted := make([]time.Time, len(kept))
+		copy(compacted, kept)
+		return compacted
 	}
-	l.hits[globalKey] = append(l.hits[globalKey], now)
-	l.hits[routeKey] = append(l.hits[routeKey], now)
-	return true
+	return kept
 }
 
 func rateLimitSource(remoteAddr string) string {

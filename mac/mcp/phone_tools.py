@@ -6,21 +6,147 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.client
+import inspect
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from urllib.parse import urlparse
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     from mcp.server.fastmcp import FastMCP
-except Exception as exc:  # pragma: no cover - exercised only in a broken MCP env
-    print(f"FATAL: cannot import FastMCP: {exc}", file=sys.stderr)
-    raise
+except Exception:
+    FastMCP = None
+
+
+class _StdlibMCPServer:
+    """Zero-dependency MCP JSON-RPC 2.0 stdio server fallback.
+
+    Runs on Pairling's vendored CPython when the third-party `mcp` package is
+    not installed, exposing the exact same tool schemas and text responses.
+    """
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._tools: dict[str, dict[str, Any]] = {}
+
+    def tool(self) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            sig = inspect.signature(fn)
+            properties: dict[str, Any] = {}
+            required: list[str] = []
+            for param_name, param in sig.parameters.items():
+                ann = param.annotation
+                json_type = "string"
+                if ann in (int, "int", "int | None"):
+                    json_type = "integer"
+                elif ann in (float, "float", "float | None"):
+                    json_type = "number"
+                elif ann in (bool, "bool", "bool | None"):
+                    json_type = "boolean"
+                properties[param_name] = {"type": json_type}
+                if param.default is inspect._empty:
+                    required.append(param_name)
+            self._tools[fn.__name__] = {
+                "fn": fn,
+                "name": fn.__name__,
+                "description": (inspect.getdoc(fn) or fn.__name__).strip(),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                },
+            }
+            return fn
+
+        return decorator
+
+    def _handle_request(self, request: dict[str, Any]) -> dict[str, Any] | None:
+        req_id = request.get("id")
+        method = str(request.get("method") or "")
+        params = request.get("params") if isinstance(request.get("params"), dict) else {}
+
+        if method == "notifications/initialized":
+            return None
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": str(params.get("protocolVersion") or "2024-11-05"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": self.name, "version": "1.0.0"},
+                },
+            }
+        if method == "tools/list":
+            tools = [
+                {
+                    "name": entry["name"],
+                    "description": entry["description"],
+                    "inputSchema": entry["inputSchema"],
+                }
+                for entry in self._tools.values()
+            ]
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
+        if method == "tools/call":
+            tool_name = str(params.get("name") or "")
+            arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            entry = self._tools.get(tool_name)
+            if entry is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
+                }
+            try:
+                output = entry["fn"](**arguments)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": str(output)}],
+                        "isError": False,
+                    },
+                }
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"Error running {tool_name}: {exc}"}],
+                        "isError": True,
+                    },
+                }
+        if req_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    def run(self) -> None:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                request = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(request, dict):
+                continue
+            response = self._handle_request(request)
+            if response is not None:
+                sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
 
 
 PAIRLING_TOOLS_BASE_URL = os.environ.get("PAIRLING_TOOLS_BASE_URL", "http://127.0.0.1:7773").rstrip("/")
@@ -188,7 +314,7 @@ def _proof_headers(*, credential: dict[str, str], method: str, path_and_query: s
 
 
 CLIENT = PairlingToolsClient()
-mcp = FastMCP("phone-tools")
+mcp = FastMCP("phone-tools") if FastMCP is not None else _StdlibMCPServer("phone-tools")
 
 
 @mcp.tool()
@@ -209,10 +335,152 @@ def user_likely_prefers(option_a: str, option_b: str) -> str:
     return CLIENT.run("user_likely_prefers", {"option_a": option_a, "option_b": option_b})
 
 
+_COMPANIOND_DIR = Path(__file__).resolve().parents[1] / "companiond"
+if str(_COMPANIOND_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMPANIOND_DIR))
+
+try:
+    from session_driver_cli import execute_driver_op as _execute_driver_op
+except Exception:  # pragma: no cover
+    _execute_driver_op = None
+
+
 @mcp.tool()
 def corpus_recall(query: str) -> str:
     """Search the user's past Pairling-accessible local session corpus."""
     return CLIENT.run("corpus_recall", {"query": query})
+
+
+@mcp.tool()
+def child_status(child_session_id: str, since_seq: int | None = None) -> str:
+    """Read the balanced digest, latest reply, and status of a Pairling child session."""
+    if _execute_driver_op is None:
+        return json.dumps({"ok": False, "error": {"code": "driver_unavailable", "message": "session_driver_cli unavailable"}})
+    return json.dumps(_execute_driver_op("status", child_session_id=child_session_id, since_seq=since_seq), ensure_ascii=False)
+
+
+@mcp.tool()
+def child_drive_turn(child_session_id: str, prompt: str, max_wait_seconds: float = 3600.0) -> str:
+    """Send an instruction to a driven Pairling child session, wait for its turn to settle, and return the balanced turn digest."""
+    if _execute_driver_op is None:
+        return json.dumps({"ok": False, "error": {"code": "driver_unavailable", "message": "session_driver_cli unavailable"}})
+    return json.dumps(
+        _execute_driver_op("drive", child_session_id=child_session_id, prompt=prompt, max_wait_seconds=max_wait_seconds),
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def child_read_events(child_session_id: str, from_seq: int = 1, limit: int = 40) -> str:
+    """Read exact unabridged child events on demand when deeper inspection is needed beyond the light digest."""
+    if _execute_driver_op is None:
+        return json.dumps({"ok": False, "error": {"code": "driver_unavailable", "message": "session_driver_cli unavailable"}})
+    return json.dumps(
+        _execute_driver_op("events", child_session_id=child_session_id, from_seq=from_seq, limit=limit),
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def child_answer_question(child_session_id: str, call_id: str, answers_json: str) -> str:
+    """Answer a child session's technical question directly when clear from the codebase and goal."""
+    if _execute_driver_op is None:
+        return json.dumps({"ok": False, "error": {"code": "driver_unavailable", "message": "session_driver_cli unavailable"}})
+    try:
+        answers = json.loads(answers_json)
+    except json.JSONDecodeError as exc:
+        return json.dumps({"ok": False, "error": {"code": "bad_answers_json", "message": str(exc)}})
+    return json.dumps(
+        _execute_driver_op("answer", child_session_id=child_session_id, call_id=call_id, answers=answers),
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def child_escalate(child_session_id: str, question: str) -> str:
+    """Pause child driving and escalate a product or destructive decision to the user's iPhone Inbox."""
+    if _execute_driver_op is None:
+        return json.dumps({"ok": False, "error": {"code": "driver_unavailable", "message": "session_driver_cli unavailable"}})
+    return json.dumps(
+        _execute_driver_op("escalate", child_session_id=child_session_id, question=question),
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def child_interrupt(child_session_id: str) -> str:
+    """Interrupt the current turn of a driven child session."""
+    if _execute_driver_op is None:
+        return json.dumps({"ok": False, "error": {"code": "driver_unavailable", "message": "session_driver_cli unavailable"}})
+    return json.dumps(_execute_driver_op("interrupt", child_session_id=child_session_id), ensure_ascii=False)
+
+
+@mcp.tool()
+def child_complete(child_session_id: str, summary: str = "") -> str:
+    """Mark the driven goal finished while keeping the parent-child link warm for follow-up turns."""
+    if _execute_driver_op is None:
+        return json.dumps({"ok": False, "error": {"code": "driver_unavailable", "message": "session_driver_cli unavailable"}})
+    return json.dumps(
+        _execute_driver_op("complete", child_session_id=child_session_id, summary=summary),
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def publish_to_pairdrop(path: str, display_name: str = "", tags: str = "") -> str:
+    """Publish a file from the current project workspace into PairDrop so the paired iPhone receives it immediately."""
+    try:
+        from pairdrop_store import PairDropStore, PairDropStoreError
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": {"code": "pairdrop_unavailable", "message": str(exc)}})
+
+    workspace_root = Path(os.environ.get("PAIRLING_WORKSPACE_ROOT") or os.getcwd()).resolve()
+    try:
+        git_root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(workspace_root),
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if git_root.returncode == 0 and git_root.stdout.strip():
+            workspace_root = Path(git_root.stdout.strip()).resolve()
+    except Exception:
+        pass
+
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = workspace_root / candidate
+    ctx = _agent_context_from_environment()
+    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
+    pairdrop_root = Path(
+        os.environ.get(
+            "PAIRLING_PAIRDROP_ROOT",
+            str(Path.home() / "Library" / "Application Support" / "Pairling" / "pairdrop"),
+        )
+    )
+    try:
+        store = PairDropStore(pairdrop_root)
+        record = store.publish_file(
+            candidate,
+            project_root=workspace_root,
+            display_name=display_name or None,
+            tags=tag_list or None,
+            source_provider=ctx.get("agent_provider") or None,
+            source_session_id=ctx.get("session_identity") or None,
+            source_repository=workspace_root.name,
+        )
+        return json.dumps({"ok": True, "file": record}, ensure_ascii=False)
+    except PairDropStoreError as exc:
+        return json.dumps(
+            {"ok": False, "error": {"code": exc.code, "message": exc.message}},
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        return json.dumps(
+            {"ok": False, "error": {"code": "publish_failed", "message": str(exc)}},
+            ensure_ascii=False,
+        )
 
 
 if __name__ == "__main__":

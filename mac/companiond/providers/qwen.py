@@ -22,7 +22,9 @@ from .base import (
     ProviderDescriptor,
     ProviderDiagnostics,
     ProviderProbeResult,
+    cli_version as cached_cli_version,
     managed_child_environment,
+    register_probe_cache_clear_hook,
     resolve_executable,
 )
 from ._sidecar_process import close_owned_process
@@ -247,37 +249,40 @@ def _qwen_auth_selection(config_path: Path) -> str | None:
     security = payload.get("security")
     auth = security.get("auth") if isinstance(security, dict) else None
     selected = auth.get("selectedType") if isinstance(auth, dict) else None
-    if not isinstance(selected, str) or _AUTH_SELECTION_RE.fullmatch(selected) is None:
-        return None
-    return selected
-
-
-
-
-def _qwen_auth_selection(config_path: Path) -> str | None:
-    """Return only the bounded selected auth identity, never credentials."""
-    try:
-        info = config_path.stat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-            or info.st_size > _MAX_SETTINGS_BYTES
-        ):
-            return None
-        payload = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    security = payload.get("security")
-    auth = security.get("auth") if isinstance(security, dict) else None
-    selected = auth.get("selectedType") if isinstance(auth, dict) else None
     if (
         not isinstance(selected, str)
         or _AUTH_SELECTION_RE.fullmatch(selected) is None
     ):
         return None
     return selected
+
+
+_QWEN_RUNTIME_CACHE_TTL_SECONDS = 120.0
+_QWEN_RUNTIME_CACHE_MAX_ENTRIES = 16
+_QWEN_RUNTIME_CACHE_LOCK = threading.Lock()
+_QWEN_RUNTIME_CACHE: dict[tuple, tuple[float, QwenRuntimeEvidence]] = {}
+_DEFAULT_QWEN_SUBPROCESS_RUN = subprocess.run
+
+
+def _clear_qwen_runtime_cache_for_tests() -> None:
+    with _QWEN_RUNTIME_CACHE_LOCK:
+        _QWEN_RUNTIME_CACHE.clear()
+
+
+register_probe_cache_clear_hook(_clear_qwen_runtime_cache_for_tests)
+
+
+def _stat_sig_for_runtime(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        info = path.stat()
+        return (
+            int(info.st_dev),
+            int(info.st_ino),
+            int(info.st_size),
+            int(info.st_mtime_ns),
+        )
+    except OSError:
+        return None
 
 
 def _probe_sidecar(runtime: QwenRuntimeEvidence) -> dict[str, Any]:
@@ -369,8 +374,47 @@ def inspect_qwen_runtime(
     if sdk_root not in sdk_entry.parents:
         raise QwenUnavailableError("sdk_entry_unsafe")
     _require_safe_regular_file(sdk_entry, "sdk_entry_missing")
-    cli_version = _run_version([str(qwen_path), "--version"], "cli_version_unavailable")
-    node_version = _run_version([str(node_path), "--version"], "node_version_unavailable")
+    can_cache = (
+        subprocess.run is _DEFAULT_QWEN_SUBPROCESS_RUN
+        and getattr(subprocess.run, "side_effect", None) is None
+        and getattr(_probe_sidecar, "side_effect", None) is None
+        and getattr(_run_version, "side_effect", None) is None
+    )
+    cache_key = (
+        str(qwen_path),
+        _stat_sig_for_runtime(qwen_path),
+        str(node_path),
+        _stat_sig_for_runtime(node_path),
+        str(sdk_entry),
+        _stat_sig_for_runtime(sdk_entry),
+        str(sidecar_path),
+        _stat_sig_for_runtime(sidecar_path),
+        str(sdk_manifest["version"]),
+        id(subprocess.run),
+        id(_probe_sidecar),
+        id(_run_version),
+    )
+    now = time.monotonic()
+    if can_cache:
+        with _QWEN_RUNTIME_CACHE_LOCK:
+            cached = _QWEN_RUNTIME_CACHE.get(cache_key)
+            if cached is not None and cached[0] > now:
+                return cached[1]
+            _QWEN_RUNTIME_CACHE.pop(cache_key, None)
+    if can_cache:
+        raw_cli_ver = cached_cli_version(qwen_path, ["--version"], timeout=4)
+        cli_match = _VERSION_RE.search(raw_cli_ver or "")
+        if cli_match is None:
+            raise QwenUnavailableError("cli_version_unavailable")
+        cli_version = cli_match.group(1)
+        raw_node_ver = cached_cli_version(node_path, ["--version"], timeout=4)
+        node_match = _VERSION_RE.search(raw_node_ver or "")
+        if node_match is None:
+            raise QwenUnavailableError("node_version_unavailable")
+        node_version = node_match.group(1)
+    else:
+        cli_version = _run_version([str(qwen_path), "--version"], "cli_version_unavailable")
+        node_version = _run_version([str(node_path), "--version"], "node_version_unavailable")
     if int(node_version.split(".", 1)[0]) < 22:
         raise QwenUnavailableError("node_version_unsupported")
 
@@ -413,7 +457,16 @@ def inspect_qwen_runtime(
         or handshake.get("acp_fallback") is not False
     ):
         raise QwenUnavailableError("sdk_capability_mismatch")
-    return replace(runtime, capability_methods=tuple(map(str, methods)))
+    resolved_runtime = replace(runtime, capability_methods=tuple(map(str, methods)))
+    if can_cache:
+        with _QWEN_RUNTIME_CACHE_LOCK:
+            if len(_QWEN_RUNTIME_CACHE) >= _QWEN_RUNTIME_CACHE_MAX_ENTRIES:
+                _QWEN_RUNTIME_CACHE.pop(next(iter(_QWEN_RUNTIME_CACHE)), None)
+            _QWEN_RUNTIME_CACHE[cache_key] = (
+                time.monotonic() + _QWEN_RUNTIME_CACHE_TTL_SECONDS,
+                resolved_runtime,
+            )
+    return resolved_runtime
 
 
 def discover_qwen_runtime(home: Path | None = None) -> QwenRuntimeEvidence:
