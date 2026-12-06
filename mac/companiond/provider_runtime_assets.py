@@ -9,7 +9,7 @@ from pathlib import Path
 PROVIDER_RUNTIME_ASSETS = (
     (
         "claude_agent_sidecar.mjs",
-        "c22b1d058d7a7e7f002d9b815181f207e965ec615c27118d178b67bc4d94b8c1",
+        "a856e5f57198134a0f2e11b6e4ad70572575c6b6f61c27c2b0bb3bda7d41e63c",
     ),
     (
         "copilot_sdk_sidecar.mjs",

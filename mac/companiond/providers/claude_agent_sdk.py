@@ -991,6 +991,21 @@ class ClaudeAgentSDKDriver:
             if isinstance(status, Mapping)
             else None
         )
+        if (
+            (not isinstance(resolved_model, str) or not resolved_model.strip())
+            and not first_prompt.strip()
+        ):
+            models = self._discovery.get("models")
+            if isinstance(models, list):
+                for entry in models:
+                    candidate = (
+                        entry.get("value")
+                        if isinstance(entry, Mapping)
+                        else None
+                    )
+                    if isinstance(candidate, str) and candidate.strip():
+                        resolved_model = candidate.strip()
+                        break
         if not isinstance(resolved_model, str) or not resolved_model.strip():
             raise ClaudeSidecarProtocolError(
                 "Claude sidecar did not resolve the launch model"
@@ -2081,7 +2096,7 @@ def _normalize_named_rows(value: Any, *, value_key: str, label_key: str, extra: 
 
 
 
-def _sanitize_json(value: Any, *, depth: int = 0) -> Any:
+def _sanitize_json(value: Any, *, depth: int = 0, max_list: int = 128) -> Any:
     if depth > 8:
         return "[truncated]"
     if value is None or isinstance(value, (bool, int, float)):
@@ -2092,14 +2107,19 @@ def _sanitize_json(value: Any, *, depth: int = 0) -> Any:
             text = pattern.sub("[REDACTED]", text)
         return text
     if isinstance(value, list) or isinstance(value, tuple):
-        return [_sanitize_json(item, depth=depth + 1) for item in value[:128]]
+        return [_sanitize_json(item, depth=depth + 1) for item in value[:max_list]]
     if isinstance(value, dict) or isinstance(value, Mapping):
         result: dict[str, Any] = {}
         for raw_key, item in list(value.items())[:128]:
             key = _bounded_string(raw_key, 160)
             if not key:
                 continue
-            result[key] = "[REDACTED]" if _SECRET_KEY_RE.search(key) else _sanitize_json(item, depth=depth + 1)
+            child_list_limit = 512 if depth == 0 and key == "commands" else 128
+            result[key] = (
+                "[REDACTED]"
+                if _SECRET_KEY_RE.search(key)
+                else _sanitize_json(item, depth=depth + 1, max_list=child_list_limit)
+            )
         return result
     return _bounded_string(str(value), 500)
 

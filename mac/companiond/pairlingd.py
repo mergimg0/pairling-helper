@@ -1896,13 +1896,15 @@ def _complete_spawn_success_fields(
     }
 
 def _managed_spawn_success_fields(row: dict) -> dict:
+    raw_state = str(row.get("state") or "").strip()
+    initial_turn_state = "working" if raw_state == "running" else raw_state
     return _complete_spawn_success_fields(
         provider=str(row.get("provider") or ""),
         native_id=str(row.get("native_id") or ""),
         project=str(row.get("project") or ""),
         resolved_model=str(row.get("model") or ""),
         first_prompt=str(row.get("first_prompt") or ""),
-        initial_turn_state=str(row.get("state") or ""),
+        initial_turn_state=initial_turn_state,
         source_install_id=str(row.get("source_install_id") or ""),
         started_at=float(row.get("started_at") or 0),
         transcript_state=str(row.get("transcript_state") or ""),

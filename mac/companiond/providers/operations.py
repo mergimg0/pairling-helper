@@ -1246,8 +1246,8 @@ _ACP_RELEASE_PROFILE_PINS = MappingProxyType(
             "provider_version": "semver:*",
             "provider_channel": "stable",
             "safe_launch_digest": (
-                "1b32e1bf8d928a0ca734441254a328133"
-                "d7c144d05eca46f547daaf7e148d496"
+                "070d757d7f8a5ef19af3f3b66123cb2b6"
+                "fee586e94428628e909ca1bd4206ed1"
             ),
         },
         "grok_build": {

@@ -505,7 +505,7 @@ function bindQuestionInput(input) {
   };
 }
 
-function sanitize(value, depth = 0) {
+function sanitize(value, depth = 0, maxList = 128) {
   if (depth > 8) return "[truncated]";
   if (value === null || typeof value === "boolean" || typeof value === "number") return value;
   if (typeof value === "string") {
@@ -513,13 +513,14 @@ function sanitize(value, depth = 0) {
     for (const pattern of SECRET_PATTERNS) text = text.replace(pattern, "[REDACTED]");
     return text;
   }
-  if (Array.isArray(value)) return value.slice(0, 128).map((item) => sanitize(item, depth + 1));
+  if (Array.isArray(value)) return value.slice(0, maxList).map((item) => sanitize(item, depth + 1));
   if (typeof value === "object" && value !== null) {
     const output = {};
     for (const [rawKey, item] of Object.entries(value).slice(0, 128)) {
       const key = bounded(rawKey, 160);
       if (!key) continue;
-      output[key] = SECRET_KEY.test(key) ? "[REDACTED]" : sanitize(item, depth + 1);
+      const childMaxList = depth <= 1 && key === "commands" ? 512 : 128;
+      output[key] = SECRET_KEY.test(key) ? "[REDACTED]" : sanitize(item, depth + 1, childMaxList);
     }
     return output;
   }

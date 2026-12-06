@@ -951,12 +951,44 @@ class ACPControlDriver:
                 finally:
                     self._auto_reject_permissions = False
             attestation = self.provider_canary_attestation()
+            resolved_model = ""
+            config_options = session.get("configOptions")
+            if isinstance(config_options, list):
+                for item in config_options:
+                    if not isinstance(item, Mapping):
+                        continue
+                    category = str(item.get("category") or "").casefold()
+                    config_id = str(item.get("id") or "").casefold()
+                    if category != "model" and config_id != "model":
+                        continue
+                    current = item.get("currentValue") or item.get("value")
+                    if isinstance(current, str) and current.strip():
+                        resolved_model = _bounded_text(current.strip(), 256)
+                        break
+            if not resolved_model:
+                models_block = session.get("models")
+                if isinstance(models_block, Mapping):
+                    current = models_block.get("currentModelId") or models_block.get("current")
+                    if isinstance(current, str) and current.strip():
+                        resolved_model = _bounded_text(current.strip(), 256)
+            if not resolved_model:
+                raw_model = session.get("model")
+                if isinstance(raw_model, str) and raw_model.strip():
+                    resolved_model = _bounded_text(raw_model.strip(), 256)
+            if not resolved_model:
+                choices = self._models()
+                if choices:
+                    resolved_model = choices[0][0]
             return {
                 "native_session_id": native_id,
                 "session_id": native_id,
                 "capability_generation": generation,
                 "provider_cursor": baseline_cursor,
                 "session_instance_id": session_instance_id,
+                "resolved_model": resolved_model,
+                "initial_turn_state": "working" if first_prompt else "idle",
+                "transcript_state": "created" if first_prompt else "not_created",
+                "started_at": time.time(),
                 "provider_canary_attestation": attestation,
                 "missing_canaries": list(self.missing_canaries()),
             }
@@ -971,6 +1003,10 @@ class ACPControlDriver:
             "capability_generation",
             "provider_cursor",
             "session_instance_id",
+            "resolved_model",
+            "initial_turn_state",
+            "transcript_state",
+            "started_at",
             "provider_canary_attestation",
             "missing_canaries",
         }
@@ -983,6 +1019,7 @@ class ACPControlDriver:
                 generation = self._generation
                 blocked_reason = self._blocked_reason
                 cwd = self._cwd
+            started_at = result.get("started_at")
             if (
                 set(result) != expected_fields
                 or rpc is None
@@ -996,6 +1033,12 @@ class ACPControlDriver:
                 or result.get("session_id") != native_id
                 or result.get("capability_generation") != generation
                 or result.get("session_instance_id") != session_instance_id
+                or not isinstance(result.get("resolved_model"), str)
+                or result.get("initial_turn_state") not in {"idle", "working", "waiting"}
+                or result.get("transcript_state") not in {"not_created", "created"}
+                or isinstance(started_at, bool)
+                or not isinstance(started_at, (int, float))
+                or float(started_at) <= 0
                 or result.get("missing_canaries") != []
                 or not isinstance(result.get("provider_cursor"), str)
                 or not result["provider_cursor"].startswith(f"acp:{generation}:")
@@ -3201,7 +3244,9 @@ def _required_initialize_failures(profile: AcpLaunchProfile, result: Mapping[str
         elif requirement.startswith("agentInfo.") and "=" in requirement:
             path, expected = requirement.split("=", 1)
             info = _plain_mapping(result.get("agentInfo"))
-            if str(info.get(path.split(".", 1)[1])) != expected:
+            allowed = {item for item in expected.split("|") if item}
+            actual = info.get(path.split(".", 1)[1])
+            if not isinstance(actual, str) or actual not in allowed:
                 failures.append(requirement)
         elif requirement.startswith("agentCapabilities.") and requirement.endswith("=true"):
             path = requirement[len("agentCapabilities.") : -len("=true")]

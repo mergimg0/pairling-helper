@@ -1295,7 +1295,7 @@
         "runtime_provider_id": "omp",
         "provider_version": "semver:*",
         "provider_channel": "stable",
-        "launch_config_digest": "sha256:1b32e1bf8d928a0ca734441254a328133d7c144d05eca46f547daaf7e148d496",
+        "launch_config_digest": "sha256:070d757d7f8a5ef19af3f3b66123cb2b6fee586e94428628e909ca1bd4206ed1",
         "physical_device_required": true
       }
     },
