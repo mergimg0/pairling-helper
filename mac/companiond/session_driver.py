@@ -127,6 +127,21 @@ class SessionDriverStore:
                     pass
                 raise
 
+    def close_thread_connection(self) -> None:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        self._local.conn = None
+        self._local.conn_ino = None
+        if conn is not None:
+            with self._connections_lock:
+                try:
+                    self._open_connections.remove(conn)
+                except ValueError:
+                    pass
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
     def close(self) -> None:
         self._local.conn = None
         self._local.conn_ino = None

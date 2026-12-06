@@ -4,6 +4,7 @@ import base64
 import errno
 import json
 import os
+import queue
 import secrets
 import signal
 import socket
@@ -102,11 +103,13 @@ def _write_frame(conn: socket.socket, payload: dict[str, Any]) -> None:
 
 
 class PTYBrokerClient:
+    MAX_POOLED_SOCKETS = 16
+
     def __init__(self, socket_path: Path, token: str, *, timeout: float = 5.0) -> None:
         self.socket_path = socket_path
         self.token = token
         self.timeout = timeout
-        self._local = threading.local()
+        self._pool: queue.LifoQueue[socket.socket] = queue.LifoQueue(maxsize=self.MAX_POOLED_SOCKETS)
         self._sockets_lock = threading.Lock()
         self._open_sockets: set[socket.socket] = set()
 
@@ -125,13 +128,16 @@ class PTYBrokerClient:
                 return False
             return True
 
-    def _get_or_connect(self, remaining: float) -> tuple[socket.socket, bool]:
-        conn: socket.socket | None = getattr(self._local, "conn", None)
-        if conn is not None:
+    def _acquire_conn(self, remaining: float) -> tuple[socket.socket, bool]:
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
             if conn.fileno() >= 0 and not self._is_peer_closed(conn):
                 conn.settimeout(max(0.001, remaining))
                 return conn, True
-            self._discard_thread_conn()
+            self._close_conn(conn)
 
         fresh = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -140,24 +146,42 @@ class PTYBrokerClient:
         except BaseException:
             fresh.close()
             raise
-        self._local.conn = fresh
         with self._sockets_lock:
             self._open_sockets.add(fresh)
         return fresh, False
 
-    def _discard_thread_conn(self) -> None:
-        conn: socket.socket | None = getattr(self._local, "conn", None)
-        self._local.conn = None
-        if conn is not None:
-            with self._sockets_lock:
-                self._open_sockets.discard(conn)
-            try:
-                conn.close()
-            except OSError:
-                pass
+    def _release_conn(self, conn: socket.socket | None) -> None:
+        if conn is None:
+            return
+        if conn.fileno() < 0:
+            self._close_conn(conn)
+            return
+        try:
+            self._pool.put_nowait(conn)
+        except queue.Full:
+            self._close_conn(conn)
+
+    def _close_conn(self, conn: socket.socket | None) -> None:
+        if conn is None:
+            return
+        with self._sockets_lock:
+            self._open_sockets.discard(conn)
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def close_thread_connection(self) -> None:
+        """Compatibility hook for transient HTTP thread teardown (connections are pooled, not thread-bound)."""
+        return None
 
     def close(self) -> None:
-        self._local.conn = None
+        while True:
+            try:
+                pooled = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            self._close_conn(pooled)
         with self._sockets_lock:
             sockets = list(self._open_sockets)
             self._open_sockets.clear()
@@ -190,11 +214,12 @@ class PTYBrokerClient:
             request_may_have_reached_broker = False
             response_received = False
             reused = False
+            conn: socket.socket | None = None
             try:
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     raise socket.timeout("broker RPC deadline exceeded")
-                conn, reused = self._get_or_connect(remaining)
+                conn, reused = self._acquire_conn(remaining)
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     raise socket.timeout("broker RPC deadline exceeded")
@@ -210,12 +235,15 @@ class PTYBrokerClient:
                 conn.settimeout(max(0.001, remaining))
                 response = _read_frame(conn)
                 response_received = True
+                self._release_conn(conn)
+                conn = None
                 if not response.get("ok"):
                     error = response.get("error") if isinstance(response.get("error"), dict) else {}
                     raise RuntimeError(str(error.get("message") or error.get("code") or "broker RPC failed"))
                 return response
             except EOFError as exc:
-                self._discard_thread_conn()
+                self._close_conn(conn)
+                conn = None
                 if reused and not reconnected_stale and not mutating and time.time() < deadline:
                     reconnected_stale = True
                     continue
@@ -228,7 +256,8 @@ class PTYBrokerClient:
                     raise RuntimeError(f"PTY broker unavailable: {type(exc).__name__}: {exc}") from exc
                 time.sleep(0.02)
             except (FileNotFoundError, ConnectionRefusedError, socket.timeout, OSError) as exc:
-                self._discard_thread_conn()
+                self._close_conn(conn)
+                conn = None
                 if (
                     reused
                     and not reconnected_stale
@@ -256,7 +285,8 @@ class PTYBrokerClient:
                 time.sleep(0.05)
             except Exception as exc:
                 if not response_received:
-                    self._discard_thread_conn()
+                    self._close_conn(conn)
+                    conn = None
                 if mutating and request_may_have_reached_broker and not response_received:
                     raise PTYBrokerOutcomeUnknownError(
                         f"PTY broker {op} outcome unknown after request transmission: "

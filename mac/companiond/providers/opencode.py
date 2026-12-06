@@ -2019,6 +2019,11 @@ class OpenCodeProviderAdapter(ProviderAdapter):
                 blocked_reason=blocked_reason,
             )
             self._drivers[binding] = driver
+            while len(self._drivers) > 128:
+                oldest_key = next(iter(self._drivers))
+                if oldest_key == binding:
+                    break
+                self._drivers.pop(oldest_key, None)
             return driver
 
 

@@ -58,9 +58,9 @@ class _SessionMetadataCacheEntry:
     effort: str | None
 
 
-_SESSION_METADATA_CACHE: dict[str, _SessionMetadataCacheEntry] = {}
+_SESSION_METADATA_CACHE: OrderedDict[str, _SessionMetadataCacheEntry] = OrderedDict()
 # Canonical path -> ((device, inode, size, mtime_ns), state or None).
-_SESSION_TURN_STATE_CACHE: dict[str, tuple[tuple[int, int, int, int], dict | None]] = {}
+_SESSION_TURN_STATE_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int], dict | None]] = OrderedDict()
 
 _MAX_SESSION_HEADER_CACHE_ENTRIES = 4096
 _MAX_SAVED_SESSION_DIR_CACHE_ENTRIES = 1024
@@ -235,7 +235,10 @@ def session_runtime_metadata(path: Path) -> dict[str, str | None]:
             return {"model": None, "effort": None}
 
         cache_key = str(canonical_path)
-        cached = _SESSION_METADATA_CACHE.get(cache_key)
+        with _OMP_SESSION_SCAN_CACHE_LOCK:
+            cached = _SESSION_METADATA_CACHE.get(cache_key)
+            if cached is not None:
+                _SESSION_METADATA_CACHE.move_to_end(cache_key)
         can_resume = (
             cached is not None
             and cached.device == metadata.st_dev
@@ -295,9 +298,7 @@ def session_runtime_metadata(path: Path) -> dict[str, str | None]:
                     if isinstance(value, str) and value.strip():
                         effort = value.strip()[:32]
 
-        if len(_SESSION_METADATA_CACHE) >= _MAX_SESSION_METADATA_CACHE_ENTRIES:
-            _SESSION_METADATA_CACHE.clear()
-        _SESSION_METADATA_CACHE[cache_key] = _SessionMetadataCacheEntry(
+        entry = _SessionMetadataCacheEntry(
             device=metadata.st_dev,
             inode=metadata.st_ino,
             size=metadata.st_size,
@@ -306,6 +307,11 @@ def session_runtime_metadata(path: Path) -> dict[str, str | None]:
             model=model,
             effort=effort,
         )
+        with _OMP_SESSION_SCAN_CACHE_LOCK:
+            _SESSION_METADATA_CACHE[cache_key] = entry
+            _SESSION_METADATA_CACHE.move_to_end(cache_key)
+            while len(_SESSION_METADATA_CACHE) > _MAX_SESSION_METADATA_CACHE_ENTRIES:
+                _SESSION_METADATA_CACHE.popitem(last=False)
         return {"model": model, "effort": effort}
     except OSError:
         return {"model": None, "effort": None}
@@ -405,7 +411,10 @@ def session_turn_state(path: Path) -> dict | None:
         metadata = os.lstat(canonical_path)
         if not stat.S_ISREG(metadata.st_mode):
             return None
-        cached = _SESSION_TURN_STATE_CACHE.get(cache_key)
+        with _OMP_SESSION_SCAN_CACHE_LOCK:
+            cached = _SESSION_TURN_STATE_CACHE.get(cache_key)
+            if cached is not None:
+                _SESSION_TURN_STATE_CACHE.move_to_end(cache_key)
         if cached is not None and cached[0] == (
             metadata.st_dev,
             metadata.st_ino,
@@ -423,17 +432,19 @@ def session_turn_state(path: Path) -> dict | None:
         if state is not None and state["last_update"] is None:
             state["last_update"] = metadata.st_mtime
 
-        if len(_SESSION_TURN_STATE_CACHE) >= _MAX_SESSION_METADATA_CACHE_ENTRIES:
-            _SESSION_TURN_STATE_CACHE.clear()
-        _SESSION_TURN_STATE_CACHE[cache_key] = (
-            (
-                metadata.st_dev,
-                metadata.st_ino,
-                metadata.st_size,
-                metadata.st_mtime_ns,
-            ),
-            state,
-        )
+        with _OMP_SESSION_SCAN_CACHE_LOCK:
+            _SESSION_TURN_STATE_CACHE[cache_key] = (
+                (
+                    metadata.st_dev,
+                    metadata.st_ino,
+                    metadata.st_size,
+                    metadata.st_mtime_ns,
+                ),
+                state,
+            )
+            _SESSION_TURN_STATE_CACHE.move_to_end(cache_key)
+            while len(_SESSION_TURN_STATE_CACHE) > _MAX_SESSION_METADATA_CACHE_ENTRIES:
+                _SESSION_TURN_STATE_CACHE.popitem(last=False)
         return dict(state) if state is not None else None
     except OSError:
         return None

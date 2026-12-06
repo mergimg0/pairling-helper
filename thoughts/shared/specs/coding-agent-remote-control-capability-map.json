@@ -669,7 +669,6 @@
     {
       "provider_id": "codex",
       "display_name": "OpenAI Codex CLI",
-
       "implementation_eligibility": {
         "status": "implementation_candidate",
         "reason": "Pairling already has deep Codex transcript and PTY support. The public app-server is the preferred typed expansion, with experimental method and transport gates preserved."
@@ -687,7 +686,6 @@
         "codex-rc-src",
         "pairling-codex",
         "pairling-daemon"
-
       ]
     },
     {
@@ -1044,7 +1042,7 @@
         "runtime_provider_id": "codex",
         "provider_version": "0.147.0",
         "provider_channel": "app-server-stdio",
-        "launch_config_digest": "sha256:2e7d3736c6b3c09005b45e29fdecead2411b25d9496455d9d1fd9cef493446c0",
+        "launch_config_digest": "sha256:80c78304e3243b87008eea586d38d191d18c86759e3c21f44d75712ec96552c4",
         "physical_device_required": false
       }
     },
@@ -1338,7 +1336,7 @@
     {
       "implementation_id": "openhands.implementation.reviewed",
       "provider_id": "openhands",
-      "identity_status": "release_pinned",
+      "identity_status": "source_pinned",
       "provider_version": "1.40.0",
       "provider_channel": "stable",
       "observed_versions": [
@@ -1355,13 +1353,7 @@
         "openhands.transport.2.authenticated_websocket",
         "openhands.transport.3.cli_headless"
       ],
-      "release_membership": {
-        "runtime_provider_id": "openhands",
-        "provider_version": "1.40.0",
-        "provider_channel": "stable",
-        "launch_config_digest": "sha256:5fa5cb727a97b3947b9dc32b4c84519afa1220148a539fa484bca071ee395ddf",
-        "physical_device_required": false
-      }
+      "release_membership": null
     },
     {
       "implementation_id": "qwen_code.implementation.reviewed",
@@ -21169,8 +21161,8 @@
       "capability_ids": [
         "openhands.server_sessions_events"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -21243,8 +21235,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:7eabf965c5bb8cfe5efeeffb7aa1dc577bca469080d3748b6e03d3546614f2ff"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:b385c3d8cb4e9e373de87b4456149335ab9ed0d1c72c91a31fa0c64f339082cb"
     },
     {
       "implementation_operation_id": "openhands.provider.config.read",
@@ -21253,8 +21245,8 @@
       "capability_ids": [
         "openhands.server_sessions_events"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -21324,8 +21316,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:12e4320f8a1b6bea8ae5d2ba421711028ff6c6b79a0c6840ac471b35352c6a77"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:5f965bea6074a1dd41804823dd22310b9c109237652ab49e77262e5837799a2e"
     },
     {
       "implementation_operation_id": "openhands.provider.diagnostics.read",
@@ -21334,8 +21326,8 @@
       "capability_ids": [
         "openhands.server_sessions_events"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -21405,8 +21397,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:8e4b2d0ba4af26a92f1c6a624304220dba5d446367416e68de3b2accfd3ee398"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:be5c31b178e6b31e9e0e5d26d53f7024b935a83e15476e5be2e193f4d15916d8"
     },
     {
       "implementation_operation_id": "openhands.provider.usage.read",
@@ -21415,8 +21407,8 @@
       "capability_ids": [
         "openhands.server_sessions_events"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -21486,8 +21478,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:1655b4aa0546d4837bac51d891965a09f11fd2e093187e157520a4c3b9ecf3a0"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:4b28a2cf1f737fcb68321eaec7f31e1665e23988cc7092783267692645f25e28"
     },
     {
       "implementation_operation_id": "openhands.session.approval.decide",
@@ -21496,8 +21488,8 @@
       "capability_ids": [
         "openhands.control_context"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -21591,8 +21583,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:ed83debeb8080e4076444f9a92a65cc9ab8fbf11ee3f68c507ea635ed8f78086"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:c9281e861e84e7f69dfc3adbbb77e7b284dc1d617b10d00c822a8835420a2be5"
     },
     {
       "implementation_operation_id": "openhands.session.compact",
@@ -21601,8 +21593,8 @@
       "capability_ids": [
         "openhands.control_context"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -21694,8 +21686,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:114e7cab5f5b47c93b32651ca07b60e60bd23f73654eb070af16794c22be6b26"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:5509cb5239b9996ebd99e9947e839e70b4fa5d32714e0e153e25eaf340129c58"
     },
     {
       "implementation_operation_id": "openhands.session.fork",
@@ -21704,8 +21696,8 @@
       "capability_ids": [
         "openhands.control_context"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -21795,8 +21787,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:b7c6da2fb4afb47fe314b9b1311d557235dd5f08721840c7bfec1ce4eb4eb64a"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:35b66f3357d0a94f481ed1a6a3500e7b8426d663bdc011cbed98299f03cab6a4"
     },
     {
       "implementation_operation_id": "openhands.session.model.set",
@@ -21805,8 +21797,8 @@
       "capability_ids": [
         "openhands.control_context"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -21896,8 +21888,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:11c5829c676ba8ddc49d5a58daaa8cb29f4d681fc88d354226eca1c330fdf438"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:302e5bd0826976b68e0cc281e8d4e4af946bc404f31032e9989d5944d3b9fddd"
     },
     {
       "implementation_operation_id": "openhands.session.prompt.send",
@@ -21906,8 +21898,8 @@
       "capability_ids": [
         "openhands.server_sessions_events"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -22000,8 +21992,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:5b2179d7a8b3a8098b5bdad7044aeac5acccf4c24cc6681218c23e9c49f97149"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:e297ac890c680db7e161ab26d002116a3523437dc59edd9b59915857dc868bf8"
     },
     {
       "implementation_operation_id": "openhands.session.resume",
@@ -22010,8 +22002,8 @@
       "capability_ids": [
         "openhands.server_sessions_events"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -22101,8 +22093,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:a826e824f1e684f06631fbdd9c387d0fa6979507113298d0629f46055d018cf6"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:c3f907e033eff494e408c2b5b8dca835a60d7370236c3a91adc361cbce4dc14e"
     },
     {
       "implementation_operation_id": "openhands.session.rewind",
@@ -22111,8 +22103,8 @@
       "capability_ids": [
         "openhands.control_context"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -22204,8 +22196,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:7f9719a2af6d176349401faf1dcb5b7e176a8ef33574f772658635fc6514d0c2"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:b30c5cc69a09020919b14115c293716df4b3abd48e145da0ce5887462be4848d"
     },
     {
       "implementation_operation_id": "openhands.session.turn.interrupt",
@@ -22214,8 +22206,8 @@
       "capability_ids": [
         "openhands.control_context"
       ],
-      "implementation_status": "implemented",
-      "release_status": "released",
+      "implementation_status": "excluded",
+      "release_status": "not_released",
       "requires": [
         {
           "kind": "release_membership"
@@ -22310,8 +22302,8 @@
         "pairling-openhands-tests",
         "pairling-operations"
       ],
-      "required_pairling_addition": "",
-      "semantic_digest": "sha256:77576493730dbe00dd1813abd2798c2d7870cc02cd2eda555f906b87397c0acc"
+      "required_pairling_addition": "Excluded from npm latest release scope because OpenHands CLI and Agent Server are not installed or tested on the release host.",
+      "semantic_digest": "sha256:18aa237f64c21f5e573f3a4806959d433baff805c819ecaa140265033796b173"
     },
     {
       "implementation_operation_id": "qwen_code.provider.config.read",
@@ -26168,6 +26160,13 @@
     {
       "item": "Planned or concurrent Pairling drivers",
       "reason": "Only support checked in before this artifact counts; concurrent implementation does not change current_pairling_support."
+    },
+    {
+      "item": "OpenHands release membership (openhands)",
+      "reason": "OpenHands CLI and Agent Server are not installed on the release host and are excluded from npm latest release scope until installed and verified.",
+      "source_refs": [
+        "openhands-server"
+      ]
     }
   ]
 }

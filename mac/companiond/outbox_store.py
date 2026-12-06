@@ -99,6 +99,9 @@ class OutboxStore:
     max_voice_notes = 64
     max_attachments = 64
     max_links = 64
+    max_session_sources = 64
+    max_repo_sources = 64
+    max_studio_items = 64
     max_ship_records = 64
 
     _id_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -280,10 +283,12 @@ class OutboxStore:
         destination: Path,
     ) -> dict[str, Any]:
         """Stage a verified PairDrop object into the draft directory."""
-        source_path = Path(str(descriptor.get("object_path") or ""))
-        expected_sha = str(descriptor.get("sha256") or "").lower()
-        expected_size = int(descriptor.get("byte_size") or 0)
-        file_id = str(descriptor.get("file_id") or "")
+        item = descriptor.get("item") if isinstance(descriptor.get("item"), dict) else descriptor
+        raw_source = descriptor.get("object_path") or descriptor.get("path") or ""
+        source_path = Path(str(raw_source)) if str(raw_source) else Path("")
+        expected_sha = str(descriptor.get("sha256") or item.get("sha256") or "").lower()
+        expected_size = int(descriptor.get("byte_size") or item.get("byte_size") or 0)
+        file_id = str(descriptor.get("file_id") or item.get("id") or "")
         if not self._file_id_re.fullmatch(file_id):
             raise OutboxStoreError("bad_pairdrop_file_id")
         if not self._sha256_re.fullmatch(expected_sha) or expected_size <= 0:
@@ -484,6 +489,7 @@ class OutboxStore:
         *,
         payload: dict[str, Any],
         resolve_pairdrop_descriptor: Callable[[str], dict[str, Any]] | None = None,
+        resolve_vault_pairdrop_descriptor: Callable[[str], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise OutboxStoreError("bad_payload")
@@ -514,6 +520,53 @@ class OutboxStore:
         raw_links = payload.get("links") or []
         if not isinstance(raw_links, list) or len(raw_links) > self.max_links:
             raise OutboxStoreError("bad_links")
+
+        raw_session_sources = payload.get("session_sources") or []
+        if not isinstance(raw_session_sources, list) or len(raw_session_sources) > self.max_session_sources:
+            raise OutboxStoreError("bad_session_sources")
+
+        raw_repo_sources = payload.get("repo_sources") or []
+        if not isinstance(raw_repo_sources, list) or len(raw_repo_sources) > self.max_repo_sources:
+            raise OutboxStoreError("bad_repo_sources")
+
+        raw_studio_items = payload.get("studio_items") or []
+        if not isinstance(raw_studio_items, list) or len(raw_studio_items) > self.max_studio_items:
+            raise OutboxStoreError("bad_studio_items")
+
+        overview_summary = self.validate_text(
+            payload.get("overview_summary"),
+            field="overview_summary",
+            max_bytes=32_000,
+        ).strip() or None
+
+        raw_suggested = payload.get("suggested_prompts") or []
+        if not isinstance(raw_suggested, list) or len(raw_suggested) > 12:
+            raise OutboxStoreError("bad_suggested_prompts")
+        suggested_prompts = [
+            self.validate_text(item, field="suggested_prompt", max_bytes=1024).strip()
+            for item in raw_suggested
+            if isinstance(item, str) and item.strip()
+        ]
+
+        raw_source_summaries = payload.get("source_summaries") or {}
+        if not isinstance(raw_source_summaries, dict) or len(raw_source_summaries) > 128:
+            raise OutboxStoreError("bad_source_summaries")
+        source_summaries: dict[str, str] = {}
+        for key, val in raw_source_summaries.items():
+            if isinstance(key, str) and isinstance(val, str) and key.strip() and val.strip():
+                source_summaries[key.strip()[:128]] = self.validate_text(
+                    val,
+                    field="source_summary",
+                    max_bytes=2048,
+                ).strip()
+
+        notes_included = payload.get("notes_included")
+        if notes_included is None:
+            notes_included_bool = True
+        elif isinstance(notes_included, bool):
+            notes_included_bool = notes_included
+        else:
+            raise OutboxStoreError("bad_notes_included")
 
         raw_ships = payload.get("ship_records") or []
         if not isinstance(raw_ships, list) or len(raw_ships) > self.max_ship_records:
@@ -594,6 +647,7 @@ class OutboxStore:
                     "cleanup_provider": cleanup_provider,
                     "cleanup_model": cleanup_model,
                     "cleaned_at": cleaned_at,
+                    "is_included": bool(entry.get("is_included", True)),
                 })
 
             stored_attachments: list[dict[str, Any]] = []
@@ -627,6 +681,15 @@ class OutboxStore:
                         if not self._file_id_re.fullmatch(pd_id):
                             raise OutboxStoreError("bad_pairdrop_file_id")
                         staged_info = {"pairdrop_file_id": pd_id}
+                        vault_resolver = resolve_vault_pairdrop_descriptor or resolve_pairdrop_descriptor
+                        if vault_resolver is not None:
+                            try:
+                                descriptor = vault_resolver(pd_id)
+                                safe_name = self.sanitize_filename(display_name, fallback=f"{att_id}.bin")
+                                dest = attachments_dir / f"{att_id}_{safe_name}"
+                                staged_info = self._stage_verified_pairdrop_object(descriptor, dest)
+                            except Exception:
+                                staged_info = {"pairdrop_file_id": pd_id}
                 stored_attachments.append({
                     "id": att_id,
                     "kind": kind,
@@ -635,6 +698,7 @@ class OutboxStore:
                     "byte_size": int(entry["byte_size"]) if isinstance(entry.get("byte_size"), int) and entry["byte_size"] >= 0 else None,
                     "pairdrop_file_id": pairdrop_file_id.strip() if isinstance(pairdrop_file_id, str) and pairdrop_file_id.strip() else None,
                     "staged": staged_info,
+                    "is_included": bool(entry.get("is_included", True)),
                 })
 
             stored_links: list[dict[str, Any]] = []
@@ -660,6 +724,108 @@ class OutboxStore:
                     "url": url_str,
                     "title": link_title,
                     "added_at": entry.get("added_at") if isinstance(entry.get("added_at"), str) else now,
+                    "is_included": bool(entry.get("is_included", True)),
+                })
+
+            stored_session_sources: list[dict[str, Any]] = []
+            for entry in raw_session_sources:
+                if not isinstance(entry, dict):
+                    raise OutboxStoreError("bad_session_source")
+                src_id = self.validate_id(entry.get("id"), field="session_source_id")
+                sess_id = self.validate_text(
+                    entry.get("session_id"),
+                    field="session_id",
+                    max_bytes=256,
+                    allow_none=False,
+                ).strip()
+                if not sess_id:
+                    raise OutboxStoreError("bad_session_id")
+                prov_id = self.validate_optional_provider(entry.get("provider_id")) or "unknown"
+                sess_title = self.validate_text(
+                    entry.get("title") or sess_id,
+                    field="session_source_title",
+                    max_bytes=512,
+                ).strip() or sess_id
+                proj_path = self.validate_text(
+                    entry.get("project_path"),
+                    field="session_project_path",
+                    max_bytes=2048,
+                ).strip() or None
+                excerpt = self.validate_text(
+                    entry.get("summary_excerpt"),
+                    field="session_summary_excerpt",
+                    max_bytes=64_000,
+                ).strip() or None
+                stored_session_sources.append({
+                    "id": src_id,
+                    "session_id": sess_id,
+                    "provider_id": prov_id,
+                    "title": sess_title,
+                    "project_path": proj_path,
+                    "summary_excerpt": excerpt,
+                    "added_at": entry.get("added_at") if isinstance(entry.get("added_at"), str) else now,
+                    "is_included": bool(entry.get("is_included", True)),
+                })
+
+            stored_repo_sources: list[dict[str, Any]] = []
+            for entry in raw_repo_sources:
+                if not isinstance(entry, dict):
+                    raise OutboxStoreError("bad_repo_source")
+                src_id = self.validate_id(entry.get("id"), field="repo_source_id")
+                repo_path = self.validate_text(
+                    entry.get("path"),
+                    field="repo_source_path",
+                    max_bytes=2048,
+                    allow_none=False,
+                ).strip()
+                if not repo_path:
+                    raise OutboxStoreError("bad_repo_source_path")
+                disp_name = self.validate_text(
+                    entry.get("display_name") or Path(repo_path).name or repo_path,
+                    field="repo_source_display_name",
+                    max_bytes=512,
+                ).strip() or repo_path
+                stored_repo_sources.append({
+                    "id": src_id,
+                    "path": repo_path,
+                    "is_directory": bool(entry.get("is_directory", True)),
+                    "display_name": disp_name,
+                    "added_at": entry.get("added_at") if isinstance(entry.get("added_at"), str) else now,
+                    "is_included": bool(entry.get("is_included", True)),
+                })
+
+            stored_studio_items: list[dict[str, Any]] = []
+            for entry in raw_studio_items:
+                if not isinstance(entry, dict):
+                    raise OutboxStoreError("bad_studio_item")
+                item_id = self.validate_id(entry.get("id"), field="studio_item_id")
+                kind = str(entry.get("kind") or "saved_note").strip().lower()[:64]
+                item_title = self.validate_text(
+                    entry.get("title") or "Studio Output",
+                    field="studio_item_title",
+                    max_bytes=512,
+                ).strip() or "Studio Output"
+                content = self.validate_text(
+                    entry.get("content"),
+                    field="studio_item_content",
+                    max_bytes=self.brief_max_bytes,
+                )
+                src_count = entry.get("source_count_used")
+                dur_val = entry.get("audio_duration_seconds")
+                pd_id = entry.get("pairdrop_file_id")
+                stored_studio_items.append({
+                    "id": item_id,
+                    "kind": kind,
+                    "title": item_title,
+                    "content": content,
+                    "created_at": entry.get("created_at") if isinstance(entry.get("created_at"), str) else now,
+                    "updated_at": entry.get("updated_at") if isinstance(entry.get("updated_at"), str) else now,
+                    "provider": self.validate_optional_provider(entry.get("provider")),
+                    "model": self.validate_optional_model(entry.get("model")),
+                    "source_count_used": int(src_count) if isinstance(src_count, int) and src_count >= 0 else None,
+                    "pairdrop_file_id": pd_id.strip() if isinstance(pd_id, str) and self._file_id_re.fullmatch(pd_id.strip()) else None,
+                    "audio_duration_seconds": float(dur_val) if isinstance(dur_val, (int, float)) and 0 <= dur_val <= 86400 else None,
+                    "tts_engine": str(entry.get("tts_engine") or "").strip()[:64] or None,
                 })
 
             stored_ships: list[dict[str, Any]] = []
@@ -679,6 +845,9 @@ class OutboxStore:
                 self._atomic_write_bytes(draft_dir / "notes.md", notes.encode("utf-8"))
             if brief:
                 self._atomic_write_bytes(draft_dir / "brief.md", brief.encode("utf-8"))
+            if stored_studio_items:
+                studio_md = self._render_studio_markdown(draft_id, stored_studio_items)
+                self._atomic_write_bytes(draft_dir / "studio.md", studio_md.encode("utf-8"))
 
             manifest = {
                 "schema_version": self.schema_version,
@@ -692,10 +861,17 @@ class OutboxStore:
                 "target_provider_id": target_provider,
                 "target_model": target_model,
                 "notes_text": notes,
+                "notes_included": notes_included_bool,
                 "brief_text": brief,
+                "overview_summary": overview_summary or existing_manifest.get("overview_summary"),
+                "suggested_prompts": suggested_prompts if suggested_prompts else (existing_manifest.get("suggested_prompts") or []),
+                "source_summaries": source_summaries if source_summaries else (existing_manifest.get("source_summaries") or {}),
                 "voice_notes": stored_voice_notes,
                 "attachments": stored_attachments,
                 "links": stored_links,
+                "session_sources": stored_session_sources,
+                "repo_sources": stored_repo_sources,
+                "studio_items": stored_studio_items,
                 "ship_records": stored_ships,
                 "library_path": f"{self.display_root}/{draft_id}",
             }
@@ -885,6 +1061,76 @@ class OutboxStore:
             "distilled_at": now,
             "library_path": f"{self.display_root}/{validated}",
         }
+
+    def record_notebook_overview(
+        self,
+        *,
+        draft_id: str,
+        title: str,
+        overview_summary: str,
+        suggested_prompts: list[str],
+        source_summaries: dict[str, str],
+        provider: str,
+        model: str | None,
+    ) -> dict[str, Any]:
+        validated = self.validate_id(draft_id, field="draft_id")
+        clean_title = self.validate_text(title, field="title", max_bytes=self.title_max_bytes).strip()
+        clean_summary = self.validate_text(
+            overview_summary,
+            field="overview_summary",
+            max_bytes=32_000,
+        ).strip()
+        now = self._now()
+        with self._draft_lock(validated):
+            draft_dir = self._ensure_safe_dir(self.root / validated)
+            manifest = self._read_draft_json_unlocked(draft_dir)
+            if not manifest:
+                manifest = {
+                    "schema_version": self.schema_version,
+                    "draft_id": validated,
+                    "title": "",
+                    "status": "draft",
+                    "created_at": now,
+                    "updated_at": now,
+                    "voice_notes": [],
+                    "attachments": [],
+                    "links": [],
+                    "ship_records": [],
+                    "library_path": f"{self.display_root}/{validated}",
+                }
+            if clean_title and not str(manifest.get("title") or "").strip():
+                manifest["title"] = clean_title
+            manifest["overview_summary"] = clean_summary
+            manifest["suggested_prompts"] = suggested_prompts[:6]
+            merged_summaries = dict(manifest.get("source_summaries") or {})
+            merged_summaries.update(source_summaries)
+            manifest["source_summaries"] = merged_summaries
+            manifest["overview_generated_by"] = {"provider": provider, "model": model, "at": now}
+            manifest["updated_at"] = now
+            self._atomic_write_json(draft_dir / "draft.json", manifest)
+        return {
+            "draft_id": validated,
+            "title": clean_title,
+            "overview_summary": clean_summary,
+            "suggested_prompts": suggested_prompts[:6],
+            "source_summaries": source_summaries,
+            "provider": provider,
+            "model": model,
+            "distilled_at": now,
+            "library_path": f"{self.display_root}/{validated}",
+        }
+
+    @staticmethod
+    def _render_studio_markdown(draft_id: str, items: list[dict[str, Any]]) -> str:
+        lines: list[str] = [f"# Compose Studio ({draft_id})", ""]
+        for item in items:
+            title = str(item.get("title") or "Output").strip()
+            kind = str(item.get("kind") or "").strip()
+            updated = str(item.get("updated_at") or "").strip()
+            lines.append(f"## {title} [{kind}] ({updated})")
+            lines.append(str(item.get("content") or "").strip())
+            lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
 
     @staticmethod
     def _render_think_markdown(draft_id: str, entries: list[dict[str, Any]]) -> str:

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 from pathlib import Path
@@ -99,6 +100,7 @@ class TurnStateAlertPublisher:
         self._last_attempts: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._dir_cache: tuple[tuple[int, int], list[Path]] | None = None
         self._file_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+        self._last_prune_at: float = 0.0
         self._primed = not prime_existing
 
     def start(self) -> None:
@@ -163,39 +165,53 @@ class TurnStateAlertPublisher:
     def _recent_turn_states(self) -> list[dict[str, Any]]:
         now = float(self.now_fn())
         states: list[dict[str, Any]] = []
+        should_prune = (now - self._last_prune_at) >= 600.0
+        prune_cutoff = min(now, time.time()) - max(
+            7 * 86400.0,
+            float(self.max_state_age_seconds) * 4.0,
+        )
+        recent_cutoff = now - float(self.max_state_age_seconds)
+        if should_prune:
+            self._last_prune_at = now
         try:
-            dir_stat = os.stat(self.turn_state_dir)
-            dir_sig = (int(dir_stat.st_mtime_ns), int(dir_stat.st_ino))
-            if self._dir_cache is not None and self._dir_cache[0] == dir_sig:
-                candidate_paths = self._dir_cache[1]
-            else:
-                with os.scandir(self.turn_state_dir) as entries:
-                    candidate_paths = [
-                        Path(entry.path)
-                        for entry in entries
-                        if entry.name.endswith(".json") and not entry.name.startswith(".")
-                    ]
-                self._dir_cache = (dir_sig, candidate_paths)
-                live_keys = {str(p) for p in candidate_paths}
+            stat_items: list[tuple[float, tuple[int, int], str]] = []
+            live_keys: set[str] = set()
+            with os.scandir(self.turn_state_dir) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not name.endswith(".json") or name.startswith("."):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    mtime = st.st_mtime
+                    if should_prune and mtime < prune_cutoff:
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+                        self._file_cache.pop(entry.path, None)
+                        continue
+                    if mtime < recent_cutoff:
+                        continue
+                    live_keys.add(entry.path)
+                    stat_items.append(
+                        (mtime, (int(st.st_mtime_ns), int(st.st_size)), entry.path)
+                    )
+            if len(self._file_cache) > len(live_keys) + 64:
                 for cached_key in list(self._file_cache):
                     if cached_key not in live_keys:
                         self._file_cache.pop(cached_key, None)
-            stat_items: list[tuple[float, tuple[int, int], Path]] = []
-            for path in candidate_paths:
-                try:
-                    st = path.stat()
-                except OSError:
-                    self._file_cache.pop(str(path), None)
-                    continue
-                stat_items.append((st.st_mtime, (int(st.st_mtime_ns), int(st.st_size)), path))
             stat_items.sort(key=lambda item: item[0], reverse=True)
         except OSError:
             self._dir_cache = None
             return []
-        for mtime, file_sig, path in stat_items[:300]:
-            if now - mtime > self.max_state_age_seconds:
-                continue
-            cache_key = str(path)
+        for _mtime, file_sig, raw_path in stat_items[:300]:
+            cache_key = raw_path
+            path = Path(raw_path)
             cached = self._file_cache.get(cache_key)
             if cached is not None and cached[0] == file_sig:
                 payload: Any = cached[1]

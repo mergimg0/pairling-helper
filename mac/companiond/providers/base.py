@@ -458,37 +458,61 @@ def cli_version(
             if cached_signature == signature and expires_at > now:
                 return value
             _CLI_VERSION_CACHE.pop(cache_key, None)
+        inflight_entry = _CLI_VERSION_INFLIGHT_LOCKS.get(cache_key)
+        if inflight_entry is None:
+            inflight_entry = [threading.Lock(), 0]
+            _CLI_VERSION_INFLIGHT_LOCKS[cache_key] = inflight_entry
+        inflight_entry[1] += 1
     try:
-        proc = subprocess.run(
-            [str(path), *command_args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            stdin=subprocess.DEVNULL,
-            env=managed_child_environment(),
-        )
-    except Exception:
-        value = None
-    else:
-        value = (
-            (proc.stdout or proc.stderr or "").strip()[:160] or None
-            if proc.returncode == 0
-            else None
-        )
-    with _CLI_VERSION_CACHE_LOCK:
-        if len(_CLI_VERSION_CACHE) >= _CLI_VERSION_CACHE_MAX_ENTRIES:
-            _CLI_VERSION_CACHE.pop(next(iter(_CLI_VERSION_CACHE)), None)
-        _CLI_VERSION_CACHE[cache_key] = (
-            signature,
-            now + _CLI_VERSION_CACHE_TTL_SECONDS,
-            value,
-        )
-    return value
+        with inflight_entry[0]:
+            now = time.monotonic()
+            with _CLI_VERSION_CACHE_LOCK:
+                cached = _CLI_VERSION_CACHE.get(cache_key)
+                if cached is not None:
+                    cached_signature, expires_at, value = cached
+                    if cached_signature == signature and expires_at > now:
+                        return value
+            try:
+                proc = subprocess.run(
+                    [str(path), *command_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    stdin=subprocess.DEVNULL,
+                    env=managed_child_environment(),
+                )
+            except Exception:
+                value = None
+            else:
+                value = (
+                    (proc.stdout or proc.stderr or "").strip()[:160] or None
+                    if proc.returncode == 0
+                    else None
+                )
+            with _CLI_VERSION_CACHE_LOCK:
+                if len(_CLI_VERSION_CACHE) >= _CLI_VERSION_CACHE_MAX_ENTRIES:
+                    _CLI_VERSION_CACHE.pop(next(iter(_CLI_VERSION_CACHE)), None)
+                _CLI_VERSION_CACHE[cache_key] = (
+                    signature,
+                    time.monotonic() + _CLI_VERSION_CACHE_TTL_SECONDS,
+                    value,
+                )
+            return value
+    finally:
+        with _CLI_VERSION_CACHE_LOCK:
+            if _CLI_VERSION_INFLIGHT_LOCKS.get(cache_key) is inflight_entry:
+                inflight_entry[1] -= 1
+                if inflight_entry[1] <= 0:
+                    _CLI_VERSION_INFLIGHT_LOCKS.pop(cache_key, None)
+
+
+_CLI_VERSION_INFLIGHT_LOCKS: dict[tuple, list] = {}
 
 
 def _clear_cli_version_cache_for_tests() -> None:
     with _CLI_VERSION_CACHE_LOCK:
         _CLI_VERSION_CACHE.clear()
+        _CLI_VERSION_INFLIGHT_LOCKS.clear()
         _COMMAND_LINE_COUNT_CACHE.clear()
         _PINNED_EXECUTABLE_CACHE.clear()
         callbacks = list(_EXTRA_CACHE_CLEAR_CALLBACKS)

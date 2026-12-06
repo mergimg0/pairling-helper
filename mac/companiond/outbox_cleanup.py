@@ -58,18 +58,32 @@ class OutboxCleanupError(Exception):
         return self.message
 
 
+def _entry_attr(entry: Any, key: str, default: Any = None) -> Any:
+    if entry is None:
+        return default
+    if isinstance(entry, dict):
+        return entry.get(key, default)
+    return getattr(entry, key, default)
+
+
 def _resolve_provider_binary(provider_id: str) -> Path | None:
     entry = registry_data.entry_or_none(provider_id)
     if entry is None:
         return None
-    binary_name = str(entry.get("binary_name") or provider_id)
-    candidates = [str(c) for c in (entry.get("binary_candidates") or [])]
-    env_override = entry.get("env_override")
-    return resolve_executable(
+    binary_name = str(_entry_attr(entry, "binary_name") or provider_id)
+    raw_candidates = _entry_attr(entry, "binary_candidates") or ()
+    candidates = [str(c) for c in raw_candidates]
+    env_override = _entry_attr(entry, "env_override")
+    resolved = resolve_executable(
         binary_name,
-        candidates=candidates,
+        candidates,
         env_var=str(env_override) if isinstance(env_override, str) and env_override else None,
     )
+    if resolved is None:
+        return None
+    if isinstance(resolved, Path):
+        return resolved
+    return getattr(resolved, "path", None)
 
 
 def list_cleanup_providers(
@@ -108,8 +122,8 @@ def list_cleanup_providers(
         else:
             if resolver(pid) is None:
                 continue
-            entry = registry_data.entry_or_none(pid) or {}
-            display_name = str(entry.get("display_name") or pid.title())
+            entry = registry_data.entry_or_none(pid)
+            display_name = str(_entry_attr(entry, "display_name") or pid.title())
             default_model = None
             models = []
 
@@ -238,42 +252,39 @@ def build_cleanup_command(
         ]
         if model:
             cmd.extend(["--model", model])
-        cmd.append(user_payload)
+        cmd.extend(["--", user_payload])
         return cmd, None
 
     if provider_id == "antigravity":
         cmd = [
             str(cli_path),
-            "-p",
             "--output-format",
             "text",
             "--disable-slash-commands",
         ]
         if model:
             cmd.extend(["--model", model])
-        cmd.append(combined_prompt)
+        cmd.append(f"-p={combined_prompt}")
         return cmd, None
 
     if provider_id == "gemini_cli":
         cmd = [
             str(cli_path),
-            "-p",
-            combined_prompt,
             "--approval-mode",
             "plan",
         ]
         if model:
             cmd.extend(["--model", model])
+        cmd.append(f"-p={combined_prompt}")
         return cmd, None
 
     if provider_id == "copilot":
         cmd = [
             str(cli_path),
-            "-p",
-            combined_prompt,
         ]
         if model:
             cmd.extend(["--model", model])
+        cmd.append(f"-p={combined_prompt}")
         return cmd, None
 
     raise OutboxCleanupError(

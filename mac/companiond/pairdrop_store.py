@@ -158,6 +158,7 @@ PAIRLING_PAIRDROP_FREE_SPACE_RESERVE_BYTES = _bounded_environment_bytes(
     0,
     MAX_FREE_SPACE_RESERVE_BYTES,
 )
+_THUMBNAIL_SUBPROCESS_SEMAPHORE = threading.BoundedSemaphore(3)
 
 
 def _now_iso() -> str:
@@ -799,9 +800,16 @@ class PairDropStore:
 
     def close_thread_connection(self) -> None:
         cached: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        finalizer = getattr(self._local, "finalizer", None)
         self._local.conn = None
         self._local.conn_key = None
+        self._local.finalizer = None
         self._local.in_use = False
+        if finalizer is not None:
+            try:
+                finalizer.detach()
+            except Exception:
+                pass
         if cached is not None:
             with self._connections_lock:
                 self._open_connections.discard(cached)
@@ -842,15 +850,12 @@ class PairDropStore:
             conn = cached
         else:
             if cached is not None:
-                self._local.conn = None
-                self._local.conn_key = None
-                with self._connections_lock:
-                    self._open_connections.discard(cached)
-                _safe_close_pairdrop_conn(cached)
+                self.close_thread_connection()
             conn, ino = self._open_raw_connection()
-            weakref.finalize(self, _safe_close_pairdrop_conn, conn)
+            finalizer = weakref.finalize(self, _safe_close_pairdrop_conn, conn)
             self._local.conn = conn
             self._local.conn_key = (resolved_path, ino)
+            self._local.finalizer = finalizer
             with self._connections_lock:
                 self._open_connections.add(conn)
 
@@ -2522,6 +2527,7 @@ class PairDropStore:
             raise PairDropStoreError("completion_file_conflict")
         relpath = object_path.relative_to(self.root)
         self._fsync_published_object(str(relpath), byte_size)
+        self._record_verified_object_path(object_path, digest)
         now = _now_iso()
         with self._connect() as conn:
             self._ensure_schema(conn)
@@ -3175,61 +3181,55 @@ class PairDropStore:
         except FileNotFoundError:
             pass
 
-        # Verify object exists and is a safe regular file before thumbnailing.
-        fd = self._open_committed_object_fd(item)
-        os.close(fd)
-        object_path = self.root / str(item.get("storage_relpath") or "")
-        if not object_path.is_file() or object_path.is_symlink():
-            raise PairDropStoreError("missing_object")
+        thumb_key = (file_id, clamped_px)
+        inflight_guard = getattr(self, "_thumb_inflight_guard", None)
+        if inflight_guard is None:
+            with self._db_lock:
+                inflight_guard = getattr(self, "_thumb_inflight_guard", None)
+                if inflight_guard is None:
+                    inflight_guard = threading.Lock()
+                    self._thumb_inflight_guard = inflight_guard
+                    self._thumb_inflight_locks: dict[tuple[str, int], list] = {}
+        with inflight_guard:
+            inflight_entry = self._thumb_inflight_locks.get(thumb_key)
+            if inflight_entry is None:
+                inflight_entry = [threading.Lock(), 0]
+                self._thumb_inflight_locks[thumb_key] = inflight_entry
+            inflight_entry[1] += 1
 
-        tmp_out = shard_dir / f".{file_id}_{clamped_px}_{secrets.token_hex(6)}.jpg"
-        generated = False
         try:
-            if is_image and Path("/usr/bin/sips").is_file():
-                proc = subprocess.run(
-                    [
-                        "/usr/bin/sips",
-                        "-s", "format", "jpeg",
-                        "-s", "formatOptions", "78",
-                        "-Z", str(clamped_px),
-                        str(object_path),
-                        "--out", str(tmp_out),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5.0,
-                    check=False,
-                )
-                generated = proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0
-            if not generated and Path("/usr/bin/qlmanage").is_file():
-                with tempfile.TemporaryDirectory(prefix="pairdrop-thumb-", dir=str(shard_dir)) as ql_dir:
-                    # qlmanage detects type from extension; create a temp symlink/clone with real extension.
-                    safe_ext = re.sub(r"[^a-z0-9.]", "", ext) or ".bin"
-                    src_alias = Path(ql_dir) / f"src{safe_ext}"
-                    if not _try_apfs_clonefile(object_path, src_alias):
-                        os.symlink(object_path, src_alias)
-                    proc = subprocess.run(
-                        [
-                            "/usr/bin/qlmanage",
-                            "-t",
-                            "-s", str(clamped_px),
-                            "-o", ql_dir,
-                            str(src_alias),
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=6.0,
-                        check=False,
-                    )
-                    ql_png = Path(ql_dir) / f"src{safe_ext}.png"
-                    if proc.returncode == 0 and ql_png.is_file() and ql_png.stat().st_size > 0:
-                        if Path("/usr/bin/sips").is_file():
-                            conv = subprocess.run(
+            with inflight_entry[0]:
+                try:
+                    st = cache_path.lstat()
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        return {
+                            "path": cache_path,
+                            "content_type": "image/jpeg",
+                            "byte_size": int(st.st_size),
+                            "etag": etag,
+                        }
+                except FileNotFoundError:
+                    pass
+
+                # Verify object exists and is a safe regular file before thumbnailing.
+                fd = self._open_committed_object_fd(item)
+                os.close(fd)
+                object_path = self.root / str(item.get("storage_relpath") or "")
+                if not object_path.is_file() or object_path.is_symlink():
+                    raise PairDropStoreError("missing_object")
+
+                tmp_out = shard_dir / f".{file_id}_{clamped_px}_{secrets.token_hex(6)}.jpg"
+                generated = False
+                try:
+                    with _THUMBNAIL_SUBPROCESS_SEMAPHORE:
+                        if is_image and Path("/usr/bin/sips").is_file():
+                            proc = subprocess.run(
                                 [
                                     "/usr/bin/sips",
                                     "-s", "format", "jpeg",
                                     "-s", "formatOptions", "78",
-                                    str(ql_png),
+                                    "-Z", str(clamped_px),
+                                    str(object_path),
                                     "--out", str(tmp_out),
                                 ],
                                 stdout=subprocess.DEVNULL,
@@ -3237,28 +3237,71 @@ class PairDropStore:
                                 timeout=5.0,
                                 check=False,
                             )
-                            generated = conv.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0
-                        if not generated:
-                            os.replace(ql_png, tmp_out)
-                            generated = True
-            if not generated:
-                raise PairDropStoreError("thumbnail_unavailable")
-            os.chmod(tmp_out, 0o600)
-            os.replace(tmp_out, cache_path)
-            st = cache_path.stat()
-            return {
-                "path": cache_path,
-                "content_type": "image/jpeg",
-                "byte_size": int(st.st_size),
-                "etag": etag,
-            }
-        except subprocess.TimeoutExpired as exc:
-            raise PairDropStoreError("thumbnail_unavailable") from exc
+                            generated = proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0
+                        if not generated and Path("/usr/bin/qlmanage").is_file():
+                            with tempfile.TemporaryDirectory(prefix="pairdrop-thumb-", dir=str(shard_dir)) as ql_dir:
+                                # qlmanage detects type from extension; create a temp symlink/clone with real extension.
+                                safe_ext = re.sub(r"[^a-z0-9.]", "", ext) or ".bin"
+                                src_alias = Path(ql_dir) / f"src{safe_ext}"
+                                if not _try_apfs_clonefile(object_path, src_alias):
+                                    os.symlink(object_path, src_alias)
+                                proc = subprocess.run(
+                                    [
+                                        "/usr/bin/qlmanage",
+                                        "-t",
+                                        "-s", str(clamped_px),
+                                        "-o", ql_dir,
+                                        str(src_alias),
+                                    ],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    timeout=6.0,
+                                    check=False,
+                                )
+                                ql_png = Path(ql_dir) / f"src{safe_ext}.png"
+                                if proc.returncode == 0 and ql_png.is_file() and ql_png.stat().st_size > 0:
+                                    if Path("/usr/bin/sips").is_file():
+                                        conv = subprocess.run(
+                                            [
+                                                "/usr/bin/sips",
+                                                "-s", "format", "jpeg",
+                                                "-s", "formatOptions", "78",
+                                                str(ql_png),
+                                                "--out", str(tmp_out),
+                                            ],
+                                            stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL,
+                                            timeout=5.0,
+                                            check=False,
+                                        )
+                                        generated = conv.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0
+                                    if not generated:
+                                        os.replace(ql_png, tmp_out)
+                                        generated = True
+                    if not generated:
+                        raise PairDropStoreError("thumbnail_unavailable")
+                    os.chmod(tmp_out, 0o600)
+                    os.replace(tmp_out, cache_path)
+                    st = cache_path.stat()
+                    return {
+                        "path": cache_path,
+                        "content_type": "image/jpeg",
+                        "byte_size": int(st.st_size),
+                        "etag": etag,
+                    }
+                except subprocess.TimeoutExpired as exc:
+                    raise PairDropStoreError("thumbnail_unavailable") from exc
+                finally:
+                    try:
+                        tmp_out.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         finally:
-            try:
-                tmp_out.unlink(missing_ok=True)
-            except OSError:
-                pass
+            with inflight_guard:
+                if self._thumb_inflight_locks.get(thumb_key) is inflight_entry:
+                    inflight_entry[1] -= 1
+                    if inflight_entry[1] <= 0:
+                        self._thumb_inflight_locks.pop(thumb_key, None)
 
     def import_local_file(
         self,
@@ -3443,6 +3486,7 @@ class PairDropStore:
                 if reused_file_id is not None:
                     partial_path.unlink(missing_ok=True)
                     return {"ok": True, "file": self.get_file(reused_file_id), "idempotent": True}
+                self._record_verified_object_path(self.root / relpath, digest)
                 self._notify_event_listeners()
                 item = self.get_file(file_id)
                 self._audit("file.created", {
@@ -4006,6 +4050,26 @@ class PairDropStore:
             raise
 
 
+    def _record_verified_object_path(self, object_path: Path, digest: str) -> None:
+        try:
+            st = object_path.lstat()
+        except OSError:
+            return
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 64 * 1024:
+            return
+        cache_key = (
+            int(st.st_dev),
+            int(st.st_ino),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+            int(st.st_ctime_ns),
+        )
+        with self._verified_digest_lock:
+            self._verified_digests.pop(cache_key, None)
+            if len(self._verified_digests) >= 4096:
+                self._verified_digests.pop(next(iter(self._verified_digests)), None)
+            self._verified_digests[cache_key] = digest
+
     def _verified_fd_matches_sha256(
         self,
         fd: int,
@@ -4024,8 +4088,10 @@ class PairDropStore:
         if before.st_size > 64 * 1024:
             with self._verified_digest_lock:
                 cached = self._verified_digests.get(cache_key)
-            if cached == expected_sha256:
-                return
+                if cached == expected_sha256:
+                    self._verified_digests.pop(cache_key, None)
+                    self._verified_digests[cache_key] = cached
+                    return
         hasher = hashlib.sha256()
         while True:
             chunk = os.read(fd, 1024 * 1024)
@@ -4050,7 +4116,8 @@ class PairDropStore:
             raise PairDropStoreError("sha256_mismatch")
         if before.st_size > 64 * 1024:
             with self._verified_digest_lock:
-                if len(self._verified_digests) >= 256:
+                self._verified_digests.pop(cache_key, None)
+                if len(self._verified_digests) >= 4096:
                     self._verified_digests.pop(next(iter(self._verified_digests)), None)
                 self._verified_digests[cache_key] = digest
 

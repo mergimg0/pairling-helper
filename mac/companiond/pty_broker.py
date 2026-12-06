@@ -751,6 +751,7 @@ def _pending_input(rows: list[str]) -> dict | None:
 
 class VTScreen:
     SCROLLBACK_MEMORY_ROWS = 5000
+    SCROLLBACK_DISK_BACKED_MEMORY_ROWS = 1000
     MAX_CSI_CHARS = 256
     MAX_OSC_CHARS = 8192
     MAX_TITLE_CHARS = TERMINAL_TITLE_MAX_CHARS
@@ -795,7 +796,12 @@ class VTScreen:
         # real scrollback, retained bounded so the phone can page history.
         # Alt-screen output and scroll-region tricks never land here — a real
         # emulator's semantics.
-        self._scrollback: deque = deque(maxlen=self.SCROLLBACK_MEMORY_ROWS)
+        mem_rows = (
+            self.SCROLLBACK_DISK_BACKED_MEMORY_ROWS
+            if scrollback_path is not None
+            else self.SCROLLBACK_MEMORY_ROWS
+        )
+        self._scrollback: deque = deque(maxlen=mem_rows)
         self._scrollback_count = 0
         self._scrollback_path = Path(scrollback_path) if scrollback_path is not None else None
         self._scrollback_budget_bytes = max(
@@ -807,6 +813,7 @@ class VTScreen:
             min(SCROLLBACK_SPARSE_INDEX_BYTES, self._scrollback_budget_bytes // 4),
         )
         self._scrollback_disk_start = 0
+        self._scrollback_file_size = 0
         self._scrollback_sparse_offsets: list[tuple[int, int]] = []
         self._scrollback_fd: int | None = None
         self._scrollback_disk_complete = False
@@ -1390,7 +1397,7 @@ class VTScreen:
                 ensure_ascii=False,
                 separators=(",", ":"),
             ).encode("utf-8") + b"\n"
-            offset = os.lseek(self._scrollback_fd, 0, os.SEEK_END)
+            offset = self._scrollback_file_size
             if (
                 not self._scrollback_sparse_offsets
                 or offset - self._scrollback_sparse_offsets[-1][1]
@@ -1403,8 +1410,9 @@ class VTScreen:
                 if count <= 0:
                     raise OSError("scrollback write made no progress")
                 written += count
-            if offset + written > self._scrollback_budget_bytes:
-                self._compact_scrollback_spool(offset + written)
+            self._scrollback_file_size = offset + written
+            if self._scrollback_file_size > self._scrollback_budget_bytes:
+                self._compact_scrollback_spool(self._scrollback_file_size)
         except OSError:
             self._scrollback_disk_complete = False
             self._scrollback_sparse_offsets.clear()
@@ -1429,7 +1437,6 @@ class VTScreen:
         if retained_index <= self._scrollback_disk_start:
             return
 
-        os.fsync(self._scrollback_fd)
         tmp = self._scrollback_path.with_name(
             self._scrollback_path.name + f".tmp.{os.getpid()}"
         )
@@ -1437,6 +1444,7 @@ class VTScreen:
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         output_fd = os.open(tmp, flags, 0o600)
+        new_size = 0
         try:
             with open(self._scrollback_path, "rb") as source, os.fdopen(output_fd, "wb") as output:
                 output_fd = -1
@@ -1446,8 +1454,8 @@ class VTScreen:
                     if not chunk:
                         break
                     output.write(chunk)
+                    new_size += len(chunk)
                 output.flush()
-                os.fsync(output.fileno())
             os.close(self._scrollback_fd)
             self._scrollback_fd = None
             tmp.replace(self._scrollback_path)
@@ -1457,7 +1465,15 @@ class VTScreen:
                 append_flags |= os.O_NOFOLLOW
             self._scrollback_fd = os.open(self._scrollback_path, append_flags)
             self._scrollback_disk_start = retained_index
-            self._rebuild_scrollback_sparse_index()
+            self._scrollback_file_size = new_size
+            shifted = [
+                (index, offset - retained_offset)
+                for index, offset in self._scrollback_sparse_offsets
+                if offset >= retained_offset
+            ]
+            if not shifted or shifted[0] != (retained_index, 0):
+                shifted.insert(0, (retained_index, 0))
+            self._scrollback_sparse_offsets = shifted
         finally:
             if output_fd >= 0:
                 os.close(output_fd)
@@ -1509,6 +1525,14 @@ class VTScreen:
         size = max(0, min(int(size or 0), total - start))
         if size == 0:
             return []
+        mem_len = len(self._scrollback)
+        mem_start = total - mem_len
+        if mem_len > 0 and start >= mem_start:
+            offset = start - mem_start
+            return [
+                list(self._scrollback[index])
+                for index in range(offset, offset + size)
+            ]
         if (
             self._scrollback_disk_complete
             and self._scrollback_path is not None
@@ -3507,14 +3531,22 @@ class PTYBrokerManager:
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(self.socket_path))
         os.chmod(self.socket_path, 0o600)
-        server.listen(8)
+        server.listen(128)
         while True:
-            conn, _ = server.accept()
+            try:
+                conn, _ = server.accept()
+            except OSError as exc:
+                if exc.errno in (errno.EINTR, errno.EAGAIN, errno.ECONNABORTED, errno.EMFILE, errno.ENFILE):
+                    time.sleep(0.05)
+                    continue
+                raise
             threading.Thread(target=self._handle_socket_client, args=(conn,), daemon=True).start()
 
     def _handle_socket_client(self, conn: socket.socket) -> None:
         try:
+            conn.settimeout(30.0)
             first = conn.recv(1, socket.MSG_PEEK)
+            conn.settimeout(None)
         except OSError:
             conn.close()
             return
@@ -3533,8 +3565,10 @@ class PTYBrokerManager:
                 return
             while True:
                 try:
+                    conn.settimeout(60.0)
                     request = _read_rpc_frame(conn)
-                except (EOFError, ConnectionResetError, BrokenPipeError):
+                    conn.settimeout(None)
+                except (EOFError, ConnectionResetError, BrokenPipeError, socket.timeout, TimeoutError):
                     return
                 except Exception as exc:
                     try:

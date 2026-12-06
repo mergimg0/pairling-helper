@@ -9,6 +9,7 @@ providers without polluting the main Sessions catalog.
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import os
 import subprocess
 from dataclasses import dataclass
@@ -62,17 +63,67 @@ IDEATION_SYSTEM_PROMPT = (
     "into coding work. "
     "Do NOT edit repository files, do NOT run destructive shell commands, and do NOT start "
     "implementing code changes unless the user explicitly moves this work into a coding session. "
+    "When referencing facts, code, sessions, or notes from Attached Notebook Sources, cite the "
+    "matching source number inline using brackets like [1] or [2]. Never invent citation numbers "
+    "outside the numbered sources. "
     "Be clear, direct, structured, and concrete."
 )
 
 DISTILL_BRIEF_SYSTEM_PROMPT = (
-    "You are distilling a Pairling Outbox Thinking Workspace into a clear, actionable Brief "
-    "that can be handed straight to a coding agent or queued in Outbox. "
-    "Synthesize the user's Materials and Think conversation into a tight Brief containing: "
+    "You are distilling a Pairling Compose Notebook into a clear, actionable Coding Brief "
+    "that can be handed straight to a coding agent on the user's Mac. "
+    "Synthesize the user's active Sources and Think conversation into a tight Brief containing: "
     "1) Goal and why it matters, 2) Concrete requirements and decisions reached, "
-    "3) Relevant files, links, or constraints from the Materials, and 4) Any remaining open questions. "
+    "3) Relevant files, sessions, links, or constraints from the Sources, and 4) Any remaining open questions. "
+    "Cite supporting sources inline with bracketed numbers like [1] or [2] matching Attached Notebook Sources. "
     "Do NOT add fluff or meta commentary. Output ONLY the clean Brief in markdown."
 )
+
+STUDIO_PLAN_SYSTEM_PROMPT = (
+    "You are synthesizing a Pairling Compose Notebook into a concrete, step-by-step Implementation Plan "
+    "grounded in the user's active Sources and Think conversation. "
+    "Structure the plan clearly in markdown with: "
+    "1) Summary of the change, 2) Key files and modules to inspect or edit, "
+    "3) Ordered implementation steps, and 4) Focused verification checks and edge cases. "
+    "Cite supporting sources inline with bracketed numbers like [1] or [2] matching Attached Notebook Sources. "
+    "Do NOT add fluff or meta commentary. Output ONLY the clean Implementation Plan in markdown."
+)
+
+STUDIO_OPEN_QUESTIONS_SYSTEM_PROMPT = (
+    "You are reviewing a Pairling Compose Notebook to surface the sharpest Open Questions and Decisions "
+    "that should be settled before coding starts. "
+    "List 3 to 6 concrete questions in markdown. For each item include: "
+    "the question, the main options with plain trade-offs, and a clear recommended default. "
+    "Cite supporting sources inline with bracketed numbers like [1] or [2] matching Attached Notebook Sources. "
+    "Do NOT add fluff or meta commentary. Output ONLY the clean Open Questions list in markdown."
+)
+
+NOTEBOOK_OVERVIEW_SYSTEM_PROMPT = (
+    "You are generating a concise Notebook Overview for a Pairling Compose Notebook from its active Sources. "
+    "Return ONLY a single valid JSON object with no markdown fences and no surrounding commentary, matching this exact schema:\n"
+    "{\n"
+    '  "title": "Short plain notebook title in 3 to 7 words",\n'
+    '  "overview_summary": "2 to 3 plain sentences summarizing what the combined sources cover and how they connect.",\n'
+    '  "suggested_prompts": ["Specific question 1?", "Specific question 2?", "Specific question 3?"],\n'
+    '  "source_summaries": {"<source_id>": "One plain sentence summarizing what this specific source contains."}\n'
+    "}\n"
+    "Use the exact source_id tokens shown in brackets in the prompt for source_summaries."
+)
+
+STUDIO_ARTIFACT_PROMPTS: dict[str, tuple[str, str]] = {
+    "brief": (
+        DISTILL_BRIEF_SYSTEM_PROMPT,
+        "Produce the clean outgoing Coding Brief ready to send to a Mac coding session.",
+    ),
+    "plan": (
+        STUDIO_PLAN_SYSTEM_PROMPT,
+        "Produce the concrete step-by-step Implementation Plan grounded in these sources.",
+    ),
+    "open_questions": (
+        STUDIO_OPEN_QUESTIONS_SYSTEM_PROMPT,
+        "Produce the prioritized Open Questions and Decisions checklist with recommended defaults.",
+    ),
+}
 
 MERGE_TWO_MODELS_SYSTEM_PROMPT = (
     "You are synthesizing two independent model perspectives from a Pairling Outbox "
@@ -83,6 +134,36 @@ MERGE_TWO_MODELS_SYSTEM_PROMPT = (
 )
 
 MAX_THINK_CONTEXT_CHARS = 180_000
+MAX_REPO_FILE_PREVIEW_BYTES = 16_384
+MAX_TOTAL_REPO_PREVIEW_CHARS = 64_000
+
+
+def _read_safe_repo_file_preview(raw_path: str, *, home_dir: Path | None = None) -> str | None:
+    """Read a bounded UTF-8 snippet of a regular non-symlink file inside the user's home or /tmp."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return None
+    candidate = Path(cleaned).expanduser()
+    try:
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        resolved = candidate.resolve(strict=True)
+        allowed_roots = [(home_dir or Path.home()).expanduser().resolve(strict=False), Path("/tmp").resolve(strict=False)]
+        if not any(resolved == root or root in resolved.parents for root in allowed_roots):
+            return None
+        with open(resolved, "rb") as fh:
+            raw = fh.read(MAX_REPO_FILE_PREVIEW_BYTES + 1)
+    except OSError:
+        return None
+    if not raw or b"\x00" in raw:
+        return None
+    truncated = len(raw) > MAX_REPO_FILE_PREVIEW_BYTES
+    text = raw[:MAX_REPO_FILE_PREVIEW_BYTES].decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    if truncated:
+        return text + "\n… [truncated]"
+    return text
 
 
 @dataclass(frozen=True)
@@ -99,15 +180,25 @@ def format_materials_context(
     materials: dict[str, Any] | None,
     *,
     draft_dir: Path | None = None,
+    home_dir: Path | None = None,
+    include_source_ids: bool = False,
+    include_citation_numbers: bool = True,
+    pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
 ) -> str:
-    """Render Draft Materials (voice notes, notes, attachments, links, project) into prompt context."""
+    """Render Draft Sources (voice notes, notes, sessions, repo paths, attachments, links, project) into prompt context."""
     if not isinstance(materials, dict):
         return ""
     sections: list[str] = []
+    cite_num = 0
+
+    def next_cite() -> str:
+        nonlocal cite_num
+        cite_num += 1
+        return f"[{cite_num}] " if include_citation_numbers else ""
 
     title = str(materials.get("title") or "").strip()
     if title:
-        sections.append(f"Draft Title: {title}")
+        sections.append(f"Notebook Title: {title}")
 
     project = str(materials.get("target_project_path") or "").strip()
     if project:
@@ -117,29 +208,96 @@ def format_materials_context(
     if isinstance(voice_notes, list):
         voice_blocks: list[str] = []
         for idx, vn in enumerate(voice_notes, start=1):
-            if not isinstance(vn, dict):
+            if not isinstance(vn, dict) or vn.get("is_included") is False:
                 continue
             text = str(vn.get("text") or vn.get("cleaned_transcript") or vn.get("raw_transcript") or "").strip()
             if text:
-                voice_blocks.append(f"Voice Note {idx}:\n{text}")
+                vn_id = str(vn.get("id") or f"vn_{idx}").strip()
+                id_tag = f" [source_id: {vn_id}]" if include_source_ids else ""
+                cite_prefix = next_cite()
+                voice_blocks.append(f"{cite_prefix}Voice Note {idx}{id_tag}:\n{text}")
         if voice_blocks:
             sections.append("### Voice Notes\n" + "\n\n".join(voice_blocks))
 
-    notes = str(materials.get("notes_text") or "").strip()
-    if notes:
-        sections.append(f"### Notes\n{notes}")
+    if materials.get("notes_included") is not False:
+        notes = str(materials.get("notes_text") or "").strip()
+        if notes:
+            notes_tag = " [source_id: notes]" if include_source_ids else ""
+            cite_prefix = next_cite()
+            sections.append(f"### {cite_prefix}Notes{notes_tag}\n{notes}")
+
+    session_sources = materials.get("session_sources") or []
+    if isinstance(session_sources, list):
+        sess_blocks: list[str] = []
+        for src in session_sources:
+            if not isinstance(src, dict) or src.get("is_included") is False:
+                continue
+            src_id = str(src.get("id") or "").strip()
+            sess_id = str(src.get("session_id") or "").strip()
+            sess_title = str(src.get("title") or sess_id or "Session").strip()
+            provider = str(src.get("provider_id") or "").strip()
+            proj = str(src.get("project_path") or "").strip()
+            excerpt = str(src.get("summary_excerpt") or "").strip()
+            cite_prefix = next_cite()
+            header = f"- {cite_prefix}[{provider}] {sess_title}" if provider else f"- {cite_prefix}{sess_title}"
+            if include_source_ids and src_id:
+                header += f" [source_id: {src_id}]"
+            if sess_id:
+                header += f" (session_id: {sess_id})"
+            if proj:
+                header += f" [project: {proj}]"
+            if excerpt:
+                sess_blocks.append(f"{header}\n{excerpt}")
+            else:
+                sess_blocks.append(header)
+        if sess_blocks:
+            sections.append("### Attached Pairling Sessions\n" + "\n\n".join(sess_blocks))
+
+    file_previews: list[str] = []
+    preview_chars = 0
+
+    repo_sources = materials.get("repo_sources") or []
+    if isinstance(repo_sources, list):
+        repo_lines: list[str] = []
+        for src in repo_sources:
+            if not isinstance(src, dict) or src.get("is_included") is False:
+                continue
+            src_id = str(src.get("id") or "").strip()
+            repo_path = str(src.get("path") or "").strip()
+            if not repo_path:
+                continue
+            is_dir = bool(src.get("is_directory", True))
+            disp = str(src.get("display_name") or Path(repo_path).name or repo_path).strip()
+            kind_label = "folder" if is_dir else "file"
+            cite_prefix = next_cite()
+            id_tag = f" [source_id: {src_id}]" if (include_source_ids and src_id) else ""
+            repo_lines.append(f"- {cite_prefix}[{kind_label}]{id_tag} {disp}: {repo_path}")
+            if not is_dir and preview_chars < MAX_TOTAL_REPO_PREVIEW_CHARS:
+                snippet = _read_safe_repo_file_preview(repo_path, home_dir=home_dir)
+                if snippet:
+                    remaining = MAX_TOTAL_REPO_PREVIEW_CHARS - preview_chars
+                    clipped = snippet[:remaining]
+                    preview_chars += len(clipped)
+                    file_previews.append(f"#### {cite_prefix}{disp}{id_tag} ({repo_path})\n```\n{clipped}\n```")
+        if repo_lines:
+            sections.append("### Attached Mac Repository Sources\n" + "\n".join(repo_lines))
 
     links = materials.get("links") or []
     if isinstance(links, list):
         link_lines: list[str] = []
-        for link in links:
-            if not isinstance(link, dict):
+        for idx, link in enumerate(links, start=1):
+            if not isinstance(link, dict) or link.get("is_included") is False:
                 continue
             url = str(link.get("url") or "").strip()
             if not url:
                 continue
+            lnk_id = str(link.get("id") or f"lnk_{idx}").strip()
+            cite_prefix = next_cite()
+            id_tag = f" [source_id: {lnk_id}]" if include_source_ids else ""
             label = str(link.get("title") or "").strip()
-            link_lines.append(f"- {label}: {url}" if label else f"- {url}")
+            link_lines.append(
+                f"- {cite_prefix}{label}{id_tag}: {url}" if label else f"- {cite_prefix}{url}{id_tag}"
+            )
         if link_lines:
             sections.append("### Links\n" + "\n".join(link_lines))
 
@@ -147,22 +305,43 @@ def format_materials_context(
     if isinstance(attachments, list):
         att_lines: list[str] = []
         for att in attachments:
-            if not isinstance(att, dict):
+            if not isinstance(att, dict) or att.get("is_included") is False:
                 continue
             name = str(att.get("display_name") or "attachment").strip()
             kind = str(att.get("kind") or "file").strip()
             att_id = str(att.get("id") or "").strip()
-            local_hint = ""
+            pd_id = str(att.get("pairdrop_file_id") or "").strip()
+            cite_prefix = next_cite()
+            id_tag = f" [source_id: {att_id}]" if (include_source_ids and att_id) else ""
+            resolved_local_path: Path | None = None
             if draft_dir is not None and att_id:
                 staged_dir = draft_dir / "attachments"
                 if staged_dir.is_dir():
                     for candidate in staged_dir.iterdir():
                         if candidate.name.startswith(f"{att_id}_") and candidate.is_file():
-                            local_hint = f" (local file: {candidate})"
+                            resolved_local_path = candidate
                             break
-            att_lines.append(f"- [{kind}] {name}{local_hint}")
+            if resolved_local_path is None and pd_id and pairdrop_path_resolver is not None:
+                try:
+                    candidate_pd = pairdrop_path_resolver(pd_id)
+                    if candidate_pd is not None and candidate_pd.is_file():
+                        resolved_local_path = candidate_pd
+                except Exception:
+                    resolved_local_path = None
+            local_hint = f" (local file: {resolved_local_path})" if resolved_local_path is not None else ""
+            att_lines.append(f"- {cite_prefix}[{kind}]{id_tag} {name}{local_hint}")
+            if resolved_local_path is not None and preview_chars < MAX_TOTAL_REPO_PREVIEW_CHARS:
+                snippet = _read_safe_repo_file_preview(str(resolved_local_path), home_dir=home_dir)
+                if snippet:
+                    remaining = MAX_TOTAL_REPO_PREVIEW_CHARS - preview_chars
+                    clipped = snippet[:remaining]
+                    preview_chars += len(clipped)
+                    file_previews.append(f"#### {cite_prefix}{name}{id_tag}\n```\n{clipped}\n```")
         if att_lines:
             sections.append("### Attachments\n" + "\n".join(att_lines))
+
+    if file_previews:
+        sections.append("### Attached File Excerpts\n" + "\n\n".join(file_previews))
 
     brief = str(materials.get("brief_text") or "").strip()
     if brief:
@@ -202,7 +381,7 @@ def resolve_ideation_cwd(
     materials: dict[str, Any] | None,
     draft_dir: Path | None,
 ) -> Path:
-    """Pick the best working directory: valid target Mac project if set, else draft_dir, else /tmp."""
+    """Pick the best working directory: valid target Mac project if set, else attached repo source, else draft_dir, else /tmp."""
     if isinstance(materials, dict):
         raw_project = str(materials.get("target_project_path") or "").strip()
         if raw_project:
@@ -212,6 +391,21 @@ def resolve_ideation_cwd(
                     return candidate.resolve()
             except OSError:
                 pass
+        repo_sources = materials.get("repo_sources") or []
+        if isinstance(repo_sources, list):
+            for entry in repo_sources:
+                if not isinstance(entry, dict) or entry.get("is_included") is False:
+                    continue
+                raw_repo = str(entry.get("path") or "").strip()
+                if not raw_repo:
+                    continue
+                repo_path = Path(raw_repo).expanduser()
+                candidate_dir = repo_path if bool(entry.get("is_directory", True)) else repo_path.parent
+                try:
+                    if candidate_dir.is_dir() and not candidate_dir.is_symlink():
+                        return candidate_dir.resolve()
+                except OSError:
+                    continue
     if draft_dir is not None:
         try:
             draft_dir.mkdir(parents=True, exist_ok=True)
@@ -279,43 +473,50 @@ def build_ideation_command(
             "--system-prompt",
             system_prompt,
         ]
+        if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
+            cmd.extend(["--add-dir", str(draft_dir)])
         if model:
             cmd.extend(["--model", model])
-        cmd.append(user_prompt)
+        cmd.extend(["--", user_prompt])
         return cmd, None
 
     if provider_id == "antigravity":
         cmd = [
             str(cli_path),
-            "-p",
             "--output-format",
             "text",
+            "--mode",
+            "plan",
         ]
+        if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
+            cmd.extend(["--add-dir", str(draft_dir)])
         if model:
             cmd.extend(["--model", model])
-        cmd.append(combined)
+        cmd.append(f"-p={combined}")
         return cmd, None
 
     if provider_id == "gemini_cli":
         cmd = [
             str(cli_path),
-            "-p",
-            combined,
             "--approval-mode",
             "plan",
         ]
+        if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
+            cmd.extend(["--include-directories", str(draft_dir)])
         if model:
             cmd.extend(["--model", model])
+        cmd.append(f"-p={combined}")
         return cmd, None
 
     if provider_id == "copilot":
         cmd = [
             str(cli_path),
-            "-p",
-            combined,
         ]
+        if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
+            cmd.extend(["--add-dir", str(draft_dir)])
         if model:
             cmd.extend(["--model", model])
+        cmd.append(f"-p={combined}")
         return cmd, None
 
     raise OutboxIdeationError(
@@ -338,7 +539,13 @@ def _execute_provider_prompt(
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
     if len(user_prompt) > MAX_THINK_CONTEXT_CHARS:
-        user_prompt = user_prompt[-MAX_THINK_CONTEXT_CHARS:]
+        head_budget = 60_000
+        tail_budget = MAX_THINK_CONTEXT_CHARS - head_budget - 40
+        user_prompt = (
+            user_prompt[:head_budget]
+            + "\n\n[… middle truncated …]\n\n"
+            + user_prompt[-tail_budget:]
+        )
 
     pid = provider_id.strip().lower()
     resolver = binary_resolver or outbox_cleanup._resolve_provider_binary
@@ -413,6 +620,7 @@ def compose_turn_prompt(
     materials: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None,
+    pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
 ) -> tuple[str, str]:
     """Return (effective_user_label, full_model_prompt) for one Think turn."""
     clean_prompt = (prompt or "").strip()
@@ -438,7 +646,11 @@ def compose_turn_prompt(
         display_label = clean_prompt
 
     parts: list[str] = []
-    materials_text = format_materials_context(materials, draft_dir=draft_dir)
+    materials_text = format_materials_context(
+        materials,
+        draft_dir=draft_dir,
+        pairdrop_path_resolver=pairdrop_path_resolver,
+    )
     if materials_text:
         parts.append("## Attached Outbox Materials\n" + materials_text)
     history_text = format_history_context(history)
@@ -458,6 +670,7 @@ def run_think_turn(
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
     timeout_seconds: int = 150,
+    pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
     binary_resolver: Callable[[str], Path | None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[str, str]:
@@ -468,6 +681,7 @@ def run_think_turn(
         materials=materials,
         history=history,
         draft_dir=draft_dir,
+        pairdrop_path_resolver=pairdrop_path_resolver,
     )
     cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
     reply = _execute_provider_prompt(
@@ -496,6 +710,7 @@ def run_think_compare(
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
     timeout_seconds: int = 150,
+    pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
     binary_resolver: Callable[[str], Path | None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
@@ -506,6 +721,7 @@ def run_think_compare(
         materials=materials,
         history=history,
         draft_dir=draft_dir,
+        pairdrop_path_resolver=pairdrop_path_resolver,
     )
     cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
 
@@ -568,6 +784,7 @@ def run_think_merge(
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
     timeout_seconds: int = 150,
+    pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
     binary_resolver: Callable[[str], Path | None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
@@ -576,7 +793,11 @@ def run_think_merge(
     label_b = f"{side_b_provider} ({side_b_model})" if side_b_model else side_b_provider
 
     parts: list[str] = []
-    materials_text = format_materials_context(materials, draft_dir=draft_dir)
+    materials_text = format_materials_context(
+        materials,
+        draft_dir=draft_dir,
+        pairdrop_path_resolver=pairdrop_path_resolver,
+    )
     if materials_text:
         parts.append("## Attached Outbox Materials\n" + materials_text)
     history_text = format_history_context(history)
@@ -603,6 +824,35 @@ def run_think_merge(
     )
 
 
+def _extract_json_object(raw: str) -> dict[str, Any] | None:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2:
+            if lines[-1].strip().startswith("```"):
+                cleaned = "\n".join(lines[1:-1]).strip()
+            else:
+                cleaned = "\n".join(lines[1:]).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    first = cleaned.find("{")
+    last = cleaned.rfind("}")
+    if first != -1 and last > first:
+        try:
+            parsed = json.loads(cleaned[first : last + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            return None
+    return None
+
+
 def run_think_distill_brief(
     *,
     provider_id: str,
@@ -610,33 +860,49 @@ def run_think_distill_brief(
     materials: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
+    artifact_kind: str = "brief",
+    focus_instruction: str | None = None,
     timeout_seconds: int = 150,
+    pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
     binary_resolver: Callable[[str], Path | None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
-    """Distill Materials and Think conversation into an actionable outgoing Brief."""
+    """Distill active Sources and Think conversation into a Studio output (brief, plan, or open_questions)."""
+    normalized_kind = (artifact_kind or "brief").strip().lower()
+    if normalized_kind not in STUDIO_ARTIFACT_PROMPTS:
+        raise OutboxIdeationError(
+            "unknown_studio_artifact_kind",
+            f"Unknown Studio artifact kind '{normalized_kind}'.",
+            status=400,
+        )
+    system_prompt, instruction = STUDIO_ARTIFACT_PROMPTS[normalized_kind]
     parts: list[str] = []
-    materials_text = format_materials_context(materials, draft_dir=draft_dir)
+    materials_text = format_materials_context(
+        materials,
+        draft_dir=draft_dir,
+        pairdrop_path_resolver=pairdrop_path_resolver,
+    )
     if materials_text:
-        parts.append("## Attached Outbox Materials\n" + materials_text)
+        parts.append("## Attached Notebook Sources\n" + materials_text)
     history_text = format_history_context(history)
     if history_text:
         parts.append(history_text)
     if not parts:
         raise OutboxIdeationError(
             "nothing_to_distill",
-            "Add Materials or Think turns before generating a Brief.",
+            "Add Sources or Think turns before generating a Studio output.",
             status=400,
         )
-    parts.append(
-        "### Distill Request\n"
-        "Produce the clean outgoing Brief ready to send to a Mac coding session."
-    )
+    extra = (focus_instruction or "").strip()
+    request_block = f"### Studio Request\n{instruction}"
+    if extra:
+        request_block += f"\n\nAdditional user focus:\n{extra}"
+    parts.append(request_block)
     cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
     return _execute_provider_prompt(
         provider_id=provider_id,
         model=model,
-        system_prompt=DISTILL_BRIEF_SYSTEM_PROMPT,
+        system_prompt=system_prompt,
         user_prompt="\n\n".join(parts),
         cwd=cwd,
         draft_dir=draft_dir,
@@ -644,3 +910,81 @@ def run_think_distill_brief(
         binary_resolver=binary_resolver,
         runner=runner,
     )
+
+
+def run_notebook_overview(
+    *,
+    provider_id: str,
+    model: str | None,
+    materials: dict[str, Any] | None,
+    draft_dir: Path | None = None,
+    home_dir: Path | None = None,
+    timeout_seconds: int = 120,
+    pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
+    binary_resolver: Callable[[str], Path | None] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Generate a concise title, overview summary, per-source summaries, and suggested prompts."""
+    materials_text = format_materials_context(
+        materials,
+        draft_dir=draft_dir,
+        home_dir=home_dir,
+        include_source_ids=True,
+        pairdrop_path_resolver=pairdrop_path_resolver,
+    )
+    if not materials_text.strip():
+        raise OutboxIdeationError(
+            "nothing_to_summarize",
+            "Add at least one active source before generating a Notebook overview.",
+            status=400,
+        )
+    user_prompt = (
+        "## Attached Notebook Sources\n"
+        f"{materials_text}\n\n"
+        "### Overview Request\n"
+        "Return the JSON object with title, overview_summary, suggested_prompts, and source_summaries."
+    )
+    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
+    raw_output = _execute_provider_prompt(
+        provider_id=provider_id,
+        model=model,
+        system_prompt=NOTEBOOK_OVERVIEW_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        cwd=cwd,
+        draft_dir=draft_dir,
+        timeout_seconds=timeout_seconds,
+        binary_resolver=binary_resolver,
+        runner=runner,
+    )
+    parsed = _extract_json_object(raw_output)
+    if parsed is None:
+        fallback_summary = " ".join(raw_output.split())[:600]
+        return {
+            "title": "",
+            "overview_summary": fallback_summary,
+            "suggested_prompts": [],
+            "source_summaries": {},
+        }
+    title = str(parsed.get("title") or "").strip()[:120]
+    overview_summary = str(parsed.get("overview_summary") or "").strip()[:2_000]
+    raw_prompts = parsed.get("suggested_prompts")
+    suggested_prompts: list[str] = []
+    if isinstance(raw_prompts, list):
+        for item in raw_prompts[:4]:
+            text = str(item or "").strip()
+            if text:
+                suggested_prompts.append(text[:240])
+    raw_summaries = parsed.get("source_summaries")
+    source_summaries: dict[str, str] = {}
+    if isinstance(raw_summaries, dict):
+        for k, v in list(raw_summaries.items())[:64]:
+            key = str(k or "").strip()[:128]
+            val = str(v or "").strip()[:500]
+            if key and val:
+                source_summaries[key] = val
+    return {
+        "title": title,
+        "overview_summary": overview_summary,
+        "suggested_prompts": suggested_prompts,
+        "source_summaries": source_summaries,
+    }

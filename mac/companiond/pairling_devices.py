@@ -978,9 +978,16 @@ class DeviceRegistry:
 
     def close_thread_connection(self) -> None:
         cached_conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        finalizer = getattr(self._local, "finalizer", None)
         self._local.conn = None
         self._local.conn_key = None
+        self._local.finalizer = None
         self._local.in_use = False
+        if finalizer is not None:
+            try:
+                finalizer.detach()
+            except Exception:
+                pass
         if cached_conn is not None:
             with self._connections_lock:
                 self._open_connections.discard(cached_conn)
@@ -1039,19 +1046,13 @@ class DeviceRegistry:
             return _DeviceConnectionProxy(self, cached_conn, immediate=immediate)
 
         if cached_conn is not None:
-            self._local.conn = None
-            self._local.conn_key = None
-            with self._connections_lock:
-                self._open_connections.discard(cached_conn)
-            try:
-                cached_conn.close()
-            except sqlite3.Error:
-                pass
+            self.close_thread_connection()
 
         fresh_conn, inode = self._open_configured_connection(resolved_path)
-        weakref.finalize(self, lambda c=fresh_conn: c.close())
+        finalizer = weakref.finalize(self, lambda c=fresh_conn: c.close())
         self._local.conn = fresh_conn
         self._local.conn_key = (resolved_path, inode)
+        self._local.finalizer = finalizer
         self._local.in_use = True
         with self._connections_lock:
             self._open_connections.add(fresh_conn)
@@ -2874,6 +2875,8 @@ class DeviceRegistry:
         value = row["se_public_key_der"]
         return value if value else None
 
+    _AUDIT_FILE_LOCK_INIT_GUARD = threading.Lock()
+
     def record_audit(
         self,
         event: str,
@@ -2886,20 +2889,32 @@ class DeviceRegistry:
     ) -> None:
         audit_detail = _redact_for_audit(detail or {})
         payload = json.dumps(audit_detail, sort_keys=True)
+        now_epoch = utc_epoch()
         if conn is not None:
             conn.execute(
                 """
                 INSERT INTO audit_events (ts, event, device_id, outcome, path, detail_json)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (utc_epoch(), event, device_id, outcome, path, payload),
+                (now_epoch, event, device_id, outcome, path, payload),
             )
+            count = int(getattr(self, "_audit_db_write_count", 0)) + 1
+            self._audit_db_write_count = count
+            if count % 256 == 0:
+                conn.execute(
+                    "DELETE FROM audit_events WHERE ts < ?",
+                    (now_epoch - 30 * 86400,),
+                )
+        audit_lock = getattr(self, "_audit_file_lock", None)
+        if audit_lock is None:
+            with self._AUDIT_FILE_LOCK_INIT_GUARD:
+                audit_lock = getattr(self, "_audit_file_lock", None)
+                if audit_lock is None:
+                    audit_lock = threading.Lock()
+                    self._audit_file_lock = audit_lock
         audit_parent = self.audit_path.parent
-        if not getattr(self, "_audit_parent_ready", False):
-            audit_parent.mkdir(parents=True, exist_ok=True)
-            self._audit_parent_ready = True
         line = json.dumps({
-            "ts": utc_epoch(),
+            "ts": now_epoch,
             "event": event,
             "device_id": device_id,
             "outcome": outcome,
@@ -2907,36 +2922,40 @@ class DeviceRegistry:
             "detail": audit_detail,
         }, sort_keys=True, separators=(",", ":"))
         audit_max_bytes = 10 * 1024 * 1024
-        try:
-            current_size = self.audit_path.stat().st_size
-        except FileNotFoundError:
-            current_size = -1
-        except OSError:
-            current_size = 0
-        if current_size >= audit_max_bytes:
-            backup2 = self.audit_path.with_name(self.audit_path.name + ".2")
-            backup1 = self.audit_path.with_name(self.audit_path.name + ".1")
+        with audit_lock:
+            if not getattr(self, "_audit_parent_ready", False):
+                audit_parent.mkdir(parents=True, exist_ok=True)
+                self._audit_parent_ready = True
             try:
-                if backup1.exists():
-                    os.replace(backup1, backup2)
-                os.replace(self.audit_path, backup1)
+                current_size = self.audit_path.stat().st_size
+            except FileNotFoundError:
                 current_size = -1
             except OSError:
-                pass
-        created_new = current_size < 0
-        try:
-            with self.audit_path.open("a") as fh:
-                fh.write(line + "\n")
-        except FileNotFoundError:
-            audit_parent.mkdir(parents=True, exist_ok=True)
-            with self.audit_path.open("a") as fh:
-                fh.write(line + "\n")
-            created_new = True
-        if created_new:
+                current_size = 0
+            if current_size >= audit_max_bytes:
+                backup2 = self.audit_path.with_name(self.audit_path.name + ".2")
+                backup1 = self.audit_path.with_name(self.audit_path.name + ".1")
+                try:
+                    if backup1.exists():
+                        os.replace(backup1, backup2)
+                    os.replace(self.audit_path, backup1)
+                    current_size = -1
+                except OSError:
+                    pass
+            created_new = current_size < 0
             try:
-                os.chmod(self.audit_path, 0o600)
-            except OSError:
-                pass
+                with self.audit_path.open("a") as fh:
+                    fh.write(line + "\n")
+            except FileNotFoundError:
+                audit_parent.mkdir(parents=True, exist_ok=True)
+                with self.audit_path.open("a") as fh:
+                    fh.write(line + "\n")
+                created_new = True
+            if created_new:
+                try:
+                    os.chmod(self.audit_path, 0o600)
+                except OSError:
+                    pass
 
     def recent_phone_tool_activity(
         self,

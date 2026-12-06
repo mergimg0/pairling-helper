@@ -52,10 +52,11 @@ log() { printf '%s\n' "$*"; }
 
 [[ -n "$ARCH" && -n "$OUT_DIR" ]] || { usage >&2; exit 2; }
 case "$ARCH" in
-  arm64) WHEEL_PLATFORM="macosx_11_0_arm64" ;;
-  x64)   WHEEL_PLATFORM="macosx_10_9_x86_64" ;;
+  arm64) WHEEL_PLATFORM="macosx_11_0_arm64"; LIPO_ARCH="arm64" ;;
+  x64)   WHEEL_PLATFORM="macosx_10_9_x86_64"; LIPO_ARCH="x86_64" ;;
   *) fail "unsupported --arch: $ARCH (use arm64 or x64)" ;;
 esac
+DOWNLOAD_CACHE_DIR="${PAIRLING_PYTHON_DOWNLOAD_CACHE_DIR:-$HOME/Library/Caches/Pairling/python-downloads}"
 
 [[ -f "$INPUTS_FILE" && ! -L "$INPUTS_FILE" ]] \
   || fail "Python runtime inputs must be a real file: $INPUTS_FILE"
@@ -106,11 +107,23 @@ URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PB
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-log "Downloading $ASSET"
-/usr/bin/curl -fsSL --max-time 180 -o "$WORK/$ASSET" "$URL" || fail "download failed: $URL"
+mkdir -p "$DOWNLOAD_CACHE_DIR"
+CACHED_ASSET="$DOWNLOAD_CACHE_DIR/$EXPECTED_SHA-$ASSET"
+if [[ -f "$CACHED_ASSET" && ! -L "$CACHED_ASSET" ]] && \
+   [[ "$(/usr/bin/shasum -a 256 "$CACHED_ASSET" | awk '{print $1}')" == "$EXPECTED_SHA" ]]; then
+  log "Reusing cached $ASSET ($EXPECTED_SHA)"
+  /bin/cp -c "$CACHED_ASSET" "$WORK/$ASSET" 2>/dev/null || /bin/cp "$CACHED_ASSET" "$WORK/$ASSET"
+else
+  log "Downloading $ASSET"
+  /usr/bin/curl -fsSL --max-time 180 -o "$WORK/$ASSET" "$URL" || fail "download failed: $URL"
+fi
 
 ACTUAL_SHA="$(/usr/bin/shasum -a 256 "$WORK/$ASSET" | awk '{print $1}')"
 [[ "$ACTUAL_SHA" == "$EXPECTED_SHA" ]] || fail "SHA-256 mismatch for $ASSET: got $ACTUAL_SHA expected $EXPECTED_SHA"
+if [[ ! -f "$CACHED_ASSET" ]]; then
+  /bin/cp -c "$WORK/$ASSET" "$CACHED_ASSET.tmp.$$" 2>/dev/null || /bin/cp "$WORK/$ASSET" "$CACHED_ASSET.tmp.$$"
+  mv -f "$CACHED_ASSET.tmp.$$" "$CACHED_ASSET" 2>/dev/null || rm -f "$CACHED_ASSET.tmp.$$"
+fi
 log "Verified SHA-256 $ACTUAL_SHA"
 
 tar -xzf "$WORK/$ASSET" -C "$WORK"
@@ -124,10 +137,28 @@ rm -rf \
   "$PY_LIB/tkinter" \
   "$PY_LIB/turtledemo" \
   "$PY_LIB/lib2to3" \
+  "$PY_LIB/ensurepip" \
+  "$PY_LIB/pydoc_data" \
+  "$PY_LIB"/config-3.* \
+  "$PY_LIB/site-packages/pip" \
+  "$PY_LIB"/site-packages/pip-*.dist-info \
+  "$WORK/python/include" \
   "$WORK/python/lib/pkgconfig" \
   "$WORK/python/share" 2>/dev/null || true
+# bin/python3 statically embeds libpython; drop the unlinked 18 MB dylib/static archive.
+rm -f "$WORK/python/lib"/libpython*.dylib "$WORK/python/lib"/libpython*.a 2>/dev/null || true
 find "$WORK/python" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 find "$WORK/python" -name '*.pyc' -delete 2>/dev/null || true
+# Thin universal2 extension wheels (e.g. cryptography's _rust.abi3.so) to the
+# single target slice so each arch package carries only its own native slice.
+while IFS= read -r fat_candidate; do
+  archs="$(/usr/bin/lipo -archs "$fat_candidate" 2>/dev/null || true)"
+  if [[ "$archs" == *" "* && " $archs " == *" $LIPO_ARCH "* ]]; then
+    /usr/bin/lipo -thin "$LIPO_ARCH" "$fat_candidate" -output "$fat_candidate.thin"
+    chmod "$(/usr/bin/stat -f '%OLp' "$fat_candidate")" "$fat_candidate.thin"
+    mv -f "$fat_candidate.thin" "$fat_candidate"
+  fi
+done < <(/usr/bin/find "$WORK/python" -type f \( -name '*.so' -o -name '*.dylib' \))
 # tkinter native module + its bundled Tcl/Tk runtime are useless without the
 # tkinter package pruned above; drop the dylibs and tcl script trees too.
 find "$WORK/python" -name '_tkinter*.so' -delete 2>/dev/null || true
@@ -143,7 +174,7 @@ find "$WORK/python/lib" -maxdepth 1 \( \
 PY_REAL="$WORK/python/bin/python${PY_VERSION%.*}"
 [[ -f "$PY_REAL" ]] || fail "missing versioned interpreter $PY_REAL"
 rm -f "$WORK/python/bin/python3" "$WORK/python/bin/python"
-cp "$PY_REAL" "$WORK/python/bin/python3"
+mv "$PY_REAL" "$WORK/python/bin/python3"
 chmod 755 "$WORK/python/bin/python3"
 # These convenience links are unused by Pairling. npm drops symlinks while
 # packing, so leaving them here would make the signed staging manifest differ
@@ -160,20 +191,40 @@ SITE_PACKAGES="$PY_LIB/site-packages"
 mkdir -p "$SITE_PACKAGES"
 WHEEL_DIR="$WORK/wheels"
 mkdir -m 700 "$WHEEL_DIR"
-log "Downloading the pinned Python wheels for $ARCH"
-python3 -m pip download \
-  --quiet \
-  --disable-pip-version-check \
-  --no-deps \
-  --only-binary=:all: \
-  --platform "$WHEEL_PLATFORM" \
-  --implementation cp \
-  --python-version "${PY_VERSION%.*}" \
-  --abi "cp$(printf '%s' "${PY_VERSION%.*}" | tr -d '.')" \
-  --dest "$WHEEL_DIR" \
-  "cryptography==$CRYPTOGRAPHY_VERSION" \
-  "cffi==$CFFI_VERSION" \
-  "pycparser==$PYCPARSER_VERSION"
+WHEEL_CACHE_HIT="1"
+for wheel_record in \
+  "$CRYPTOGRAPHY_WHEEL:$CRYPTOGRAPHY_SHA" \
+  "$CFFI_WHEEL:$CFFI_SHA" \
+  "$PYCPARSER_WHEEL:$PYCPARSER_SHA"; do
+  wheel_name="${wheel_record%%:*}"
+  wheel_sha="${wheel_record#*:}"
+  cached_wheel="$DOWNLOAD_CACHE_DIR/$wheel_sha-$wheel_name"
+  if [[ -f "$cached_wheel" && ! -L "$cached_wheel" ]] && \
+     [[ "$(/usr/bin/shasum -a 256 "$cached_wheel" | awk '{ print $1 }')" == "$wheel_sha" ]]; then
+    /bin/cp -c "$cached_wheel" "$WHEEL_DIR/$wheel_name" 2>/dev/null || /bin/cp "$cached_wheel" "$WHEEL_DIR/$wheel_name"
+  else
+    WHEEL_CACHE_HIT="0"
+  fi
+done
+if [[ "$WHEEL_CACHE_HIT" != "1" ]]; then
+  rm -f "$WHEEL_DIR"/*
+  log "Downloading the pinned Python wheels for $ARCH"
+  python3 -m pip download \
+    --quiet \
+    --disable-pip-version-check \
+    --no-deps \
+    --only-binary=:all: \
+    --platform "$WHEEL_PLATFORM" \
+    --implementation cp \
+    --python-version "${PY_VERSION%.*}" \
+    --abi "cp$(printf '%s' "${PY_VERSION%.*}" | tr -d '.')" \
+    --dest "$WHEEL_DIR" \
+    "cryptography==$CRYPTOGRAPHY_VERSION" \
+    "cffi==$CFFI_VERSION" \
+    "pycparser==$PYCPARSER_VERSION"
+else
+  log "Reusing cached pinned Python wheels for $ARCH"
+fi
 wheel_count="$(find "$WHEEL_DIR" -maxdepth 1 -type f | wc -l | tr -d '[:space:]')"
 [[ "$wheel_count" == "3" ]] || fail "Python dependency download produced $wheel_count files instead of 3"
 for wheel_record in \
@@ -187,6 +238,11 @@ for wheel_record in \
   actual_wheel_sha="$(/usr/bin/shasum -a 256 "$WHEEL_DIR/$wheel_name" | awk '{ print $1 }')"
   [[ "$actual_wheel_sha" == "$wheel_sha" ]] \
     || fail "SHA-256 mismatch for Python wheel $wheel_name"
+  cached_wheel="$DOWNLOAD_CACHE_DIR/$wheel_sha-$wheel_name"
+  if [[ ! -f "$cached_wheel" ]]; then
+    /bin/cp -c "$WHEEL_DIR/$wheel_name" "$cached_wheel.tmp.$$" 2>/dev/null || /bin/cp "$WHEEL_DIR/$wheel_name" "$cached_wheel.tmp.$$"
+    mv -f "$cached_wheel.tmp.$$" "$cached_wheel" 2>/dev/null || rm -f "$cached_wheel.tmp.$$"
+  fi
 done
 log "Vendoring pinned Python wheels for $ARCH"
 python3 -m pip install \
@@ -207,6 +263,16 @@ python3 -m pip install \
   "$WHEEL_DIR/$PYCPARSER_WHEEL"
 find "$WORK/python" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 find "$WORK/python" -name '*.pyc' -delete 2>/dev/null || true
+# Thin universal2 extension wheels (e.g. cryptography's _rust.abi3.so) to the
+# single target slice so each arch package carries only its own native slice.
+while IFS= read -r fat_candidate; do
+  archs="$(/usr/bin/lipo -archs "$fat_candidate" 2>/dev/null || true)"
+  if [[ "$archs" == *" "* && " $archs " == *" $LIPO_ARCH "* ]]; then
+    /usr/bin/lipo -thin "$LIPO_ARCH" "$fat_candidate" -output "$fat_candidate.thin"
+    chmod "$(/usr/bin/stat -f '%OLp' "$fat_candidate")" "$fat_candidate.thin"
+    mv -f "$fat_candidate.thin" "$fat_candidate"
+  fi
+done < <(/usr/bin/find "$WORK/python" -type f \( -name '*.so' -o -name '*.dylib' \))
 
 INPUTS_SHA="$(/usr/bin/shasum -a 256 "$INPUTS_FILE" | awk '{ print $1 }')"
 python3 - "$WORK/python/PAIRLING-BUILD.json" "$INPUTS_FILE" "$INPUTS_SHA" "$ARCH" <<'PY'
@@ -282,22 +348,30 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
   log "WARNING: PAIRLING_SIGN_IDENTITY unset; CPython left unsigned. pairling setup will reject it under the default identity policy."
 else
   log "Signing Mach-O objects with identity '$SIGN_IDENTITY' (identifier base $PYTHON_CODESIGN_IDENTIFIER)"
-  # Sign leaf Mach-O objects first (dylibs, .so), then the interpreter binaries.
+  # Sign leaf Mach-O objects in bounded parallel batches, then the interpreter.
   count=0
+  sign_pids=()
   while IFS= read -r f; do
-    # Identify Mach-O by magic; skip text/scripts.
     if /usr/bin/file "$f" | grep -q "Mach-O"; then
       base="$(basename "$f")"
-      sign_one "$f" "$PYTHON_CODESIGN_IDENTIFIER.${base//[^A-Za-z0-9_.-]/_}"
+      ident="$PYTHON_CODESIGN_IDENTIFIER.${base//[^A-Za-z0-9_.-]/_}"
+      sign_one "$f" "$ident" &
+      sign_pids+=("$!")
       count=$((count + 1))
+      if (( ${#sign_pids[@]} >= 6 )); then
+        for pid in "${sign_pids[@]}"; do
+          wait "$pid" || fail "parallel Mach-O code signing failed"
+        done
+        sign_pids=()
+      fi
     fi
   done < <(/usr/bin/find "$WORK/python" -type f ! -name 'python3*' \( -name '*.so' -o -name '*.dylib' -o -perm -111 \) | LC_ALL=C sort)
-  # Both interpreter binaries carry the canonical dev.pairling.python identity:
-  # the versioned python3.x and the materialized version-agnostic python3 copy.
-  for interp in "$WORK/python/bin/python3" "$PY_REAL"; do
-    sign_one "$interp" "$PYTHON_CODESIGN_IDENTIFIER"
-    count=$((count + 1))
+  for pid in "${sign_pids[@]:-}"; do
+    [[ -n "$pid" ]] || continue
+    wait "$pid" || fail "parallel Mach-O code signing failed"
   done
+  sign_one "$WORK/python/bin/python3" "$PYTHON_CODESIGN_IDENTIFIER"
+  count=$((count + 1))
   log "Signed $count Mach-O objects"
 fi
 

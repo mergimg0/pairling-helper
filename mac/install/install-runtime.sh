@@ -1612,70 +1612,17 @@ run_compile_checks() (
   pycache_root="$(mktemp -d "${TMPDIR:-/tmp}/pairling-install-compile.XXXXXX")"
   trap 'rm -rf -- "$pycache_root"' EXIT
 
-  compile_python_source() {
-    PYTHONDONTWRITEBYTECODE= PYTHONPYCACHEPREFIX="$pycache_root" \
-      "$PYTHON3_BIN" -m py_compile "$1"
-  }
-
-  compile_python_source "$REPO_ROOT/mac/companiond/pairlingd.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/safe_filesystem.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/runtime_contract.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/runtime_manifest.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/provider_runtime_assets.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/runtime_paths.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pairdrop_store.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/compose_recording_store.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/outbox_store.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/outbox_cleanup.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/outbox_ideation.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/session_driver.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/session_driver_cli.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pairling_connectd_status.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/local_control_client.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pairling_devices.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/managed_provider_sessions.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/public_diagnostics.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/local_mcp_bridge.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/llm_route.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pairling_tools.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pairling_assurance_policy.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pairling_pairing.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pairling_psk.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pairling_relay_claims.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/request_proof.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/codex_approval.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pty_broker.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pty_broker_client.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/pty_broker_service.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/terminal_screen_backend.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/session_events.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/session_event_log.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/session_event_ingest.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/terminal_text_sanitizer.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/push_dispatcher.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/push_event_catalog.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/live_activity_publisher.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/standard_push_publisher.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/fleet_tier.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/fleet_activity_publisher.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/fd_watchdog.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/safety_monitor.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/sentinel_notifications.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/workstate_feed_contract.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/model_status_contract.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/substrate_status_contract.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/integrations/__init__.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/integrations/aperture_cli/__init__.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/integrations/aperture_cli/launch.py"
-  compile_python_source "$REPO_ROOT/mac/companiond/integrations/aperture_cli/status.py"
-  for provider_source in "$REPO_ROOT/mac/companiond/providers/"*.py; do
-    [[ -f "$provider_source" ]] || continue
-    compile_python_source "$provider_source"
-  done
-  compile_python_source "$REPO_ROOT/mac/mcp/phone_tools.py"
-  compile_python_source "$REPO_ROOT/mac/install/render-launchd.py"
-  compile_python_source "$REPO_ROOT/mac/install/psk_dependency_check.py"
-  compile_python_source "$REPO_ROOT/mac/install/ssh_gateway_setup.py"
+  PYTHONDONTWRITEBYTECODE= PYTHONPYCACHEPREFIX="$pycache_root" \
+    "$PYTHON3_BIN" -m py_compile \
+    "$REPO_ROOT/mac/companiond/"*.py \
+    "$REPO_ROOT/mac/companiond/integrations/"*.py \
+    "$REPO_ROOT/mac/companiond/integrations/aperture_cli/"*.py \
+    "$REPO_ROOT/mac/companiond/providers/"*.py \
+    "$REPO_ROOT/mac/mcp/phone_tools.py" \
+    "$REPO_ROOT/mac/packaging/pairling_attach.py" \
+    "$REPO_ROOT/mac/install/render-launchd.py" \
+    "$REPO_ROOT/mac/install/psk_dependency_check.py" \
+    "$REPO_ROOT/mac/install/ssh_gateway_setup.py"
 )
 
 run_psk_dependency_import_check() {
@@ -3759,7 +3706,7 @@ PY
   mkdir -p "$dest/node_modules"
   /bin/cp -p "$source/package.json" "$dest/package.json"
   /bin/cp -p "$source/npm-shrinkwrap.json" "$dest/npm-shrinkwrap.json"
-  /bin/cp -R "$source/packages/." "$dest/node_modules/"
+  /bin/cp -cR "$source/packages/." "$dest/node_modules/" 2>/dev/null || /bin/cp -R "$source/packages/." "$dest/node_modules/"
   if ! "$PYTHON3_BIN" "$REPO_ROOT/mac/install/verify-runtime-package-manifest.py" --installed-provider-sdks "$dest" "$architecture"; then
     log "ERROR: staged provider SDK payload failed the reviewed dependency contract." >&2
     WIZARD_FATAL=1
@@ -4049,64 +3996,7 @@ copy_release() {
   mkdir -p "$tmp/bin" "$tmp/automation" "$tmp/companiond" "$tmp/companiond/providers" "$tmp/companiond/integrations/aperture_cli" "$tmp/connectd" "$tmp/mac" "$tmp/mcp"
   stage_automation_helper "$tmp/automation"
   stage_provider_sdks "$tmp/provider-sdks"
-  cp "$REPO_ROOT/mac/companiond/pairlingd.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/agent_activity.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pairling_automation.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/safe_filesystem.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/runtime_contract.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/runtime_manifest.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/provider_runtime_assets.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/runtime_paths.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pairdrop_cli.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pairdrop_store.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/compose_recording_store.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/outbox_store.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/outbox_cleanup.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/outbox_ideation.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/session_driver.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/session_driver_cli.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pairling_connectd_status.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/provider_control_service.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/session_control_gateway.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/session_control_trust.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/local_control_client.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pairling_devices.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/managed_provider_sessions.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/public_diagnostics.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/local_mcp_bridge.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/llm_route.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pairling_tools.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pairling_assurance_policy.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pairling_pairing.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pairling_psk.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pairling_relay_claims.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/request_proof.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/codex_approval.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pty_broker.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pty_broker_client.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/pty_broker_service.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/terminal_screen_backend.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/session_events.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/session_event_log.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/session_event_ingest.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/route_registry.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/terminal_text_sanitizer.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/push_dispatcher.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/push_event_catalog.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/live_activity_publisher.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/standard_push_publisher.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/fleet_tier.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/fleet_activity_publisher.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/fd_watchdog.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/safety_monitor.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/sentinel_notifications.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/workstate_feed_contract.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/model_status_contract.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/substrate_status_contract.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/provider_setup.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/keep_awake.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/prompt_presets.py" "$tmp/companiond/"
-  cp "$REPO_ROOT/mac/companiond/app_attest_lan.py" "$tmp/companiond/"
+  cp "$REPO_ROOT/mac/companiond/"*.py "$tmp/companiond/"
   stage_app_attest_assets "$tmp/companiond"
   cp "$REPO_ROOT/mac/companiond/integrations/__init__.py" "$tmp/companiond/integrations/"
   cp "$REPO_ROOT/mac/companiond/integrations/aperture_cli/"*.py "$tmp/companiond/integrations/aperture_cli/"
@@ -4299,7 +4189,7 @@ stage_vendored_python() {
   fi
   rm -rf "$dest"
   mkdir -p "$(dirname "$dest")"
-  cp -R "$src_tree" "$dest"
+  /bin/cp -cR "$src_tree" "$dest" 2>/dev/null || cp -R "$src_tree" "$dest"
   chmod 755 "$dest/bin/python3" 2>/dev/null || true
   if [[ "$("$dest/bin/python3" -c 'print("pairling-python-ready")' 2>/dev/null || true)" != "pairling-python-ready" ]]; then
     log "ERROR: staged vendored python is not functional; refusing to activate: $dest/bin/python3" >&2
@@ -4407,7 +4297,10 @@ root = Path(sys.argv[1])
 if root.is_symlink() or not root.is_dir():
     raise SystemExit(f"release tree is not a real directory: {root}")
 
-def flush(descriptor: int) -> None:
+def flush_pages(descriptor: int) -> None:
+    os.fsync(descriptor)
+
+def flush_barrier(descriptor: int) -> None:
     if sys.platform == "darwin":
         try:
             fcntl.fcntl(descriptor, 51)  # F_FULLFSYNC
@@ -4422,7 +4315,7 @@ for path in paths:
     if stat.S_ISREG(metadata.st_mode):
         descriptor = os.open(path, os.O_RDONLY)
         try:
-            flush(descriptor)
+            flush_pages(descriptor)
         finally:
             os.close(descriptor)
     elif not stat.S_ISDIR(metadata.st_mode):
@@ -4434,7 +4327,10 @@ for path in sorted(
 ):
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        flush(descriptor)
+        if path == root:
+            flush_barrier(descriptor)
+        else:
+            flush_pages(descriptor)
     finally:
         os.close(descriptor)
 PY
@@ -4712,6 +4608,83 @@ SH
   chmod 755 "$tmp"
   install_managed_file "$tmp" "$target" 0755
   rm -f "$tmp"
+}
+
+prune_old_releases() {
+  [[ -d "$RELEASES_ROOT" && ! -L "$RELEASES_ROOT" ]] || return 0
+  "$PYTHON3_BIN" - "$RELEASES_ROOT" "$CURRENT_LINK" "$PREVIOUS_LINK" "${RELEASE_ROOT:-}" <<'PY' || true
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+releases_root = Path(sys.argv[1])
+if releases_root.is_symlink() or not releases_root.is_dir():
+    raise SystemExit(0)
+resolved_root = releases_root.resolve()
+protected: set[Path] = set()
+for raw in sys.argv[2:]:
+    if not raw:
+        continue
+    candidate = Path(raw)
+    if candidate.exists() or candidate.is_symlink():
+        try:
+            protected.add(candidate.resolve())
+        except OSError:
+            pass
+
+# Protect any release directory still referenced by a running user process
+# (e.g. a preserved pty_broker_service.py holding live terminal sessions).
+try:
+    ps_out = subprocess.run(
+        ["/bin/ps", "-axo", "command="],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    ).stdout
+except Exception:
+    ps_out = ""
+prefix_str = str(resolved_root) + "/"
+for line in ps_out.splitlines():
+    idx = line.find(prefix_str)
+    while idx != -1:
+        rest = line[idx + len(prefix_str):]
+        name = rest.split("/", 1)[0].split(None, 1)[0]
+        if name:
+            protected.add((resolved_root / name).resolve())
+        idx = line.find(prefix_str, idx + len(prefix_str))
+
+for entry in sorted(resolved_root.iterdir()):
+    name = entry.name
+    if name.startswith(".") or ".staging." in name:
+        continue
+    try:
+        meta = entry.lstat()
+    except OSError:
+        continue
+    if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+        continue
+    if int(meta.st_uid) != os.getuid():
+        continue
+    if entry.resolve() in protected:
+        continue
+    for sub_root, dirs, files in os.walk(entry, followlinks=False):
+        try:
+            os.chmod(sub_root, 0o700)
+        except OSError:
+            pass
+        for fname in files:
+            fpath = os.path.join(sub_root, fname)
+            try:
+                if not os.path.islink(fpath):
+                    os.chmod(fpath, 0o600)
+            except OSError:
+                pass
+    shutil.rmtree(entry, ignore_errors=True)
+PY
 }
 
 render_plists() {
@@ -6153,6 +6126,7 @@ PY
   install_transaction_fault_point activation_proved
   commit_install_transaction
   migrate_verified_legacy_injector
+  prune_old_releases
   stage_ok "companiond, connectd, and ptybroker passed live activation checks"
 
   append_history "installed" "installed $RELEASE_NAME"

@@ -75,6 +75,11 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+_MANIFEST_LOAD_CACHE_LOCK = threading.Lock()
+_MANIFEST_LOAD_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
+_LAST_TREE_SCAN = threading.local()
+
+
 def load_manifest_for(script_path: str | Path) -> tuple[dict[str, Any] | None, Path | None, str | None]:
     root = release_root_for(script_path)
     if root is None:
@@ -83,11 +88,25 @@ def load_manifest_for(script_path: str | Path) -> tuple[dict[str, Any] | None, P
     if path.is_symlink():
         return None, path, "manifest must not be a symlink"
     try:
-        data = json.loads(path.read_text())
+        raw_bytes = path.read_bytes()
+    except Exception as exc:
+        return None, path, f"{type(exc).__name__}: {exc}"
+    raw_digest = hashlib.sha256(raw_bytes).hexdigest()
+    cache_key = str(path)
+    with _MANIFEST_LOAD_CACHE_LOCK:
+        cached = _MANIFEST_LOAD_CACHE.get(cache_key)
+    if cached is not None and cached[0] == raw_digest:
+        return dict(cached[1]), path, None
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
     except Exception as exc:
         return None, path, f"{type(exc).__name__}: {exc}"
     if not isinstance(data, dict):
         return None, path, "manifest root is not an object"
+    with _MANIFEST_LOAD_CACHE_LOCK:
+        if len(_MANIFEST_LOAD_CACHE) >= 16:
+            _MANIFEST_LOAD_CACHE.clear()
+        _MANIFEST_LOAD_CACHE[cache_key] = (raw_digest, dict(data))
     return data, path, None
 
 
@@ -108,35 +127,75 @@ def _runtime_payload_entries(root: Path) -> dict[str, tuple[Path, str, str | Non
     if root.is_symlink() or not root.is_dir():
         raise OSError(f"runtime release root is not a real directory: {root}")
     entries: dict[str, tuple[Path, str, str | None, str]] = {}
+    directories: dict[str, str] = {}
+    inv_digest = hashlib.sha256()
+    seal_digest = hashlib.sha256()
+    writable: list[str] = []
 
-    def visit(directory: Path) -> None:
-        for path in sorted(directory.iterdir(), key=lambda item: item.name):
-            rel = path.relative_to(root).as_posix()
+    root_meta = root.lstat()
+    root_mode_bits = root_meta.st_mode & 0o7777
+    seal_digest.update(f".\0{root_mode_bits:04o}\0{root_meta.st_ctime_ns}\n".encode("utf-8"))
+    if root_mode_bits & 0o222:
+        writable.append(".")
+
+    def visit(dir_path: Path, rel_prefix: str) -> None:
+        with os.scandir(dir_path) as it:
+            dir_entries = sorted(it, key=lambda item: item.name)
+        for entry in dir_entries:
+            rel = f"{rel_prefix}{entry.name}" if rel_prefix else entry.name
+            metadata = entry.stat(follow_symlinks=False)
+            st_mode = metadata.st_mode
+            mode_bits = st_mode & 0o7777
+            mode = f"{stat.S_IMODE(st_mode):04o}"
+            is_lnk = stat.S_ISLNK(st_mode)
+            if not is_lnk:
+                seal_digest.update(
+                    f"{rel}\0{mode_bits:04o}\0{metadata.st_ctime_ns}\n".encode("utf-8")
+                )
+                if mode_bits & 0o222:
+                    writable.append(rel)
             if rel == "manifest.json":
                 continue
-            metadata = path.lstat()
-            mode = f"{stat.S_IMODE(metadata.st_mode):04o}"
-            if stat.S_ISLNK(metadata.st_mode):
+            entry_path = Path(entry.path)
+            if is_lnk:
                 kind = "symlink"
-                target = os.readlink(path)
-                entries[rel] = (path, kind, target, mode)
-            elif stat.S_ISDIR(metadata.st_mode):
-                visit(path)
+                target = os.readlink(entry.path)
+                entries[rel] = (entry_path, kind, target, mode)
+            elif stat.S_ISDIR(st_mode):
+                directories[rel] = mode
+                visit(entry_path, f"{rel}/")
                 continue
-            elif stat.S_ISREG(metadata.st_mode):
+            elif stat.S_ISREG(st_mode):
                 kind = "file"
                 target = None
-                entries[rel] = (path, kind, target, mode)
+                entries[rel] = (entry_path, kind, target, mode)
             else:
                 kind = "unsupported"
                 target = None
-                entries[rel] = (path, kind, target, mode)
+                entries[rel] = (entry_path, kind, target, mode)
+            inv_digest.update(
+                f"{rel}\0{kind}\0{target or ''}\0{mode}\0{metadata.st_size}\0"
+                f"{metadata.st_mtime_ns}\0{metadata.st_ctime_ns}\0{metadata.st_ino}\n".encode(
+                    "utf-8"
+                )
+            )
 
-    visit(root)
+    visit(root, "")
+    _LAST_TREE_SCAN.snapshot = (
+        id(entries),
+        str(root),
+        directories,
+        inv_digest.hexdigest(),
+        seal_digest.hexdigest(),
+        writable,
+    )
     return entries
 
 
 def _runtime_directory_entries(root: Path) -> dict[str, str]:
+    snap = getattr(_LAST_TREE_SCAN, "snapshot", None)
+    if snap is not None and snap[1] == str(root):
+        return dict(snap[2])
     if root.is_symlink() or not root.is_dir():
         raise OSError(f"runtime release root is not a real directory: {root}")
     directories: dict[str, str] = {}
@@ -151,27 +210,26 @@ def _payload_inventory_marker(
     entries: dict[str, tuple[Path, str, str | None, str]],
 ) -> str:
     """Fingerprint payload identity and mutation metadata without reading bodies."""
-
+    snap = getattr(_LAST_TREE_SCAN, "snapshot", None)
+    if snap is not None and snap[0] == id(entries):
+        return snap[3]
     digest = hashlib.sha256()
     for rel in sorted(entries):
         path, kind, target, mode = entries[rel]
         metadata = path.lstat()
-        row = (
-            rel,
-            kind,
-            target or "",
-            mode,
-            metadata.st_size,
-            metadata.st_mtime_ns,
-            metadata.st_ctime_ns,
-            metadata.st_ino,
+        digest.update(
+            f"{rel}\0{kind}\0{target or ''}\0{mode}\0{metadata.st_size}\0"
+            f"{metadata.st_mtime_ns}\0{metadata.st_ctime_ns}\0{metadata.st_ino}\n".encode(
+                "utf-8"
+            )
         )
-        digest.update(json.dumps(row, separators=(",", ":")).encode("utf-8"))
-        digest.update(b"\n")
     return digest.hexdigest()
 
 
 def _release_seal_marker(root: Path) -> tuple[str, list[str]]:
+    snap = getattr(_LAST_TREE_SCAN, "snapshot", None)
+    if snap is not None and snap[1] == str(root):
+        return snap[4], list(snap[5])
     digest = hashlib.sha256()
     writable: list[str] = []
     paths = [root, *sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix())]
@@ -336,14 +394,20 @@ def _verify_runtime_payload(
         return False, "runtime manifest must not be a symlink"
     try:
         manifest_stat = manifest_path.stat()
-        manifest_marker = hashlib.sha256(
-            json.dumps(
-                manifest,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8")
-        ).hexdigest()
+        with _MANIFEST_LOAD_CACHE_LOCK:
+            cached_manifest = _MANIFEST_LOAD_CACHE.get(str(manifest_path))
+        if cached_manifest is not None and cached_manifest[1] == manifest:
+            manifest_marker = cached_manifest[0]
+        else:
+            manifest_marker = hashlib.sha256(
+                json.dumps(
+                    manifest,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            ).hexdigest()
+        _LAST_TREE_SCAN.snapshot = None
         actual = _runtime_payload_entries(root)
         actual_directories = _runtime_directory_entries(root)
         inventory_marker = _payload_inventory_marker(actual)
@@ -490,9 +554,9 @@ def _verify_runtime_payload(
 
     if error is None:
         forbidden_directories = sorted(
-            path.relative_to(root).as_posix()
-            for path in root.rglob("*")
-            if path.name == "__pycache__"
+            rel
+            for rel in actual_directories
+            if "__pycache__" in rel.split("/")
         )
         bytecode = sorted(
             rel
@@ -559,6 +623,7 @@ def _verify_runtime_payload(
 
     if error is None:
         try:
+            _LAST_TREE_SCAN.snapshot = None
             final_inventory_marker = _payload_inventory_marker(
                 _runtime_payload_entries(root)
             )

@@ -108,6 +108,14 @@ _MAC_RUNTIME_ROOT = str(_DAEMON_SCRIPT_PATH.parent.parent)
 if _MAC_RUNTIME_ROOT not in sys.path:
     sys.path.insert(0, _MAC_RUNTIME_ROOT)
 
+
+def _log_first_party_import_failure(module_label: str, exc: BaseException) -> None:
+    if os.environ.get("PAIRLING_SUPPRESS_IMPORT_WARNINGS", "").strip() in {"1", "true"}:
+        return
+    sys.stderr.write(
+        f"[pairlingd-import] failed to import {module_label}: {type(exc).__name__}: {exc}\n"
+    )
+
 try:
     from runtime_contract import (
         AUTH_MODE as RUNTIME_AUTH_MODE,
@@ -141,7 +149,8 @@ try:
         ReauthStore,
     )
     from pairdrop_store import PairDropStore, PairDropStoreError
-except Exception:
+except Exception as _exc:
+    _log_first_party_import_failure("runtime_contract/pairling_devices/pairdrop_store", _exc)
     RUNTIME_AUTH_MODE = "scoped-device-bearer"
     RUNTIME_CONTRACT_VERSION = "pairling-runtime-v1"
     RUNTIME_DAEMON_LABEL = "dev.pairling.companiond"
@@ -212,6 +221,24 @@ try:
     import outbox_ideation as _outbox_ideation
 except Exception:
     _outbox_ideation = None
+
+try:
+    import outbox_audio_overview as _outbox_audio_overview
+except Exception as _exc:
+    _log_first_party_import_failure("outbox_audio_overview", _exc)
+    _outbox_audio_overview = None
+
+try:
+    import outbox_http as _outbox_http
+except Exception as _exc:
+    _log_first_party_import_failure("outbox_http", _exc)
+    _outbox_http = None
+
+try:
+    from workspace_git import pure_python_git_workspace_identity as _pure_python_git_workspace_identity
+except Exception as _exc:
+    _log_first_party_import_failure("workspace_git", _exc)
+    _pure_python_git_workspace_identity = None
 
 PUBLIC_RUNTIME_FIELDS = (
     "name",
@@ -4445,6 +4472,11 @@ def _prewarm_device_catalog_caches(
         pass
 
 
+_CLOSED_CATALOG_SESSION_CACHE_LOCK = threading.Lock()
+_CLOSED_CATALOG_SESSION_CACHE: dict[tuple, dict] = {}
+_CLOSED_CATALOG_SESSION_CACHE_MAX = 4096
+
+
 def _device_catalog_rows(
     *,
     scope: str = "all",
@@ -4556,8 +4588,26 @@ def _device_catalog_rows(
                 continue
             row_provider = str(row.get("provider") or "").strip().lower()
             row_native_id = str(row.get("native_id") or "")
+            is_closed_row = row.get("closed_at") is not None
+            closed_cache_key = None
+            if is_closed_row and row_native_id:
+                closed_cache_key = (
+                    row_provider,
+                    row_native_id,
+                    row.get("closed_at"),
+                    row.get("last_heartbeat"),
+                    row.get("updated_at"),
+                    row.get("started_at"),
+                    row.get("project"),
+                    row.get("metadata"),
+                )
+                with _CLOSED_CATALOG_SESSION_CACHE_LOCK:
+                    cached_proj = _CLOSED_CATALOG_SESSION_CACHE.get(closed_cache_key)
+                if cached_proj is not None:
+                    ambient.append(copy.deepcopy(cached_proj))
+                    continue
             inv_rows = None
-            if row.get("closed_at") is None and row_provider in inventory_by_provider:
+            if not is_closed_row and row_provider in inventory_by_provider:
                 if not (row_provider == "omp" and row_native_id.startswith("pending-")):
                     inv_rows = inventory_by_provider[row_provider]
             if inv_rows is not None:
@@ -4571,6 +4621,14 @@ def _device_catalog_rows(
                     row,
                     enrich_ordering_when_active=True,
                 )
+            if closed_cache_key is not None and isinstance(projected, dict):
+                with _CLOSED_CATALOG_SESSION_CACHE_LOCK:
+                    if len(_CLOSED_CATALOG_SESSION_CACHE) >= _CLOSED_CATALOG_SESSION_CACHE_MAX:
+                        _CLOSED_CATALOG_SESSION_CACHE.pop(
+                            next(iter(_CLOSED_CATALOG_SESSION_CACHE)),
+                            None,
+                        )
+                    _CLOSED_CATALOG_SESSION_CACHE[closed_cache_key] = copy.deepcopy(projected)
             ambient.append(projected)
     managed = _managed_session_rows(
         provider_filter=norm_provider,
@@ -5071,6 +5129,8 @@ def _acquire_shared_truth_worker(handler, session_id: str, expected_source_revis
         entry = {"slot": slot, "refs": 1, "stop": stop}
         _TRUTH_WORKERS[key] = entry
 
+    worker_handler = object.__new__(Handler) if type(handler) is Handler else handler
+
     def _worker() -> None:
         # Truth on the event plane: the probe fires when the session's own
         # topics fire (output, transcript, turn state, approvals) and on a
@@ -5080,7 +5140,7 @@ def _acquire_shared_truth_worker(handler, session_id: str, expected_source_revis
         subscribed_identities: set[str] = set()
         if SESSION_EVENT_HUB is not None:
             subscribed_identities, topics = _session_truth_worker_topics(
-                handler,
+                worker_handler,
                 session_id,
             )
             subscription = SESSION_EVENT_HUB.subscribe_many(sorted(topics))
@@ -5095,7 +5155,7 @@ def _acquire_shared_truth_worker(handler, session_id: str, expected_source_revis
                     return
                 last_probe = _time.time()
                 try:
-                    truth = handler._session_runtime_truth(session_id, expected_source_revision=expected_source_revision)
+                    truth = worker_handler._session_runtime_truth(session_id, expected_source_revision=expected_source_revision)
                     slim = _session_runtime_truth_stream_payload(truth)
                     recovered = slot.get("error") is not None
                     slot["result"] = (truth, slim, _session_runtime_truth_stream_digest(slim))
@@ -5110,7 +5170,7 @@ def _acquire_shared_truth_worker(handler, session_id: str, expected_source_revis
                     slot["error"] = ("session_runtime_truth_unavailable", str(e)[:200])
                 if SESSION_EVENT_HUB is not None:
                     refreshed_identities, refreshed_topics = _session_truth_worker_topics(
-                        handler,
+                        worker_handler,
                         session_id,
                     )
                     if refreshed_identities != subscribed_identities:
@@ -5155,7 +5215,7 @@ def _acquire_shared_truth_worker(handler, session_id: str, expected_source_revis
                             if should_probe:
                                 break
                         refreshed = _session_truth_fast_v2_result(
-                            handler,
+                            worker_handler,
                             session_id,
                             slot.get("result"),
                         )
@@ -5167,6 +5227,7 @@ def _acquire_shared_truth_worker(handler, session_id: str, expected_source_revis
         finally:
             if subscription is not None:
                 subscription.close()
+            _close_all_current_thread_resources()
 
     thread = threading.Thread(target=_worker, name=f"shared-truth-{session_id[:20]}", daemon=True)
     entry["thread"] = thread
@@ -6518,6 +6579,10 @@ RUNTIME_MAX_ACTIVE_STREAMS = max(2, int(os.environ.get(
     os.environ.get("PAIRLING_RUNTIME_MAX_ACTIVE_STREAMS", "24"),
 )))
 RUNTIME_MAX_ACTIVE_AUX_STREAMS = max(2, int(os.environ.get("PAIRLING_RUNTIME_MAX_ACTIVE_AUX_STREAMS", "4")))
+RUNTIME_MAX_ACTIVE_LOCAL_CONTROL_CONNECTIONS = max(
+    4,
+    int(os.environ.get("PAIRLING_RUNTIME_MAX_ACTIVE_LOCAL_CONTROL_CONNECTIONS", "16")),
+)
 RUNTIME_MAX_ACTIVE_CONNECTIONS = max(
     (
         RUNTIME_MAX_ACTIVE_FAST_REQUESTS
@@ -6526,6 +6591,8 @@ RUNTIME_MAX_ACTIVE_CONNECTIONS = max(
         + RUNTIME_MAX_ACTIVE_STREAMS
         + RUNTIME_MAX_ACTIVE_AUX_STREAMS
         + RUNTIME_MAX_ACTIVE_UPLOADS
+        + RUNTIME_MAX_ACTIVE_FAST_REQUESTS
+        + 8
     ),
     int(os.environ.get("PAIRLING_RUNTIME_MAX_ACTIVE_CONNECTIONS", "28")),
 )
@@ -6852,8 +6919,21 @@ _HEALTH_PROBE_CACHE_SECONDS = 30.0
 _PAIRLING_CONNECT_STATUS_MISS_GRACE_SECONDS = 60.0
 _HEALTH_PAYLOAD_CACHE_SECONDS = 5.0
 REQUEST_READ_TIMEOUT_SECONDS = 15.0
+IDLE_KEEPALIVE_TIMEOUT_SECONDS = max(
+    0.5,
+    float(os.environ.get("PAIRLING_IDLE_KEEPALIVE_TIMEOUT_SECONDS", "2.0")),
+)
+VERBOSE_ACCESS_LOG = os.environ.get("PAIRLING_VERBOSE_ACCESS_LOG", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+_QUIET_PROBE_LOG_PATHS = frozenset({"/routez", "/readyz", "/healthz"})
 _health_probe_cache_lock = threading.Lock()
 _health_probe_cache: dict[str, tuple[float, object]] = {}
+_health_probe_key_locks: dict[str, "_RuntimeSnapshotKeyLock"] = {}
+_ACTIVE_TCP_LISTENER_LOCK = threading.Lock()
+_ACTIVE_TCP_LISTENER_ENTRIES: list[str] = []
 _health_payload_cache_lock = threading.Lock()
 _health_payload_cache: dict[tuple, tuple[float, dict]] = {}
 
@@ -6889,6 +6969,9 @@ _DASHBOARD_STREAM_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(RUNTIME_MAX_A
 _STREAM_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(RUNTIME_MAX_ACTIVE_STREAMS)
 _AUX_STREAM_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(RUNTIME_MAX_ACTIVE_AUX_STREAMS)
 _CONNECTION_ADMISSION_SEMAPHORE = threading.BoundedSemaphore(RUNTIME_MAX_ACTIVE_CONNECTIONS)
+_LOCAL_CONTROL_CONNECTION_SEMAPHORE = threading.BoundedSemaphore(
+    RUNTIME_MAX_ACTIVE_LOCAL_CONTROL_CONNECTIONS
+)
 
 
 def _runtime_snapshot_invalidation_count_for_current_thread() -> int:
@@ -6906,6 +6989,8 @@ def _record_runtime_snapshot_invalidation_for_current_thread() -> None:
 _STREAM_ENDPOINTS = {
     "/session-live-events",
     "/session-events-v2",
+    "/session-control/v1/events",
+    "/provider-controls/stream",
     "/device-events",
     "/transcript-stream",
     "/terminal-stream",
@@ -6993,6 +7078,56 @@ def _release_invocation_stream_lease(device_id: str, lease: threading.Event) -> 
     with _INVOCATION_STREAM_LEASES_LOCK:
         if _INVOCATION_STREAM_LEASES.get(device_id) is lease:
             _INVOCATION_STREAM_LEASES.pop(device_id, None)
+
+
+_GENERIC_STREAM_LEASES_LOCK = threading.Lock()
+_GENERIC_STREAM_LEASES: dict[tuple[str, ...], list[threading.Event]] = {}
+
+
+def _replace_generic_stream_lease(
+    bucket_key: tuple[str, ...],
+    *,
+    max_per_bucket: int = 1,
+) -> threading.Event:
+    lease = threading.Event()
+    limit = max(1, int(max_per_bucket))
+    with _GENERIC_STREAM_LEASES_LOCK:
+        bucket = [ev for ev in _GENERIC_STREAM_LEASES.get(bucket_key, []) if not ev.is_set()]
+        bucket.append(lease)
+        while len(bucket) > limit:
+            evicted = bucket.pop(0)
+            evicted.set()
+        _GENERIC_STREAM_LEASES[bucket_key] = bucket
+    return lease
+
+
+def _release_generic_stream_lease(
+    bucket_key: tuple[str, ...],
+    lease: threading.Event,
+) -> None:
+    with _GENERIC_STREAM_LEASES_LOCK:
+        bucket = _GENERIC_STREAM_LEASES.get(bucket_key)
+        if not bucket:
+            return
+        remaining = [ev for ev in bucket if ev is not lease and not ev.is_set()]
+        if remaining:
+            _GENERIC_STREAM_LEASES[bucket_key] = remaining
+        else:
+            _GENERIC_STREAM_LEASES.pop(bucket_key, None)
+
+
+def _enable_sse_socket_keepalive(sock: Any) -> None:
+    if sock is None or not hasattr(sock, "setsockopt"):
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if sys.platform == "darwin":
+            # TCP_KEEPALIVE = 0x10 (idle seconds), TCP_KEEPINTVL = 0x101, TCP_KEEPCNT = 0x102
+            sock.setsockopt(socket.IPPROTO_TCP, 0x10, 15)
+            sock.setsockopt(socket.IPPROTO_TCP, 0x101, 5)
+            sock.setsockopt(socket.IPPROTO_TCP, 0x102, 3)
+    except OSError:
+        pass
 
 PUBLIC_ENDPOINTS = {"/health", "/healthz", "/readyz", "/manifest", "/pair/psk-claim-v2", "/pair/psk-activate", "/pair/reauth-challenge", "/pair/reauth-claim"}
 
@@ -8699,13 +8834,64 @@ def _clear_auth_result_cache() -> None:
         _auth_result_cache_generation += 1
 
 
+_REAL_BUILD_RUNTIME_INFO = _build_runtime_info
+_RUNTIME_INFO_SNAPSHOT_LOCK = threading.Lock()
+_RUNTIME_INFO_SNAPSHOT_CACHE: tuple[float, tuple[Any, ...], dict] | None = None
+_RUNTIME_INFO_SNAPSHOT_TTL_SECONDS = 10.0
+
+
 def _runtime_info_snapshot() -> dict:
+    global _RUNTIME_INFO_SNAPSHOT_CACHE
     if _build_runtime_info is not None:
+        use_fast_cache = _build_runtime_info is _REAL_BUILD_RUNTIME_INFO
+        fast_key = None
+        now_mono = _time.monotonic()
+        if use_fast_cache:
+            try:
+                st = os.lstat(_DAEMON_SCRIPT_PATH)
+                manifest_candidate = (
+                    _DAEMON_SCRIPT_PATH.parent.parent / "manifest.json"
+                    if _DAEMON_SCRIPT_PATH.parent.name == "companiond"
+                    else _DAEMON_SCRIPT_PATH.parent / "manifest.json"
+                )
+                try:
+                    mst = os.lstat(manifest_candidate)
+                    m_sig = (mst.st_mtime_ns, mst.st_ctime_ns, mst.st_size)
+                except OSError:
+                    m_sig = None
+                fast_key = (
+                    str(_DAEMON_SCRIPT_PATH),
+                    RUNTIME_DAEMON_LABEL,
+                    st.st_mtime_ns,
+                    st.st_ctime_ns,
+                    st.st_size,
+                    m_sig,
+                    os.environ.get("PAIRLING_PAIRDROP_ROOT", ""),
+                )
+                with _RUNTIME_INFO_SNAPSHOT_LOCK:
+                    cached = _RUNTIME_INFO_SNAPSHOT_CACHE
+                if (
+                    cached is not None
+                    and now_mono - cached[0] < _RUNTIME_INFO_SNAPSHOT_TTL_SECONDS
+                    and cached[1] == fast_key
+                ):
+                    return dict(cached[2])
+            except OSError:
+                fast_key = None
         try:
-            return _build_runtime_info(
+            result = _build_runtime_info(
                 _DAEMON_SCRIPT_PATH,
                 launchd_label=RUNTIME_DAEMON_LABEL,
             )
+            if (
+                use_fast_cache
+                and fast_key is not None
+                and isinstance(result, dict)
+                and result.get("verified") is True
+            ):
+                with _RUNTIME_INFO_SNAPSHOT_LOCK:
+                    _RUNTIME_INFO_SNAPSHOT_CACHE = (now_mono, fast_key, dict(result))
+            return result
         except Exception as exc:
             return {
                 "name": RUNTIME_NAME,
@@ -8863,30 +9049,73 @@ def _agent_registry_bootstrap_schema(conn) -> None:
 # registry connections at per-second cadences per subscriber. Keyed by path
 # so tests that repoint AGENT_REGISTRY_DB still bootstrap their fresh file.
 _REGISTRY_BOOTSTRAPPED_PATHS: set = set()
+_AGENT_REGISTRY_THREAD_LOCAL = threading.local()
+
+
+def _close_thread_local_agent_registry_conn() -> None:
+    conn = getattr(_AGENT_REGISTRY_THREAD_LOCAL, "conn", None)
+    _AGENT_REGISTRY_THREAD_LOCAL.conn = None
+    _AGENT_REGISTRY_THREAD_LOCAL.db_path = None
+    _AGENT_REGISTRY_THREAD_LOCAL.in_use = False
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 @contextmanager
 def _agent_registry_conn():
     db_path = str(AGENT_REGISTRY_DB)
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.row_factory = sqlite3.Row
-        # WAL + busy_timeout are mandatory before claude-volume writes land
-        # here: hooks POST register/heartbeat from many processes while the
-        # daemon reads, and the default rollback journal serializes hard.
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=3000")
-        conn.execute("PRAGMA synchronous=NORMAL")
+    reused = not bool(getattr(_AGENT_REGISTRY_THREAD_LOCAL, "in_use", False))
+    if reused:
+        conn = getattr(_AGENT_REGISTRY_THREAD_LOCAL, "conn", None)
+        if (
+            conn is not None
+            and getattr(_AGENT_REGISTRY_THREAD_LOCAL, "db_path", None) != db_path
+        ):
+            _close_thread_local_agent_registry_conn()
+            conn = None
+        if conn is None:
+            conn = sqlite3.connect(db_path)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=3000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            _AGENT_REGISTRY_THREAD_LOCAL.conn = conn
+            _AGENT_REGISTRY_THREAD_LOCAL.db_path = db_path
         if db_path not in _REGISTRY_BOOTSTRAPPED_PATHS:
             _agent_registry_bootstrap_schema(conn)
             _REGISTRY_BOOTSTRAPPED_PATHS.add(db_path)
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+        _AGENT_REGISTRY_THREAD_LOCAL.in_use = True
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                _close_thread_local_agent_registry_conn()
+            raise
+        finally:
+            _AGENT_REGISTRY_THREAD_LOCAL.in_use = False
+    else:
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=3000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            if db_path not in _REGISTRY_BOOTSTRAPPED_PATHS:
+                _agent_registry_bootstrap_schema(conn)
+                _REGISTRY_BOOTSTRAPPED_PATHS.add(db_path)
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def _approval_command_preview(tool_name: str, tool_input: dict) -> str:
@@ -14167,6 +14396,13 @@ def _clear_runtime_load_caches_for_tests() -> None:
         _runtime_snapshot_cache.clear()
     with _provider_probe_cache_lock:
         _provider_probe_cache.clear()
+    with _CLOSED_CATALOG_SESSION_CACHE_LOCK:
+        _CLOSED_CATALOG_SESSION_CACHE.clear()
+    with _FIRST_PROMPT_CACHE_LOCK:
+        _FIRST_PROMPT_IMMUTABLE_CACHE.clear()
+        _LAST_ASSISTANT_TEXT_CACHE.clear()
+    with _SESSION_TRANSCRIPT_INCREMENTAL_LOCK:
+        _SESSION_TRANSCRIPT_INCREMENTAL_CACHE.clear()
     _clear_auth_result_cache()
     _SESSION_TRANSCRIPT_STATS_CACHE.clear()
     _clear_codex_rollout_caches()
@@ -14178,10 +14414,29 @@ def _cached_probe(key: str, ttl_seconds: float, loader):
         cached = _health_probe_cache.get(key)
         if cached is not None and now - cached[0] < ttl_seconds:
             return _copy_cache_value(cached[1])
-    value = loader()
-    with _health_probe_cache_lock:
-        _health_probe_cache[key] = (now, _copy_cache_value(value))
-    return _copy_cache_value(value)
+        key_lock_entry = _health_probe_key_locks.get(key)
+        if key_lock_entry is None:
+            key_lock_entry = _RuntimeSnapshotKeyLock()
+            _health_probe_key_locks[key] = key_lock_entry
+        key_lock_entry.users += 1
+    try:
+        with key_lock_entry.lock:
+            now = _time.time()
+            with _health_probe_cache_lock:
+                cached = _health_probe_cache.get(key)
+                if cached is not None and now - cached[0] < ttl_seconds:
+                    return _copy_cache_value(cached[1])
+            value = loader()
+            with _health_probe_cache_lock:
+                _health_probe_cache[key] = (_time.time(), _copy_cache_value(value))
+            return _copy_cache_value(value)
+    finally:
+        with _health_probe_cache_lock:
+            current_entry = _health_probe_key_locks.get(key)
+            if current_entry is key_lock_entry:
+                key_lock_entry.users -= 1
+                if key_lock_entry.users == 0:
+                    _health_probe_key_locks.pop(key, None)
 
 
 def _clear_health_probe_caches_for_tests() -> None:
@@ -14668,6 +14923,9 @@ def _bonjour_hostname(raw_hostname: str | None) -> str | None:
 
 
 def _probe_listener_entries() -> list[str]:
+    with _ACTIVE_TCP_LISTENER_LOCK:
+        if _ACTIVE_TCP_LISTENER_ENTRIES:
+            return list(_ACTIVE_TCP_LISTENER_ENTRIES)
     host = BOUND_HOST or os.environ.get("PAIRLING_BOUND_HOST", "")
     entries: list[str] = []
     ok, out, _ = _run_text(["/usr/sbin/lsof", "-nP", f"-iTCP:{PORT}", "-sTCP:LISTEN"], timeout=3)
@@ -14948,11 +15206,11 @@ def _health_payload(authenticated: bool = False, auth_result=None) -> dict:
     if connect.get("summary") is not None:
         coordinator = dict(coordinator)
         coordinator["pairling_connect"] = connect["summary"]
-    routes = _health_routes(coordinator)
     ok = coordinator.get("readiness") in ("ready", "warning")
     runtime_info = _runtime_info_snapshot()
     if not authenticated:
         return _public_health_payload(ok=ok, runtime_info=runtime_info)
+    routes = _health_routes(coordinator)
     payload = {
         "ok": ok,
         "schema_version": 1,
@@ -15004,6 +15262,8 @@ def _cached_health_payload(authenticated: bool = False, auth_result=None) -> dic
             return _copy_cache_value(cached[1])
     payload = _health_payload(authenticated=authenticated, auth_result=auth_result)
     with _health_payload_cache_lock:
+        if len(_health_payload_cache) >= 64 and key not in _health_payload_cache:
+            _health_payload_cache.pop(next(iter(_health_payload_cache)), None)
         _health_payload_cache[key] = (now, _copy_cache_value(payload))
     return _copy_cache_value(payload)
 
@@ -21010,6 +21270,13 @@ def _session_workspace_identity(project: str | None) -> dict:
         return {"branch": None, "worktree": None}
 
     def load() -> dict:
+        fast = (
+            _pure_python_git_workspace_identity(Path(project))
+            if _pure_python_git_workspace_identity is not None
+            else None
+        )
+        if fast is not None:
+            return fast
         ok, root_out, _ = _run_text(
             ["git", "-C", project, "rev-parse", "--show-toplevel"], timeout=2.0
         )
@@ -21090,6 +21357,13 @@ def _bounded_transcript_stream_start(*, since: int, size: int) -> int:
     return min(since, size)
 
 
+_SESSION_TRANSCRIPT_INCREMENTAL_LOCK = threading.Lock()
+_SESSION_TRANSCRIPT_INCREMENTAL_CACHE: dict[
+    tuple[str, str, int, int],
+    tuple[int, int, float | None],
+] = {}
+
+
 def _session_transcript_stats(path: Path | str | None, provider: str, native_id: str) -> dict:
     provider = str(provider or "").strip().lower()
     if provider not in _SUPPORTED_TRANSCRIPT_PROVIDERS:
@@ -21110,8 +21384,7 @@ def _session_transcript_stats(path: Path | str | None, provider: str, native_id:
         }
     target = Path(path)
     try:
-        with _open_session_transcript_file(target) as handle:
-            stat = os.fstat(handle.fileno())
+        handle = _session_transcript_handle(target)
     except OSError:
         return {
             "turn_count": None,
@@ -21120,99 +21393,143 @@ def _session_transcript_stats(path: Path | str | None, provider: str, native_id:
             "last_meaningful_turn_at": None,
         }
 
-    key = (
-        str(target),
-        provider,
-        native_id,
-        int(stat.st_mtime_ns),
-        int(stat.st_size),
-    )
-    cached = _SESSION_TRANSCRIPT_STATS_CACHE.get(key)
-    if cached is not None:
-        return dict(cached)
+    with handle as f:
+        try:
+            st = os.fstat(f.fileno())
+        except OSError:
+            return {
+                "turn_count": None,
+                "bytes": None,
+                "mtime": None,
+                "last_meaningful_turn_at": None,
+            }
 
-    turns = 0
-    last_meaningful_turn_at: float | None = None
-    partial = stat.st_size > TRANSCRIPT_STATS_MAX_SCAN_BYTES
-    try:
-        if partial:
-            iterable = [raw.decode("utf-8", errors="replace") for raw in _tail_lines(
-                target,
-                max_lines=2500,
-                max_bytes=TRANSCRIPT_STATS_MAX_SCAN_BYTES,
-            )]
-        elif provider in {"codex", "claude", "omp", "antigravity"}:
-            with _open_session_transcript_file(target) as f:
-                if provider == "codex":
-                    iterable = [
-                        raw.decode("utf-8", errors="replace")
-                        for raw in f
-                    ]
+        key = (
+            str(target),
+            provider,
+            native_id,
+            int(st.st_mtime_ns),
+            int(st.st_size),
+        )
+        cached = _SESSION_TRANSCRIPT_STATS_CACHE.get(key)
+        if cached is not None:
+            return dict(cached)
+
+        turns = 0
+        last_meaningful_turn_at: float | None = None
+        partial = st.st_size > TRANSCRIPT_STATS_MAX_SCAN_BYTES
+        incr_key = (provider, native_id, int(st.st_dev), int(st.st_ino))
+        scan_offset = 0
+        scanned_end = int(st.st_size)
+        try:
+            if partial:
+                start = max(0, int(st.st_size) - TRANSCRIPT_STATS_MAX_SCAN_BYTES)
+                f.seek(start)
+                data = f.read(min(int(st.st_size), TRANSCRIPT_STATS_MAX_SCAN_BYTES))
+                if start > 0:
+                    nl = data.find(b"\n")
+                    data = data[nl + 1:] if nl >= 0 else b""
+                raw_lines = data.splitlines()[-2500:]
+                iterable = [raw.decode("utf-8", errors="replace") for raw in raw_lines]
+            elif provider in {"codex", "claude", "omp", "antigravity"}:
+                with _SESSION_TRANSCRIPT_INCREMENTAL_LOCK:
+                    prev_incr = _SESSION_TRANSCRIPT_INCREMENTAL_CACHE.get(incr_key)
+                if prev_incr is not None and 0 < prev_incr[0] <= int(st.st_size):
+                    scan_offset, turns, last_meaningful_turn_at = prev_incr
+                if scan_offset > 0:
+                    f.seek(scan_offset)
+                chunk = f.read(max(0, int(st.st_size) - scan_offset))
+                last_nl = chunk.rfind(b"\n")
+                if scan_offset > 0 and last_nl < 0 and chunk:
+                    # Partial trailing line without newline yet; keep offset prior to partial line
+                    raw_lines = []
+                    scanned_end = scan_offset
+                elif last_nl >= 0 and last_nl + 1 < len(chunk):
+                    scanned_end = scan_offset + last_nl + 1
+                    raw_lines = chunk[: last_nl + 1].splitlines()
                 else:
-                    iterable = list(f)
-        else:
-            raise _UnsupportedTranscriptProviderError(provider)
-        if provider == "codex":
-            for raw in iterable:
-                if not raw.strip():
-                    continue
-                for row in _normalize_codex_line(raw, native_id):
-                    msg = row.get("message") or {}
-                    if msg.get("role") == "user":
+                    scanned_end = scan_offset + len(chunk)
+                    raw_lines = chunk.splitlines()
+                if provider == "codex":
+                    iterable = [raw.decode("utf-8", errors="replace") for raw in raw_lines]
+                else:
+                    iterable = raw_lines
+            else:
+                raise _UnsupportedTranscriptProviderError(provider)
+
+            if provider == "codex":
+                for raw in iterable:
+                    if not raw.strip():
+                        continue
+                    for row in _normalize_codex_line(raw, native_id):
+                        msg = row.get("message") or {}
+                        if msg.get("role") == "user":
+                            turns += 1
+                        meaningful_at = _meaningful_transcript_turn_at(row)
+                        if meaningful_at is not None:
+                            last_meaningful_turn_at = max(
+                                last_meaningful_turn_at or meaningful_at,
+                                meaningful_at,
+                            )
+            elif provider in {"claude", "omp"}:
+                for raw in iterable:
+                    if not raw.strip():
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except (ValueError, json.JSONDecodeError):
+                        continue
+                    msg = obj.get("message") or {}
+                    user_type = "user" if provider == "claude" else "message"
+                    if obj.get("type") == user_type and msg.get("role") == "user":
                         turns += 1
-                    meaningful_at = _meaningful_transcript_turn_at(row)
+                    meaningful_at = _meaningful_transcript_turn_at(obj)
                     if meaningful_at is not None:
                         last_meaningful_turn_at = max(
                             last_meaningful_turn_at or meaningful_at,
                             meaningful_at,
                         )
-        elif provider in {"claude", "omp"}:
-            for raw in iterable:
-                if not raw.strip():
-                    continue
-                try:
-                    obj = json.loads(raw)
-                except (ValueError, json.JSONDecodeError):
-                    continue
-                msg = obj.get("message") or {}
-                user_type = "user" if provider == "claude" else "message"
-                if obj.get("type") == user_type and msg.get("role") == "user":
-                    turns += 1
-                meaningful_at = _meaningful_transcript_turn_at(obj)
-                if meaningful_at is not None:
-                    last_meaningful_turn_at = max(
-                        last_meaningful_turn_at or meaningful_at,
-                        meaningful_at,
+            elif provider == "antigravity":
+                for raw in iterable:
+                    if not raw.strip():
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except (ValueError, json.JSONDecodeError):
+                        continue
+                    if (
+                        str(obj.get("source") or "").strip().upper() == "USER_EXPLICIT"
+                        and str(obj.get("type") or "").strip().upper() == "USER_INPUT"
+                    ):
+                        turns += 1
+                    meaningful_at = _antigravity_meaningful_turn_at(obj)
+                    if meaningful_at is not None:
+                        last_meaningful_turn_at = max(
+                            last_meaningful_turn_at or meaningful_at,
+                            meaningful_at,
+                        )
+            else:
+                raise _UnsupportedTranscriptProviderError(provider)
+            if not partial:
+                with _SESSION_TRANSCRIPT_INCREMENTAL_LOCK:
+                    if len(_SESSION_TRANSCRIPT_INCREMENTAL_CACHE) >= 2048:
+                        _SESSION_TRANSCRIPT_INCREMENTAL_CACHE.pop(
+                            next(iter(_SESSION_TRANSCRIPT_INCREMENTAL_CACHE)),
+                            None,
+                        )
+                    _SESSION_TRANSCRIPT_INCREMENTAL_CACHE[incr_key] = (
+                        scanned_end,
+                        turns,
+                        last_meaningful_turn_at,
                     )
-        elif provider == "antigravity":
-            for raw in iterable:
-                if not raw.strip():
-                    continue
-                try:
-                    obj = json.loads(raw)
-                except (ValueError, json.JSONDecodeError):
-                    continue
-                if (
-                    str(obj.get("source") or "").strip().upper() == "USER_EXPLICIT"
-                    and str(obj.get("type") or "").strip().upper() == "USER_INPUT"
-                ):
-                    turns += 1
-                meaningful_at = _antigravity_meaningful_turn_at(obj)
-                if meaningful_at is not None:
-                    last_meaningful_turn_at = max(
-                        last_meaningful_turn_at or meaningful_at,
-                        meaningful_at,
-                    )
-        else:
-            raise _UnsupportedTranscriptProviderError(provider)
-    except OSError:
-        return {
-            "turn_count": None,
-            "bytes": stat.st_size,
-            "mtime": int(stat.st_mtime),
-            "partial": partial,
-            "last_meaningful_turn_at": None,
-        }
+        except OSError:
+            return {
+                "turn_count": None,
+                "bytes": st.st_size,
+                "mtime": int(st.st_mtime),
+                "partial": partial,
+                "last_meaningful_turn_at": None,
+            }
 
     if partial and provider != "omp":
         last_meaningful_turn_at = _last_meaningful_transcript_turn_at(
@@ -21220,8 +21537,8 @@ def _session_transcript_stats(path: Path | str | None, provider: str, native_id:
         )
     stats = {
         "turn_count": turns,
-        "bytes": stat.st_size,
-        "mtime": int(stat.st_mtime),
+        "bytes": st.st_size,
+        "mtime": int(st.st_mtime),
         "partial": partial,
         "last_meaningful_turn_at": last_meaningful_turn_at,
     }
@@ -24175,6 +24492,44 @@ def _get_thread_local_control_receipt_conn(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _close_thread_local_control_receipt_conns() -> None:
+    conns: dict[str, tuple[tuple[int, int], sqlite3.Connection]] | None = getattr(
+        _CONTROL_RECEIPT_CONN_LOCAL, "conns", None
+    )
+    _CONTROL_RECEIPT_CONN_LOCAL.conns = None
+    if not conns:
+        return
+    for _, (_, conn) in list(conns.items()):
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _close_all_current_thread_resources() -> None:
+    for store_obj in (
+        _PAIRDROP_STORE_SINGLETON,
+        DEVICE_REGISTRY,
+        _SESSION_EVENT_LOG,
+        _AGENT_ACTIVITY_STORE,
+        _SESSION_DRIVER_STORE,
+        _MANAGED_PROVIDER_SESSION_STORE,
+    ):
+        if store_obj is not None and hasattr(store_obj, "close_thread_connection"):
+            try:
+                store_obj.close_thread_connection()
+            except Exception:
+                pass
+    try:
+        _close_thread_local_control_receipt_conns()
+    except Exception:
+        pass
+    try:
+        _close_thread_local_agent_registry_conn()
+    except Exception:
+        pass
+
+
 @contextmanager
 def _control_receipt_conn():
     db_path = str(CONTROL_RECEIPT_DB)
@@ -26517,28 +26872,32 @@ def _codex_rollout_paths() -> list[Path]:
             root = CODEX_SESSIONS_DIR.resolve(strict=True)
         except OSError:
             return []
-        paths: list[Path] = []
-        try:
-            for path in root.rglob("rollout-*.jsonl"):
-                try:
-                    if path.is_symlink():
-                        continue
-                    resolved = path.resolve(strict=True)
-                    resolved.relative_to(root)
-                    if resolved.is_file():
-                        paths.append(resolved)
-                except (OSError, ValueError):
-                    continue
-        except OSError:
-            return []
+        timed_paths: list[tuple[float, Path]] = []
 
-        def modified_at(path: Path) -> float:
+        def scan_dir(dir_path: str) -> None:
             try:
-                return path.stat().st_mtime
+                with os.scandir(dir_path) as it:
+                    for entry in it:
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(st.st_mode):
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            scan_dir(entry.path)
+                        elif (
+                            stat.S_ISREG(st.st_mode)
+                            and entry.name.startswith("rollout-")
+                            and entry.name.endswith(".jsonl")
+                        ):
+                            timed_paths.append((st.st_mtime, Path(entry.path)))
             except OSError:
-                return 0.0
+                return
 
-        paths.sort(key=modified_at, reverse=True)
+        scan_dir(str(root))
+        timed_paths.sort(key=lambda item: item[0], reverse=True)
+        paths = [item[1] for item in timed_paths]
         _codex_rollout_paths_cache["ts"] = _time.time()
         _codex_rollout_paths_cache["paths"] = paths
         return list(paths)
@@ -26547,7 +26906,7 @@ def _codex_rollout_paths() -> list[Path]:
 def _codex_rollout_file_identity(path: Path) -> tuple[str, int, int, int, int, int] | None:
     try:
         link_stat = path.lstat()
-        target_stat = path.stat()
+        target_stat = path.stat() if stat.S_ISLNK(link_stat.st_mode) else link_stat
     except OSError:
         return None
     return (
@@ -28509,13 +28868,20 @@ def _omp_resume_paths_to_watch(open_native_ids: set[str]) -> set[str]:
 
 
 def _run_session_membership_watch(subscription) -> None:
+    last_dir_refresh_at = 0.0
     while True:
         try:
             event = subscription.get()
             if event is None:
                 continue
-            # A provider writes several files as it starts; let them land.
-            _time.sleep(0.25)
+            # Coalesce bursts of directory writes (such as provider log/presence
+            # files) to at most 1 Hz, while still reacting within 0.25s when the
+            # first event is a kernel process-exit notification.
+            if event.get("type") == "process_exited":
+                _time.sleep(0.25)
+            else:
+                since_last = _time.monotonic() - last_dir_refresh_at
+                _time.sleep(max(0.25, min(1.0, 1.0 - since_last)))
             exited: set[int] = set()
             changed: set[str] = set()
             while event is not None:
@@ -28529,6 +28895,7 @@ def _run_session_membership_watch(subscription) -> None:
             with _SESSION_WATCH_LOCK:
                 _OMP_RESUME_PATHS_CHANGED.update(changed)
             _refresh_device_catalog_ambient_truth(force=True)
+            last_dir_refresh_at = _time.monotonic()
         except Exception as error:
             print(
                 f"[session-membership-watch] {type(error).__name__}: {str(error)[:120]}",
@@ -28559,7 +28926,8 @@ def _sync_session_watches() -> None:
     membership = _session_membership_watch_paths() | _omp_resume_paths_to_watch(
         {native_id for provider, native_id in open_rows if provider == "omp"}
     )
-    added: list[tuple[str, str]] = []
+    added: set[tuple[str, str]] = set()
+    needs_observe: list[tuple[str, str]] = []
     with _SESSION_WATCH_LOCK:
         if not _SESSION_WATCH_THREADS:
             for name, target, topic in (
@@ -28586,26 +28954,57 @@ def _sync_session_watches() -> None:
             for handle in _SESSION_WATCHES.pop(key)["handles"].values():
                 handle.close()
         for key, row in open_rows.items():
+            row_sig = (
+                row.get("updated_at"),
+                row.get("metadata"),
+                row.get("pid"),
+                row.get("project"),
+            )
             if key not in _SESSION_WATCHES:
-                _SESSION_WATCHES[key] = {"handles": {}, "turn": None, "busy_since": None}
-                added.append(key)
+                _SESSION_WATCHES[key] = {
+                    "handles": {},
+                    "turn": None,
+                    "busy_since": None,
+                    "row_sig": row_sig,
+                }
+                added.add(key)
+                needs_observe.append(key)
+            elif _SESSION_WATCHES[key].get("row_sig") != row_sig:
+                _SESSION_WATCHES[key]["row_sig"] = row_sig
+                needs_observe.append(key)
             pid = int(row.get("pid") or 0)
             if pid > 0:
                 watcher.watch_process(pid, SESSION_MEMBERSHIP_WATCH_TOPIC)
-    # Every open session is looked at, not only a new one: a registration that
-    # rewrote a row's metadata is put right here, before the catalog reads it.
-    for provider, native_id in open_rows:
+    # Newly opened sessions and rows whose registry metadata changed are
+    # observed immediately; unchanged rows remain covered by their file watches.
+    for provider, native_id in needs_observe:
         try:
             _observe_session(provider, native_id, first=(provider, native_id) in added)
         except Exception:
             pass
 
 
+_FIRST_PROMPT_CACHE_LOCK = threading.Lock()
+_FIRST_PROMPT_IMMUTABLE_CACHE: dict[tuple, str] = {}
+_LAST_ASSISTANT_TEXT_CACHE: dict[tuple, str | None] = {}
+
+
 def _codex_first_prompt(path: Path, session_id: str, history: dict[str, dict]) -> str | None:
+    inode_key = None
+    try:
+        st = path.stat()
+        inode_key = ("codex", int(st.st_dev), int(st.st_ino))
+        with _FIRST_PROMPT_CACHE_LOCK:
+            cached_prompt = _FIRST_PROMPT_IMMUTABLE_CACHE.get(inode_key)
+        if cached_prompt is not None:
+            return cached_prompt
+    except OSError:
+        pass
     hist = history.get(session_id) or {}
     history_text = hist.get("text")
     scan_status: dict[str, str] = {}
     malformed_before_prompt = False
+    found_in_file: str | None = None
     try:
         for line in _iter_jsonl_prefix_lines(
             path,
@@ -28628,7 +29027,8 @@ def _codex_first_prompt(path: Path, session_id: str, history: dict[str, dict]) -
                     payload.get("message") or payload.get("text") or payload.get("content")
                 ).strip()
                 if text:
-                    return text[:500]
+                    found_in_file = text[:500]
+                    break
             rows = _normalize_codex_line(line, session_id)
             for row in rows:
                 msg = row.get("message") or {}
@@ -28645,9 +29045,22 @@ def _codex_first_prompt(path: Path, session_id: str, history: dict[str, dict]) -
                                     and "\n\n<INSTRUCTIONS>\n" in candidate
                                 )
                                 if not is_injected_context:
-                                    return candidate[:500]
+                                    found_in_file = candidate[:500]
+                                    break
+            if found_in_file is not None:
+                break
     except OSError:
         pass
+    if found_in_file is not None:
+        if inode_key is not None:
+            with _FIRST_PROMPT_CACHE_LOCK:
+                if len(_FIRST_PROMPT_IMMUTABLE_CACHE) >= 4096:
+                    _FIRST_PROMPT_IMMUTABLE_CACHE.pop(
+                        next(iter(_FIRST_PROMPT_IMMUTABLE_CACHE)),
+                        None,
+                    )
+                _FIRST_PROMPT_IMMUTABLE_CACHE[inode_key] = found_in_file
+        return found_in_file
     if (
         not malformed_before_prompt
         and scan_status.get("stop_reason") == "eof"
@@ -30671,6 +31084,16 @@ def _peek_cwd_from_transcript(path: Path) -> str:
 
 def _peek_first_prompt(path: Path, max_chars: int = 200) -> str | None:
     """Return the first real (non-slash-command, non-system) user prompt as a snippet."""
+    inode_key = None
+    try:
+        st = path.stat()
+        inode_key = ("claude", int(st.st_dev), int(st.st_ino), int(max_chars))
+        with _FIRST_PROMPT_CACHE_LOCK:
+            cached_prompt = _FIRST_PROMPT_IMMUTABLE_CACHE.get(inode_key)
+        if cached_prompt is not None:
+            return cached_prompt
+    except OSError:
+        return None
     try:
         for line in _iter_jsonl_prefix_lines(path, max_lines=201):
             try:
@@ -30716,44 +31139,86 @@ def _peek_first_prompt(path: Path, max_chars: int = 200) -> str | None:
                 continue
             # Take first non-empty line of cleaned text
             first_line = cleaned.split("\n", 1)[0].strip()
-            return first_line[:max_chars] if first_line else None
+            if first_line:
+                result = first_line[:max_chars]
+                if inode_key is not None:
+                    with _FIRST_PROMPT_CACHE_LOCK:
+                        if len(_FIRST_PROMPT_IMMUTABLE_CACHE) >= 4096:
+                            _FIRST_PROMPT_IMMUTABLE_CACHE.pop(
+                                next(iter(_FIRST_PROMPT_IMMUTABLE_CACHE)),
+                                None,
+                            )
+                        _FIRST_PROMPT_IMMUTABLE_CACHE[inode_key] = result
+                return result
+            return None
     except Exception:
         pass
+    return None
+
+
+def _extract_assistant_text_from_jsonl_line(raw_line: bytes | str) -> str | None:
+    try:
+        obj = json.loads(raw_line)
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or obj.get("type") != "assistant":
+        return None
+    msg = obj.get("message") or {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                t = block.get("text")
+                if isinstance(t, str) and t:
+                    parts.append(t)
+        joined = "\n\n".join(parts)
+        return joined if joined else None
+    if isinstance(content, str) and content:
+        return content
     return None
 
 
 def _peek_last_assistant_text(path: Path, max_chars: int = 4000) -> str | None:
     """Return the most recent assistant text content from the transcript JSONL."""
     try:
-        # Read whole file in reverse-chunk-friendly form for v1
-        last_text = None
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                if obj.get("type") != "assistant":
-                    continue
-                msg = obj.get("message") or {}
-                content = msg.get("content")
-                if isinstance(content, list):
-                    parts = []
-                    for block in content:
-                        if isinstance(block, dict) and block.get("type") == "text":
-                            t = block.get("text")
-                            if isinstance(t, str):
-                                parts.append(t)
-                    joined = "\n\n".join(p for p in parts if p)
-                    if joined:
-                        last_text = joined
-                elif isinstance(content, str) and content:
-                    last_text = content
-        if last_text:
-            return last_text[:max_chars]
+        st = os.stat(path)
+        cache_key = (str(path), int(st.st_mtime_ns), int(st.st_size), int(max_chars))
+        with _FIRST_PROMPT_CACHE_LOCK:
+            if cache_key in _LAST_ASSISTANT_TEXT_CACHE:
+                return _LAST_ASSISTANT_TEXT_CACHE[cache_key]
+        last_text: str | None = None
+        tail_window = 262144
+        with open(path, "rb") as f:
+            size = int(st.st_size)
+            start = max(0, size - tail_window)
+            f.seek(start)
+            chunk = f.read(min(size, tail_window))
+            if start > 0:
+                nl = chunk.find(b"\n")
+                chunk = chunk[nl + 1:] if nl >= 0 else b""
+            for raw_line in reversed(chunk.splitlines()):
+                extracted = _extract_assistant_text_from_jsonl_line(raw_line)
+                if extracted:
+                    last_text = extracted[:max_chars]
+                    break
+            if last_text is None and start > 0:
+                # Fallback only when a huge trailing tool result hid the assistant turn
+                f.seek(0)
+                for raw_line in f:
+                    extracted = _extract_assistant_text_from_jsonl_line(raw_line)
+                    if extracted:
+                        last_text = extracted[:max_chars]
+        with _FIRST_PROMPT_CACHE_LOCK:
+            if len(_LAST_ASSISTANT_TEXT_CACHE) >= 512:
+                _LAST_ASSISTANT_TEXT_CACHE.pop(
+                    next(iter(_LAST_ASSISTANT_TEXT_CACHE)),
+                    None,
+                )
+            _LAST_ASSISTANT_TEXT_CACHE[cache_key] = last_text
+        return last_text
     except Exception:
-        pass
-    return None
+        return None
 
 
 def _worker_stats_payload(since_min: int = 60) -> dict:
@@ -31768,6 +32233,68 @@ def _activity_stream_canonical_digest(items: list[dict], coarse_bucket: int) -> 
     ).hexdigest()
 
 
+_BATTERY_STATE_CACHE: dict[str, object] = {"ts": 0.0, "value": None}
+_BATTERY_STATE_CACHE_TTL_SEC = 15.0
+
+
+def _parse_pmset_battery_output(raw: str) -> dict:
+    text = str(raw or "")
+    lower = text.lower()
+    on_ac = "'ac power'" in lower
+    power_source = "ac" if on_ac else ("battery" if "'battery power'" in lower else "unknown")
+    match = re.search(
+        r"InternalBattery[^\n]*?\b(\d{1,3})%\s*;\s*([^;\n]+)",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return {
+            "present": False,
+            "percent": None,
+            "charging": False,
+            "power_source": power_source,
+        }
+    percent = max(0, min(100, int(match.group(1))))
+    state_token = match.group(2).strip().lower()
+    is_discharging = "discharg" in state_token
+    is_charging = (not is_discharging) and (
+        on_ac or state_token in {"charging", "charged", "finishing charge"}
+    )
+    return {
+        "present": True,
+        "percent": percent,
+        "charging": bool(is_charging),
+        "power_source": power_source,
+    }
+
+
+def _read_mac_battery_state(now: float | None = None) -> dict:
+    ts = _time.time() if now is None else float(now)
+    cached_val = _BATTERY_STATE_CACHE.get("value")
+    cached_ts = float(_BATTERY_STATE_CACHE.get("ts") or 0.0)
+    if isinstance(cached_val, dict) and (ts - cached_ts) < _BATTERY_STATE_CACHE_TTL_SEC:
+        return dict(cached_val)
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/pmset", "-g", "batt"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        parsed = _parse_pmset_battery_output(proc.stdout if proc.returncode == 0 else "")
+    except Exception:
+        parsed = {
+            "present": False,
+            "percent": None,
+            "charging": False,
+            "power_source": "unknown",
+        }
+    _BATTERY_STATE_CACHE["ts"] = ts
+    _BATTERY_STATE_CACHE["value"] = parsed
+    return dict(parsed)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def _stream_authorization_is_current(self) -> bool:
@@ -31895,9 +32422,13 @@ class Handler(BaseHTTPRequestHandler):
             or getattr(self, "command", "") == "HEAD"
         )
         body_unconsumed = not getattr(self, "_body_consumed", True)
+        is_local_control = bool(
+            getattr(getattr(self, "server", None), "pairling_local_control", False)
+        )
         must_close = bool(
             is_sse
             or body_unconsumed
+            or is_local_control
             or getattr(self, "close_connection", False)
         )
         if not is_sse:
@@ -31926,6 +32457,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile = _BodylessDiscardWriter(self.wfile, abort_stream=is_sse)
             return
         if is_sse:
+            _enable_sse_socket_keepalive(getattr(self, "connection", None))
             if isinstance(self.wfile, _RevalidatingStreamWriter):
                 self.wfile.reset()
             else:
@@ -31944,6 +32476,83 @@ class Handler(BaseHTTPRequestHandler):
 
     timeout = REQUEST_READ_TIMEOUT_SECONDS
 
+    def handle(self):
+        self.close_connection = True
+        self._pairling_idle_keepalive_wait = False
+        self.handle_one_request()
+        while not self.close_connection:
+            self._pairling_idle_keepalive_wait = True
+            sock = getattr(self, "connection", None)
+            if sock is not None and hasattr(sock, "settimeout"):
+                try:
+                    sock.settimeout(IDLE_KEEPALIVE_TIMEOUT_SECONDS)
+                except OSError:
+                    pass
+            self.handle_one_request()
+
+    def handle_one_request(self):
+        idle_wait = bool(getattr(self, "_pairling_idle_keepalive_wait", False))
+        try:
+            try:
+                self.raw_requestline = self.rfile.readline(65537)
+            except (TimeoutError, socket.timeout) as exc:
+                if not idle_wait:
+                    self.log_error("Request timed out: %r", exc)
+                self.close_connection = True
+                return
+            self._pairling_idle_keepalive_wait = False
+            if idle_wait:
+                sock = getattr(self, "connection", None)
+                if (
+                    sock is not None
+                    and hasattr(sock, "settimeout")
+                    and self.timeout is not None
+                ):
+                    try:
+                        sock.settimeout(self.timeout)
+                    except OSError:
+                        pass
+            if len(self.raw_requestline) > 65536:
+                self.requestline = ""
+                self.request_version = ""
+                self.command = ""
+                self.send_error(414)
+                return
+            if not self.raw_requestline:
+                self.close_connection = True
+                return
+            if not self.parse_request():
+                return
+            mname = "do_" + self.command
+            if not hasattr(self, mname):
+                self.send_error(501, "Unsupported method (%r)" % self.command)
+                return
+            method = getattr(self, mname)
+            method()
+            self.wfile.flush()
+        except (TimeoutError, socket.timeout) as exc:
+            self.log_error("Request timed out: %r", exc)
+            self.close_connection = True
+            return
+
+    def _acquire_stream_lease(
+        self,
+        stream_kind: str,
+        scope: str = "",
+        *,
+        max_per_bucket: int = 1,
+    ) -> threading.Event:
+        device_id = str(getattr(getattr(self, "pairling_auth", None), "device_id", "") or "")
+        if not device_id:
+            return threading.Event()
+        bucket_key = (stream_kind, device_id, scope)
+        lease = _replace_generic_stream_lease(
+            bucket_key,
+            max_per_bucket=max_per_bucket,
+        )
+        self._generic_stream_lease = (bucket_key, lease)
+        return lease
+
     def _release_runtime_admission(self) -> None:
         admission = getattr(self, "_runtime_admission", None)
         if admission is not None:
@@ -31959,11 +32568,16 @@ class Handler(BaseHTTPRequestHandler):
         if active_inv is not None:
             _release_invocation_stream_lease(*active_inv)
             self._invocation_stream_lease = None
+        active_gen = getattr(self, "_generic_stream_lease", None)
+        if active_gen is not None:
+            _release_generic_stream_lease(*active_gen)
+            self._generic_stream_lease = None
 
     def _run_dispatch(self):
         self._runtime_admission = None
         self._command_stream_lease = None
         self._invocation_stream_lease = None
+        self._generic_stream_lease = None
         self._pairling_sse_response = False
         has_wfile = hasattr(self, "wfile")
         orig_wfile = self.wfile if has_wfile else None
@@ -34884,9 +35498,11 @@ class Handler(BaseHTTPRequestHandler):
 
         return {"count": len(items), "items": items, "ts": _time.time()}
 
-    # ----- /filesystem/directories: folder-only browser for launch targets -----
+    # ----- /filesystem/directories: folder browser for launch targets (+ optional files for Compose) -----
     def _handle_filesystem_directories(self, q):
         raw_root = (q.get("root", [""])[0] or "").strip()
+        raw_include_files = (q.get("include_files", [""])[0] or "").strip().lower()
+        include_files = raw_include_files in {"1", "true", "yes"}
         try:
             offset = max(0, int(q.get("offset", ["0"])[0]))
         except (TypeError, ValueError):
@@ -34913,9 +35529,9 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             cached_listing = _cached_runtime_snapshot(
-                ("filesystem-directories-list", root, root_mtime_ns),
+                ("filesystem-directories-list", root, root_mtime_ns, include_files),
                 FILESYSTEM_DIRECTORIES_CACHE_SECONDS,
-                lambda: self._filesystem_directories_all(root, home, tmp),
+                lambda: self._filesystem_directories_all(root, home, tmp, include_files=include_files),
             )
         except PermissionError:
             self.send_error(403, f"permission denied: {root}")
@@ -34939,7 +35555,7 @@ class Handler(BaseHTTPRequestHandler):
         }
         self._send_json(payload)
 
-    def _filesystem_directories_all(self, root: str, home: str, tmp: str) -> dict:
+    def _filesystem_directories_all(self, root: str, home: str, tmp: str, *, include_files: bool = False) -> dict:
         authorized = _authorized_user_path(root, allow_tmp=True)
         directory_fd = open_directory_fd(authorized.path, root=authorized.root)
         try:
@@ -34950,18 +35566,36 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     try:
                         is_directory = entry.is_dir(follow_symlinks=False)
+                        is_regular_file = include_files and not is_directory and entry.is_file(follow_symlinks=False)
                     except OSError:
                         continue
-                    if not is_directory:
+                    if not is_directory and not is_regular_file:
                         continue
-                    items.append({
+                    row = {
                         "name": entry.name,
                         "path": str(authorized.path / entry.name),
-                    })
+                    }
+                    if include_files:
+                        row["is_directory"] = is_directory
+                        if is_regular_file:
+                            try:
+                                row["byte_size"] = int(entry.stat(follow_symlinks=False).st_size)
+                            except OSError:
+                                pass
+                    items.append(row)
         finally:
             os.close(directory_fd)
 
-        items.sort(key=lambda item: (item["name"].startswith("."), item["name"].lower()))
+        if include_files:
+            items.sort(
+                key=lambda item: (
+                    item["name"].startswith("."),
+                    not bool(item.get("is_directory", True)),
+                    item["name"].lower(),
+                )
+            )
+        else:
+            items.sort(key=lambda item: (item["name"].startswith("."), item["name"].lower()))
         parent = None
         if root != home and root != tmp:
             try:
@@ -45405,6 +46039,7 @@ class Handler(BaseHTTPRequestHandler):
             max(1, int((_time.time() - since) / 60)),
             announce_backfill=False,
         )
+        lease = self._acquire_stream_lease("agent_activity", max_per_bucket=1)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
@@ -45414,7 +46049,7 @@ class Handler(BaseHTTPRequestHandler):
         last_keepalive = _time.time()
         try:
             while _time.time() < deadline:
-                if not self._stream_authorization_is_current():
+                if lease.is_set() or not self._stream_authorization_is_current():
                     return
                 if activity.current_version > version:
                     changes = activity.changes_after(version, limit=100)
@@ -45432,8 +46067,10 @@ class Handler(BaseHTTPRequestHandler):
                             last_keepalive = _time.time()
                         version = current
                         continue
-                remaining = min(20.0, max(0.5, deadline - _time.time()))
+                remaining = min(3.0, max(0.5, deadline - _time.time()))
                 activity.wait_for_change(version, timeout=remaining)
+                if lease.is_set():
+                    return
                 if activity.current_version <= version and _time.time() - last_keepalive >= 20.0:
                     if not _sse_write_json_event(
                         self.wfile,
@@ -45466,6 +46103,7 @@ class Handler(BaseHTTPRequestHandler):
             since_min = int(q.get("since_min", ["360"])[0])
         except ValueError:
             since_min = 360
+        lease = self._acquire_stream_lease("activity", max_per_bucket=1)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
@@ -45474,7 +46112,7 @@ class Handler(BaseHTTPRequestHandler):
         deadline = _time.time() + 10 * 60
         last_hash = None
         while _time.time() < deadline:
-            if not self._stream_authorization_is_current():
+            if lease.is_set() or not self._stream_authorization_is_current():
                 return
             items = self._activity_items(since_min=since_min, limit=120)
             coarse_bucket = int(_time.monotonic() // 30.0)
@@ -45487,7 +46125,8 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     return
                 last_hash = digest
-            _time.sleep(2.0)
+            if lease.wait(timeout=2.0):
+                return
         try:
             self.wfile.write(b"event: done\ndata: {}\n\n")
             self.wfile.flush()
@@ -52998,15 +53637,31 @@ class Handler(BaseHTTPRequestHandler):
             if not family:
                 return None
             wanted = family.lower()
-            for state_path in sorted((HOME / ".claude" / "turn-state").glob("*.json"), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
+            recent_state_files: list[tuple[float, str]] = []
+            try:
+                with os.scandir(HOME / ".claude" / "turn-state") as it:
+                    for entry in it:
+                        if not entry.name.endswith(".json") or entry.name.startswith("."):
+                            continue
+                        try:
+                            recent_state_files.append(
+                                (entry.stat(follow_symlinks=False).st_mtime, entry.path)
+                            )
+                        except OSError:
+                            continue
+            except OSError:
+                recent_state_files = []
+            recent_state_files.sort(key=lambda item: item[0], reverse=True)
+            for _mtime, state_path in recent_state_files[:16]:
                 try:
-                    obj = json.loads(state_path.read_text(errors="replace"))
+                    with open(state_path, encoding="utf-8", errors="replace") as fh:
+                        obj = json.loads(fh.read())
                 except Exception:
                     continue
-                model = obj.get("model")
+                model = obj.get("model") if isinstance(obj, dict) else None
                 if isinstance(model, str) and model and wanted in model.lower() and model.lower() != wanted:
                     return model[:120]
-            for row in self._collect_session_rows(since_min=60 * 24 * 7, live_only=False, limit=100, include_first_prompt=False):
+            for row in self._collect_session_rows(since_min=60 * 24 * 7, live_only=False, limit=12, include_first_prompt=False):
                 sid = row.get("id")
                 if not sid:
                     continue
@@ -53233,16 +53888,24 @@ class Handler(BaseHTTPRequestHandler):
                 result.availability.provider_id: getattr(result.descriptor, "adapter_depth", "deep")
                 for result in enriched_results
             }
+            models_memo: dict[tuple[str, str | None], list] = {}
             for row in list(payload["providers"]) + list(payload["snapshot"].get("providers") or []):
                 row_id = str(row.get("provider_id") or row.get("provider") or "")
                 row["included"] = row_id not in excluded_set
                 default_model_val = default_models.get(row_id, (None, None, None))[0]
                 if "default_model" not in row:
                     row["default_model"] = default_model_val
-                row["available_models"] = _discover_provider_available_models(
-                    row_id,
-                    default_model=default_model_val,
-                )
+                memo_key = (row_id, default_model_val)
+                discovered_models = models_memo.get(memo_key)
+                if discovered_models is None:
+                    discovered_models = list(
+                        _discover_provider_available_models(
+                            row_id,
+                            default_model=default_model_val,
+                        )
+                    )
+                    models_memo[memo_key] = discovered_models
+                row["available_models"] = list(discovered_models)
                 (
                     spawn_backends,
                     spawn_profiles,
@@ -53291,7 +53954,7 @@ class Handler(BaseHTTPRequestHandler):
             row["included"] = row_id not in excluded_set
         self._send_json(payload)
 
-    # ----- /power-state: the keep-awake truth (SPEC-p7 §2.3) -----
+    # ----- /power-state: the keep-awake truth (SPEC-p7 §2.3) + battery telemetry -----
     def _handle_power_state(self, q):
         manager = _KEEP_AWAKE
         keep_awake = manager.status() if manager is not None else {
@@ -53307,6 +53970,7 @@ class Handler(BaseHTTPRequestHandler):
             "ok": True,
             "schema_version": 1,
             "keep_awake": keep_awake,
+            "battery": _read_mac_battery_state(),
             "ts": _time.time(),
         })
 
@@ -53401,6 +54065,11 @@ class Handler(BaseHTTPRequestHandler):
             _provider_control_send_error(self, exc)
             return
 
+        lease = self._acquire_stream_lease(
+            "provider_controls",
+            str(target.get("session_id") or ""),
+            max_per_bucket=2,
+        )
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
@@ -53411,6 +54080,7 @@ class Handler(BaseHTTPRequestHandler):
 
         started_at = _time.monotonic()
         last_keepalive = started_at
+        last_snapshot_poll_at = started_at
         last_semantic_hash = initial["content_hash"]
         next_freshness_emission_at = _provider_control_snapshot_renewal_at(initial)
         provider_cursor = initial["status"].get("provider_cursor")
@@ -53424,7 +54094,7 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 return
             while _time.monotonic() - started_at < PROVIDER_CONTROL_STREAM_SECONDS:
-                if not self._stream_authorization_is_current():
+                if lease.is_set() or not self._stream_authorization_is_current():
                     return
                 events, batch_cursor = self._provider_control_event_batch(
                     driver,
@@ -53453,29 +54123,32 @@ class Handler(BaseHTTPRequestHandler):
                 if batch_cursor not in (None, ""):
                     provider_cursor = str(batch_cursor)
 
-                current = _provider_control_snapshot_envelope(target)
-                semantic_changed = (
-                    current["content_hash"] != last_semantic_hash
-                )
+                now_mono = _time.monotonic()
                 freshness_due = (
                     _time.time() >= next_freshness_emission_at
                 )
-                if semantic_changed or freshness_due:
-                    if not _sse_write_json_event(
-                        self.wfile,
-                        "snapshot",
-                        current,
-                        max_bytes=SSE_MAX_EVENT_BYTES,
-                    ):
-                        return
-                    last_semantic_hash = current["content_hash"]
-                    next_freshness_emission_at = (
-                        _provider_control_snapshot_renewal_at(current)
+                if events or freshness_due or (now_mono - last_snapshot_poll_at >= 3.0):
+                    last_snapshot_poll_at = now_mono
+                    current = _provider_control_snapshot_envelope(target)
+                    semantic_changed = (
+                        current["content_hash"] != last_semantic_hash
                     )
-                    provider_cursor = current["status"].get(
-                        "provider_cursor",
-                        provider_cursor,
-                    )
+                    if semantic_changed or freshness_due:
+                        if not _sse_write_json_event(
+                            self.wfile,
+                            "snapshot",
+                            current,
+                            max_bytes=SSE_MAX_EVENT_BYTES,
+                        ):
+                            return
+                        last_semantic_hash = current["content_hash"]
+                        next_freshness_emission_at = (
+                            _provider_control_snapshot_renewal_at(current)
+                        )
+                        provider_cursor = current["status"].get(
+                            "provider_cursor",
+                            provider_cursor,
+                        )
                 now = _time.monotonic()
                 if now - last_keepalive >= PROVIDER_CONTROL_STREAM_KEEPALIVE_SECONDS:
                     self.wfile.write(b": keepalive\n\n")
@@ -57309,600 +57982,37 @@ class Handler(BaseHTTPRequestHandler):
             return instance
 
     def _send_outbox_error(self, error, *, status: int | None = None):
-        code = str(getattr(error, "code", None) or "outbox_error")
-        message = str(getattr(error, "message", None) or str(error) or code.replace("_", " "))
-        resolved_status = int(status or getattr(error, "status", 400) or 400)
-        self._send_json({
-            "ok": False,
-            "error": {
-                "code": code,
-                "message": message,
-            },
-        }, status=resolved_status)
+        return _outbox_http.send_outbox_error(self, error, status=status)
+
+    def _resolve_outbox_pairdrop_local_path(self, file_id: str) -> Path | None:
+        return _outbox_http.resolve_outbox_pairdrop_local_path(self, file_id)
 
     def _outbox_cleanup_inventory(self) -> list[dict[str, Any]]:
-        if _outbox_cleanup is None:
-            return []
-        base_providers = _outbox_cleanup.list_cleanup_providers(home=Path(HOME))
-        enriched: list[dict[str, Any]] = []
-        for row in base_providers:
-            pid = row["id"]
-            default_model = row.get("default_model")
-            discovered = _discover_provider_available_models(
-                pid,
-                default_model=default_model,
-            )
-            merged: list[str] = []
-            seen: set[str] = set()
-            for candidate in ([default_model] if default_model else []) + list(discovered or []) + list(row.get("available_models") or []):
-                if isinstance(candidate, str) and candidate.strip() and candidate.strip() not in seen:
-                    seen.add(candidate.strip())
-                    merged.append(candidate.strip())
-            if not default_model and merged:
-                default_model = merged[0]
-            enriched.append({
-                "id": pid,
-                "display_name": row["display_name"],
-                "default_model": default_model,
-                "available_models": merged,
-            })
-        return enriched
+        return _outbox_http.cleanup_inventory(self, sys.modules[__name__])
 
     def _handle_outbox_settings(self):
-        if OutboxStore is None or _outbox_cleanup is None:
-            self._send_outbox_error(
-                RuntimeError("Outbox store unavailable"), status=503
-            )
-            return
-        store = self._outbox_store()
-        if self.command == "GET":
-            try:
-                settings = store.read_settings()
-                available = self._outbox_cleanup_inventory()
-                resolved_provider = None
-                resolved_model = None
-                if available:
-                    try:
-                        resolved_provider, resolved_model = _outbox_cleanup.resolve_cleanup_target(
-                            requested_provider=None,
-                            requested_model=None,
-                            saved_provider=settings.get("default_cleanup_provider"),
-                            saved_model=settings.get("default_cleanup_model"),
-                            available_providers=available,
-                        )
-                    except _outbox_cleanup.OutboxCleanupError:
-                        resolved_provider, resolved_model = None, None
-                self._send_json({
-                    "ok": True,
-                    "default_cleanup_provider": settings.get("default_cleanup_provider"),
-                    "default_cleanup_model": settings.get("default_cleanup_model"),
-                    "resolved_provider": resolved_provider,
-                    "resolved_model": resolved_model,
-                    "updated_at": settings.get("updated_at"),
-                    "available_providers": available,
-                })
-            except OutboxStoreError as error:
-                self._send_outbox_error(error)
-            except Exception:
-                self._send_outbox_error(RuntimeError("outbox_settings_read_failed"), status=500)
-            return
-
-        if self.command != "POST":
-            self.send_error(405, "GET or POST required")
-            return
-
-        try:
-            payload = json.loads(self._read_body() or b"{}")
-        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
-            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
-            return
-        if not isinstance(payload, dict):
-            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
-            return
-
-        requested_provider = payload.get("default_cleanup_provider")
-        requested_model = payload.get("default_cleanup_model")
-        try:
-            if isinstance(requested_provider, str) and requested_provider.strip():
-                normalized = requested_provider.strip().lower()
-                if normalized not in _outbox_cleanup.SUPPORTED_CLEANUP_PROVIDERS:
-                    self._send_outbox_error(
-                        _outbox_cleanup.OutboxCleanupError(
-                            "unsupported_cleanup_provider",
-                            f"Provider '{normalized}' does not support transcript cleanup.",
-                            status=400,
-                        )
-                    )
-                    return
-            saved = store.write_settings(
-                default_cleanup_provider=requested_provider,
-                default_cleanup_model=requested_model,
-            )
-            available = self._outbox_cleanup_inventory()
-            resolved_provider = None
-            resolved_model = None
-            if available:
-                try:
-                    resolved_provider, resolved_model = _outbox_cleanup.resolve_cleanup_target(
-                        requested_provider=None,
-                        requested_model=None,
-                        saved_provider=saved.get("default_cleanup_provider"),
-                        saved_model=saved.get("default_cleanup_model"),
-                        available_providers=available,
-                    )
-                except _outbox_cleanup.OutboxCleanupError:
-                    resolved_provider, resolved_model = None, None
-            self._send_json({
-                "ok": True,
-                "default_cleanup_provider": saved.get("default_cleanup_provider"),
-                "default_cleanup_model": saved.get("default_cleanup_model"),
-                "resolved_provider": resolved_provider,
-                "resolved_model": resolved_model,
-                "updated_at": saved.get("updated_at"),
-                "available_providers": available,
-            })
-        except OutboxStoreError as error:
-            self._send_outbox_error(error)
-        except Exception:
-            self._send_outbox_error(RuntimeError("outbox_settings_write_failed"), status=500)
+        return _outbox_http.handle_outbox_settings(self, sys.modules[__name__])
 
     def _handle_outbox_draft_sync(self):
-        if OutboxStore is None:
-            self._send_outbox_error(RuntimeError("Outbox store unavailable"), status=503)
-            return
-        try:
-            payload = json.loads(self._read_body() or b"{}")
-        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
-            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
-            return
-        if not isinstance(payload, dict):
-            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
-            return
-
-        source_device_id, source_install_id = self._pairdrop_source()
-        gateway_ok = _pairdrop_gateway_provenance_ok(self.headers, self.client_address)
-
-        def _resolve_pairdrop(file_id: str) -> dict[str, Any]:
-            return self._pairdrop_store().verified_read_descriptor(
-                file_id,
-                source_device_id=source_device_id,
-                source_install_id=source_install_id,
-                required_source_route="pairling-connectd" if gateway_ok else None,
-            )
-
-        try:
-            receipt = self._outbox_store().sync_draft(
-                payload=payload,
-                resolve_pairdrop_descriptor=_resolve_pairdrop,
-            )
-        except PairDropStoreError as error:
-            code = str(getattr(error, "code", ""))
-            if code in {"not_found", "deleted", "missing_object"}:
-                status = 404
-            elif code in {
-                "byte_size_mismatch",
-                "sha256_mismatch",
-                "object_escape",
-                "missing_sha256",
-                "wrong_source",
-                "wrong_source_route",
-            }:
-                status = 409
-            else:
-                status = 400
-            self._send_outbox_error(error, status=status)
-            return
-        except OutboxStoreError as error:
-            self._send_outbox_error(error)
-            return
-        except Exception:
-            self._send_outbox_error(RuntimeError("outbox_sync_failed"), status=500)
-            return
-        self._send_json(receipt)
+        return _outbox_http.handle_outbox_draft_sync(self, sys.modules[__name__])
 
     def _handle_outbox_transcript_clean(self):
-        if OutboxStore is None or _outbox_cleanup is None:
-            self._send_outbox_error(RuntimeError("Outbox cleanup unavailable"), status=503)
-            return
-        try:
-            payload = json.loads(self._read_body() or b"{}")
-        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
-            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
-            return
-        if not isinstance(payload, dict):
-            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
-            return
-
-        raw_transcript = payload.get("raw_transcript")
-        if not isinstance(raw_transcript, str) or not raw_transcript.strip():
-            self._send_outbox_error(
-                _outbox_cleanup.OutboxCleanupError(
-                    "empty_transcript",
-                    "Transcript is empty.",
-                    status=400,
-                )
-            )
-            return
-
-        draft_id = payload.get("draft_id")
-        voice_note_id = payload.get("voice_note_id")
-        requested_provider = payload.get("provider")
-        requested_model = payload.get("model")
-
-        store = self._outbox_store()
-        try:
-            if draft_id is not None:
-                OutboxStore.validate_id(draft_id, field="draft_id")
-            if voice_note_id is not None:
-                OutboxStore.validate_id(voice_note_id, field="voice_note_id")
-            validated_req_provider = OutboxStore.validate_optional_provider(requested_provider)
-            validated_req_model = OutboxStore.validate_optional_model(requested_model)
-
-            settings = store.read_settings()
-            available = self._outbox_cleanup_inventory()
-            provider_id, model = _outbox_cleanup.resolve_cleanup_target(
-                requested_provider=validated_req_provider,
-                requested_model=validated_req_model,
-                saved_provider=settings.get("default_cleanup_provider"),
-                saved_model=settings.get("default_cleanup_model"),
-                available_providers=available,
-            )
-            cleaned = _outbox_cleanup.run_transcript_cleanup(
-                provider_id=provider_id,
-                model=model,
-                raw_transcript=raw_transcript,
-            )
-            cleaned_at = OutboxStore._now_iso()
-            library_path = None
-            if isinstance(draft_id, str) and isinstance(voice_note_id, str):
-                persisted = store.record_cleaned_transcript(
-                    draft_id=draft_id,
-                    voice_note_id=voice_note_id,
-                    raw_transcript=raw_transcript,
-                    cleaned_transcript=cleaned,
-                    provider=provider_id,
-                    model=model,
-                )
-                cleaned_at = persisted["cleaned_at"]
-                library_path = persisted["library_path"]
-        except OutboxStoreError as error:
-            self._send_outbox_error(error)
-            return
-        except _outbox_cleanup.OutboxCleanupError as error:
-            self._send_outbox_error(error)
-            return
-        except Exception:
-            self._send_outbox_error(RuntimeError("outbox_cleanup_failed"), status=500)
-            return
-
-        self._send_json({
-            "ok": True,
-            "draft_id": draft_id,
-            "voice_note_id": voice_note_id,
-            "cleaned_transcript": cleaned,
-            "provider": provider_id,
-            "model": model,
-            "cleaned_at": cleaned_at,
-            "library_path": library_path,
-        })
+        return _outbox_http.handle_outbox_transcript_clean(self, sys.modules[__name__])
 
     def _read_outbox_think_payload(self) -> dict[str, Any] | None:
-        if OutboxStore is None or _outbox_cleanup is None or _outbox_ideation is None:
-            self._send_outbox_error(RuntimeError("Outbox Think engine unavailable"), status=503)
-            return None
-        try:
-            payload = json.loads(self._read_body() or b"{}")
-        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
-            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
-            return None
-        if not isinstance(payload, dict):
-            self._send_outbox_error(OutboxStoreError("bad_json"), status=400)
-            return None
-        return payload
+        return _outbox_http.read_outbox_think_payload(self, sys.modules[__name__])
 
     def _handle_outbox_think_turn(self):
-        payload = self._read_outbox_think_payload()
-        if payload is None:
-            return
-        store = self._outbox_store()
-        try:
-            draft_id = OutboxStore.validate_id(payload.get("draft_id"), field="draft_id")
-            req_provider = OutboxStore.validate_optional_provider(payload.get("provider"))
-            req_model = OutboxStore.validate_optional_model(payload.get("model"))
-            prompt = payload.get("prompt") if isinstance(payload.get("prompt"), str) else None
-            move = payload.get("move") if isinstance(payload.get("move"), str) else None
-            history = payload.get("history") if isinstance(payload.get("history"), list) else []
-            materials = payload.get("materials_snapshot") if isinstance(payload.get("materials_snapshot"), dict) else None
-
-            settings = store.read_settings()
-            available = self._outbox_cleanup_inventory()
-            provider_id, model = _outbox_cleanup.resolve_cleanup_target(
-                requested_provider=req_provider,
-                requested_model=req_model,
-                saved_provider=settings.get("default_cleanup_provider"),
-                saved_model=settings.get("default_cleanup_model"),
-                available_providers=available,
-            )
-            draft_dir = store.draft_directory(draft_id)
-            display_label, reply = _outbox_ideation.run_think_turn(
-                provider_id=provider_id,
-                model=model,
-                prompt=prompt,
-                move=move,
-                materials=materials,
-                history=history,
-                draft_dir=draft_dir,
-            )
-            now = OutboxStore._now_iso()
-            turn_id = f"turn_{secrets.token_hex(8)}"
-            persisted = store.append_think_entries(
-                draft_id=draft_id,
-                entries=[
-                    {
-                        "id": f"user_{secrets.token_hex(6)}",
-                        "role": "user",
-                        "move": move,
-                        "content": display_label,
-                        "created_at": now,
-                    },
-                    {
-                        "id": turn_id,
-                        "role": "assistant",
-                        "provider": provider_id,
-                        "model": model,
-                        "content": reply,
-                        "created_at": now,
-                    },
-                ],
-            )
-        except (OutboxStoreError, _outbox_cleanup.OutboxCleanupError, _outbox_ideation.OutboxIdeationError) as error:
-            self._send_outbox_error(error)
-            return
-        except Exception:
-            self._send_outbox_error(RuntimeError("outbox_think_turn_failed"), status=500)
-            return
-
-        self._send_json({
-            "ok": True,
-            "draft_id": draft_id,
-            "turn_id": turn_id,
-            "user_label": display_label,
-            "provider": provider_id,
-            "model": model,
-            "content": reply,
-            "created_at": now,
-            "think_path": persisted["think_path"],
-        })
+        return _outbox_http.handle_outbox_think_turn(self, sys.modules[__name__])
 
     def _handle_outbox_think_compare(self):
-        payload = self._read_outbox_think_payload()
-        if payload is None:
-            return
-        store = self._outbox_store()
-        try:
-            draft_id = OutboxStore.validate_id(payload.get("draft_id"), field="draft_id")
-            req_provider_a = OutboxStore.validate_optional_provider(payload.get("provider_a"))
-            req_model_a = OutboxStore.validate_optional_model(payload.get("model_a"))
-            req_provider_b = OutboxStore.validate_optional_provider(payload.get("provider_b"))
-            req_model_b = OutboxStore.validate_optional_model(payload.get("model_b"))
-            prompt = payload.get("prompt") if isinstance(payload.get("prompt"), str) else None
-            move = payload.get("move") if isinstance(payload.get("move"), str) else None
-            history = payload.get("history") if isinstance(payload.get("history"), list) else []
-            materials = payload.get("materials_snapshot") if isinstance(payload.get("materials_snapshot"), dict) else None
-
-            settings = store.read_settings()
-            available = self._outbox_cleanup_inventory()
-            provider_a, model_a = _outbox_cleanup.resolve_cleanup_target(
-                requested_provider=req_provider_a,
-                requested_model=req_model_a,
-                saved_provider=settings.get("default_cleanup_provider"),
-                saved_model=settings.get("default_cleanup_model"),
-                available_providers=available,
-            )
-            if req_provider_b is not None:
-                provider_b, model_b = _outbox_cleanup.resolve_cleanup_target(
-                    requested_provider=req_provider_b,
-                    requested_model=req_model_b,
-                    saved_provider=None,
-                    saved_model=None,
-                    available_providers=available,
-                )
-            else:
-                other = next((row for row in available if row["id"] != provider_a), None)
-                if other is not None:
-                    provider_b = str(other["id"])
-                    model_b = other.get("default_model")
-                else:
-                    provider_b, model_b = provider_a, model_a
-
-            draft_dir = store.draft_directory(draft_id)
-            display_label, side_a, side_b = _outbox_ideation.run_think_compare(
-                provider_a=provider_a,
-                model_a=model_a,
-                provider_b=provider_b,
-                model_b=model_b,
-                prompt=prompt,
-                move=move,
-                materials=materials,
-                history=history,
-                draft_dir=draft_dir,
-            )
-            now = OutboxStore._now_iso()
-            comparison_id = f"cmp_{secrets.token_hex(8)}"
-            persisted = store.append_think_entries(
-                draft_id=draft_id,
-                entries=[
-                    {
-                        "id": comparison_id,
-                        "kind": "comparison",
-                        "prompt": display_label,
-                        "move": move,
-                        "side_a": side_a,
-                        "side_b": side_b,
-                        "created_at": now,
-                    }
-                ],
-            )
-        except (OutboxStoreError, _outbox_cleanup.OutboxCleanupError, _outbox_ideation.OutboxIdeationError) as error:
-            self._send_outbox_error(error)
-            return
-        except Exception:
-            self._send_outbox_error(RuntimeError("outbox_think_compare_failed"), status=500)
-            return
-
-        self._send_json({
-            "ok": True,
-            "draft_id": draft_id,
-            "comparison_id": comparison_id,
-            "user_label": display_label,
-            "side_a": side_a,
-            "side_b": side_b,
-            "created_at": now,
-            "think_path": persisted["think_path"],
-        })
+        return _outbox_http.handle_outbox_think_compare(self, sys.modules[__name__])
 
     def _handle_outbox_think_merge(self):
-        payload = self._read_outbox_think_payload()
-        if payload is None:
-            return
-        store = self._outbox_store()
-        try:
-            draft_id = OutboxStore.validate_id(payload.get("draft_id"), field="draft_id")
-            prompt = OutboxStore.validate_text(
-                payload.get("prompt"),
-                field="prompt",
-                max_bytes=64_000,
-                allow_none=False,
-            )
-            side_a_provider = OutboxStore.validate_optional_provider(payload.get("side_a_provider")) or "side_a"
-            side_a_model = OutboxStore.validate_optional_model(payload.get("side_a_model"))
-            side_a_content = OutboxStore.validate_text(
-                payload.get("side_a_content"),
-                field="side_a_content",
-                max_bytes=250_000,
-                allow_none=False,
-            )
-            side_b_provider = OutboxStore.validate_optional_provider(payload.get("side_b_provider")) or "side_b"
-            side_b_model = OutboxStore.validate_optional_model(payload.get("side_b_model"))
-            side_b_content = OutboxStore.validate_text(
-                payload.get("side_b_content"),
-                field="side_b_content",
-                max_bytes=250_000,
-                allow_none=False,
-            )
-            req_merge_provider = OutboxStore.validate_optional_provider(payload.get("merge_provider"))
-            req_merge_model = OutboxStore.validate_optional_model(payload.get("merge_model"))
-            history = payload.get("history") if isinstance(payload.get("history"), list) else []
-            materials = payload.get("materials_snapshot") if isinstance(payload.get("materials_snapshot"), dict) else None
-
-            settings = store.read_settings()
-            available = self._outbox_cleanup_inventory()
-            merge_provider, merge_model = _outbox_cleanup.resolve_cleanup_target(
-                requested_provider=req_merge_provider,
-                requested_model=req_merge_model,
-                saved_provider=settings.get("default_cleanup_provider"),
-                saved_model=settings.get("default_cleanup_model"),
-                available_providers=available,
-            )
-            draft_dir = store.draft_directory(draft_id)
-            merged = _outbox_ideation.run_think_merge(
-                merge_provider=merge_provider,
-                merge_model=merge_model,
-                prompt=prompt,
-                side_a_provider=side_a_provider,
-                side_a_model=side_a_model,
-                side_a_content=side_a_content,
-                side_b_provider=side_b_provider,
-                side_b_model=side_b_model,
-                side_b_content=side_b_content,
-                materials=materials,
-                history=history,
-                draft_dir=draft_dir,
-            )
-            now = OutboxStore._now_iso()
-            turn_id = f"merge_{secrets.token_hex(8)}"
-            persisted = store.append_think_entries(
-                draft_id=draft_id,
-                entries=[
-                    {
-                        "id": turn_id,
-                        "role": "assistant",
-                        "provider": merge_provider,
-                        "model": merge_model,
-                        "content": merged,
-                        "created_at": now,
-                    }
-                ],
-            )
-        except (OutboxStoreError, _outbox_cleanup.OutboxCleanupError, _outbox_ideation.OutboxIdeationError) as error:
-            self._send_outbox_error(error)
-            return
-        except Exception:
-            self._send_outbox_error(RuntimeError("outbox_think_merge_failed"), status=500)
-            return
-
-        self._send_json({
-            "ok": True,
-            "draft_id": draft_id,
-            "turn_id": turn_id,
-            "provider": merge_provider,
-            "model": merge_model,
-            "content": merged,
-            "created_at": now,
-            "think_path": persisted["think_path"],
-        })
+        return _outbox_http.handle_outbox_think_merge(self, sys.modules[__name__])
 
     def _handle_outbox_think_distill(self):
-        payload = self._read_outbox_think_payload()
-        if payload is None:
-            return
-        store = self._outbox_store()
-        try:
-            draft_id = OutboxStore.validate_id(payload.get("draft_id"), field="draft_id")
-            req_provider = OutboxStore.validate_optional_provider(payload.get("provider"))
-            req_model = OutboxStore.validate_optional_model(payload.get("model"))
-            history = payload.get("history") if isinstance(payload.get("history"), list) else []
-            materials = payload.get("materials_snapshot") if isinstance(payload.get("materials_snapshot"), dict) else None
-
-            settings = store.read_settings()
-            available = self._outbox_cleanup_inventory()
-            provider_id, model = _outbox_cleanup.resolve_cleanup_target(
-                requested_provider=req_provider,
-                requested_model=req_model,
-                saved_provider=settings.get("default_cleanup_provider"),
-                saved_model=settings.get("default_cleanup_model"),
-                available_providers=available,
-            )
-            draft_dir = store.draft_directory(draft_id)
-            brief_text = _outbox_ideation.run_think_distill_brief(
-                provider_id=provider_id,
-                model=model,
-                materials=materials,
-                history=history,
-                draft_dir=draft_dir,
-            )
-            persisted = store.record_distilled_brief(
-                draft_id=draft_id,
-                brief_text=brief_text,
-                provider=provider_id,
-                model=model,
-            )
-        except (OutboxStoreError, _outbox_cleanup.OutboxCleanupError, _outbox_ideation.OutboxIdeationError) as error:
-            self._send_outbox_error(error)
-            return
-        except Exception:
-            self._send_outbox_error(RuntimeError("outbox_think_distill_failed"), status=500)
-            return
-
-        self._send_json({
-            "ok": True,
-            "draft_id": draft_id,
-            "brief_text": persisted["brief_text"],
-            "provider": provider_id,
-            "model": model,
-            "distilled_at": persisted["distilled_at"],
-            "library_path": persisted["library_path"],
-        })
+        return _outbox_http.handle_outbox_think_distill(self, sys.modules[__name__])
 
     # ----- /pairdrop/*: private Mac-backed Pairling Connect file vault -----
     def _pairdrop_store(self):
@@ -58699,6 +58809,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             after_seq = 0
         store = self._pairdrop_store()
+        lease = self._acquire_stream_lease("pairdrop_events", max_per_bucket=1)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -58708,31 +58819,41 @@ class Handler(BaseHTTPRequestHandler):
 
         cursor = after_seq
         deadline = _time.monotonic() + 300.0
-        while _time.monotonic() < deadline:
-            page = store.wait_for_events(cursor, timeout=15.0, limit=100)
-            events = page["events"]
-            if events:
-                for ev in events:
-                    seq = int(ev.get("seq", 0))
-                    if seq > cursor:
-                        cursor = seq
-                    payload = dict(ev)
-                    file_id = ev.get("file_id")
-                    if ev.get("type") == "created" and file_id:
-                        try:
-                            payload["file"] = self._public_pairdrop_file(store.get_file(file_id))
-                        except PairDropStoreError:
-                            pass
-                    frame = (
-                        f"id: {seq}\n"
-                        f"event: pairdrop_event\n"
-                        f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
-                    ).encode("utf-8")
-                    self.wfile.write(frame)
-                self.wfile.flush()
-            else:
-                self.wfile.write(b": keepalive\n\n")
-                self.wfile.flush()
+        last_keepalive = _time.monotonic()
+        try:
+            while _time.monotonic() < deadline:
+                if lease.is_set() or not self._stream_authorization_is_current():
+                    return
+                page = store.wait_for_events(cursor, timeout=3.0, limit=100)
+                if lease.is_set():
+                    return
+                events = page["events"]
+                if events:
+                    for ev in events:
+                        seq = int(ev.get("seq", 0))
+                        if seq > cursor:
+                            cursor = seq
+                        payload = dict(ev)
+                        file_id = ev.get("file_id")
+                        if ev.get("type") == "created" and file_id:
+                            try:
+                                payload["file"] = self._public_pairdrop_file(store.get_file(file_id))
+                            except PairDropStoreError:
+                                pass
+                        frame = (
+                            f"id: {seq}\n"
+                            f"event: pairdrop_event\n"
+                            f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
+                        ).encode("utf-8")
+                        self.wfile.write(frame)
+                    self.wfile.flush()
+                    last_keepalive = _time.monotonic()
+                elif _time.monotonic() - last_keepalive >= 15.0:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    last_keepalive = _time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, ClientDisconnected):
+            return
 
     def _handle_pairdrop_cleanup(self, q):
         try:
@@ -59267,6 +59388,18 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError) as exc:
             raise ClientDisconnected() from exc
 
+    def log_request(self, code="-", size="-"):
+        if not VERBOSE_ACCESS_LOG:
+            try:
+                status_int = int(code)
+            except (TypeError, ValueError):
+                status_int = 0
+            if status_int in (200, 204, 304):
+                raw_path = str(getattr(self, "path", "") or "").split("?", 1)[0]
+                if raw_path in _QUIET_PROBE_LOG_PATHS:
+                    return
+        super().log_request(code, size)
+
     def log_message(self, format, *args):
         sys.stderr.write(f"[{self.log_date_time_string()}] {format % args}\n")
 
@@ -59274,6 +59407,44 @@ class Handler(BaseHTTPRequestHandler):
 class _PairlingThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = max(16, RUNTIME_MAX_ACTIVE_CONNECTIONS)
+
+    def server_bind(self):
+        super().server_bind()
+        if not getattr(self, "pairling_local_control", False):
+            try:
+                sockname = self.socket.getsockname()
+                if isinstance(sockname, tuple) and len(sockname) >= 2:
+                    host, port = str(sockname[0]), int(sockname[1])
+                    if host in ("0.0.0.0", "::", ""):
+                        entry = f"*:{port}"
+                    else:
+                        entry = f"{host}:{port}"
+                    self._recorded_tcp_listener_entry = entry
+                    with _ACTIVE_TCP_LISTENER_LOCK:
+                        if entry not in _ACTIVE_TCP_LISTENER_ENTRIES:
+                            _ACTIVE_TCP_LISTENER_ENTRIES.append(entry)
+            except Exception:
+                pass
+
+    def _connection_admission_semaphore(self) -> threading.BoundedSemaphore:
+        return _CONNECTION_ADMISSION_SEMAPHORE
+
+    def _get_request_executor(self) -> ThreadPoolExecutor:
+        executor = getattr(self, "_request_executor", None)
+        if executor is None:
+            is_local_ctrl = bool(getattr(self, "pairling_local_control", False))
+            max_workers = (
+                RUNTIME_MAX_ACTIVE_LOCAL_CONTROL_CONNECTIONS + 4
+                if is_local_ctrl
+                else RUNTIME_MAX_ACTIVE_CONNECTIONS + 16
+            )
+            prefix = "pairling-ctrl" if is_local_ctrl else "pairling-http"
+            executor = ThreadPoolExecutor(
+                max_workers=max(4, max_workers),
+                thread_name_prefix=prefix,
+            )
+            self._request_executor = executor
+        return executor
 
     def service_actions(self):
         super().service_actions()
@@ -59286,7 +59457,8 @@ class _PairlingThreadingHTTPServer(ThreadingHTTPServer):
             return
 
     def process_request(self, request, client_address):
-        if not _CONNECTION_ADMISSION_SEMAPHORE.acquire(blocking=False):
+        semaphore = self._connection_admission_semaphore()
+        if not semaphore.acquire(blocking=False):
             body = b'{"ok":false,"error":{"code":"connection_capacity_exceeded","message":"Pairling runtime is busy; retry shortly"},"retry_after":1}\n'
             try:
                 request.sendall(
@@ -59303,29 +59475,41 @@ class _PairlingThreadingHTTPServer(ThreadingHTTPServer):
                 self.shutdown_request(request)
             return
         try:
-            super().process_request(request, client_address)
+            self._get_request_executor().submit(
+                self.process_request_thread,
+                request,
+                client_address,
+            )
         except Exception:
-            _CONNECTION_ADMISSION_SEMAPHORE.release()
+            semaphore.release()
             raise
 
     def process_request_thread(self, request, client_address):
+        semaphore = self._connection_admission_semaphore()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            _close_all_current_thread_resources()
             try:
-                if _PAIRDROP_STORE_SINGLETON is not None and hasattr(_PAIRDROP_STORE_SINGLETON, "close_thread_connection"):
-                    _PAIRDROP_STORE_SINGLETON.close_thread_connection()
-            except Exception:
-                pass
-            try:
-                if DEVICE_REGISTRY is not None and hasattr(DEVICE_REGISTRY, "close_thread_connection"):
-                    DEVICE_REGISTRY.close_thread_connection()
-            except Exception:
-                pass
-            try:
-                _CONNECTION_ADMISSION_SEMAPHORE.release()
+                semaphore.release()
             except ValueError:
                 pass
+
+    def server_close(self):
+        recorded = getattr(self, "_recorded_tcp_listener_entry", None)
+        self._recorded_tcp_listener_entry = None
+        if recorded is not None:
+            with _ACTIVE_TCP_LISTENER_LOCK:
+                while recorded in _ACTIVE_TCP_LISTENER_ENTRIES:
+                    _ACTIVE_TCP_LISTENER_ENTRIES.remove(recorded)
+        executor = getattr(self, "_request_executor", None)
+        self._request_executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        super().server_close()
 
     def handle_error(self, request, client_address):
         exc_type, exc, _ = sys.exc_info()
@@ -59402,6 +59586,9 @@ def _prepare_local_control_socket_path(path: Path) -> None:
 class _PairlingLocalControlHTTPServer(_PairlingThreadingHTTPServer):
     address_family = socket.AF_UNIX
     pairling_local_control = True
+
+    def _connection_admission_semaphore(self) -> threading.BoundedSemaphore:
+        return _LOCAL_CONTROL_CONNECTION_SEMAPHORE
 
     def __init__(self, socket_path: str | os.PathLike[str], handler_class):
         self.control_socket_path = Path(socket_path).expanduser()

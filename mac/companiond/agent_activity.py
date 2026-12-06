@@ -406,6 +406,21 @@ class AgentActivityStore:
                     pass
                 raise
 
+    def close_thread_connection(self) -> None:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        self._local.conn = None
+        self._local.conn_ino = None
+        if conn is not None:
+            with self._connections_lock:
+                try:
+                    self._open_connections.remove(conn)
+                except ValueError:
+                    pass
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
     def close(self) -> None:
         self._local.conn = None
         self._local.conn_ino = None
@@ -538,6 +553,11 @@ class AgentActivityStore:
             except sqlite3.OperationalError:
                 self._fts = False
 
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_agent_activity_turn_outcomes "
+                "ON agent_activity_items(category, status, occurred_at ASC)"
+            )
+
             prior_schema = self._meta(conn, "storage_schema", "")
             if prior_schema != STORAGE_SCHEMA_VERSION:
                 # Purge legacy raw tool/thinking rows once when upgrading to milestone schema v2.
@@ -586,6 +606,11 @@ class AgentActivityStore:
 
     def _allocate_version_locked(self, conn: sqlite3.Connection) -> int:
         next_val = max(self._version, int(self._meta(conn, "version", "0") or 0)) + 1
+        if next_val % 500 == 0:
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.OperationalError:
+                pass
         conn.execute(
             "INSERT INTO agent_activity_meta(key, value) VALUES('version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -817,6 +842,10 @@ class AgentActivityStore:
 
             cutoff = time.time() - self._retention_seconds
             pending_map = self._pending_calls.setdefault((session_key, generation), OrderedDict())
+            if len(self._pending_calls) > 2048:
+                oldest_pending_key = next(iter(self._pending_calls))
+                if oldest_pending_key != (session_key, generation):
+                    self._pending_calls.pop(oldest_pending_key, None)
 
             for event in event_list:
                 seq = max(0, int(event.get("seq") or 0))
@@ -871,6 +900,10 @@ class AgentActivityStore:
                                     "last_turn_duration_ms": duration_ms,
                                     "last_turn_at": observed,
                                 }
+                                if len(self._latest_outcomes) > 2048:
+                                    oldest_outcome_key = next(iter(self._latest_outcomes))
+                                    if oldest_outcome_key != session_key:
+                                        self._latest_outcomes.pop(oldest_outcome_key, None)
                             if within_retention:
                                 self._upsert_turn_reply(
                                     conn,

@@ -53,6 +53,8 @@ _FACTS_CACHE: dict[tuple[str, str, int], tuple[tuple[int, int, int, int], dict]]
 _OMP_TITLE_CACHE: dict[str, tuple[tuple[int, int, int, int], str | None]] = {}
 # path_str -> ((device, inode, size, mtime_ns), record_or_none)
 _CLAUDE_RECORD_CACHE: dict[str, tuple[tuple[int, int, int, int], dict | None]] = {}
+# (provider, device, inode) -> immutable first non-empty user prompt
+_FIRST_PROMPT_BY_INODE_CACHE: dict[tuple[str, int, int], str] = {}
 
 _CLAUDE_TURN_END_REASONS = frozenset({
     "end_turn", "stop_sequence", "max_tokens", "refusal",
@@ -591,7 +593,19 @@ def session_facts(provider: str, path, *, deep: bool = False) -> dict | None:
 
 def omp_first_prompt(path) -> str | None:
     """First line of the first message the user sent in an OMP session."""
-    read = _read_window(Path(path), HEAD_BYTES, from_end=False) if path else None
+    if not path:
+        return None
+    inode_key: tuple[str, int, int] | None = None
+    try:
+        st = os.stat(path)
+        inode_key = ("omp", int(st.st_dev), int(st.st_ino))
+        with _CACHE_LOCK:
+            cached = _FIRST_PROMPT_BY_INODE_CACHE.get(inode_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        return None
+    read = _read_window(Path(path), HEAD_BYTES, from_end=False)
     if read is None:
         return None
     for entry in _entries(read[0]):
@@ -600,6 +614,14 @@ def omp_first_prompt(path) -> str | None:
                 and message.get("role") == "user":
             line = _first_line(_text_blocks(message.get("content")), FIRST_PROMPT_MAX_CHARS)
             if line:
+                if inode_key is not None:
+                    with _CACHE_LOCK:
+                        if len(_FIRST_PROMPT_BY_INODE_CACHE) >= 4096:
+                            _FIRST_PROMPT_BY_INODE_CACHE.pop(
+                                next(iter(_FIRST_PROMPT_BY_INODE_CACHE)),
+                                None,
+                            )
+                        _FIRST_PROMPT_BY_INODE_CACHE[inode_key] = line
                 return line
     return None
 
@@ -636,7 +658,19 @@ def omp_title(path) -> str | None:
 
 def antigravity_first_prompt(path) -> str | None:
     """First line of the first user request recorded in an Antigravity transcript."""
-    read = _read_window(Path(path), HEAD_BYTES, from_end=False) if path else None
+    if not path:
+        return None
+    inode_key: tuple[str, int, int] | None = None
+    try:
+        st = os.stat(path)
+        inode_key = ("antigravity", int(st.st_dev), int(st.st_ino))
+        with _CACHE_LOCK:
+            cached = _FIRST_PROMPT_BY_INODE_CACHE.get(inode_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        return None
+    read = _read_window(Path(path), HEAD_BYTES, from_end=False)
     if read is None:
         return None
     for entry in _entries(read[0]):
@@ -652,6 +686,14 @@ def antigravity_first_prompt(path) -> str | None:
             )
             line = _first_line(text, FIRST_PROMPT_MAX_CHARS)
             if line:
+                if inode_key is not None:
+                    with _CACHE_LOCK:
+                        if len(_FIRST_PROMPT_BY_INODE_CACHE) >= 4096:
+                            _FIRST_PROMPT_BY_INODE_CACHE.pop(
+                                next(iter(_FIRST_PROMPT_BY_INODE_CACHE)),
+                                None,
+                            )
+                        _FIRST_PROMPT_BY_INODE_CACHE[inode_key] = line
                 return line
     return None
 

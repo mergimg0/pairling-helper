@@ -28,6 +28,11 @@ PREBUILT_AUTOMATION_ARM64=""
 PREBUILT_AUTOMATION_X64=""
 RELEASE_EVIDENCE="${PAIRLING_RELEASE_EVIDENCE:-}"
 VENDOR_PYTHON="0"
+BUILD_CACHE_DIR="${PAIRLING_BUILD_CACHE_DIR:-$HOME/Library/Caches/Pairling/build}"
+USE_BUILD_CACHE="1"
+if [[ "${PAIRLING_DISABLE_BUILD_CACHE:-0}" == "1" ]]; then
+  USE_BUILD_CACHE="0"
+fi
 
 usage() {
   cat <<'EOF'
@@ -145,6 +150,7 @@ PACKAGED_SOURCE_PATHS=(
   "npm"
   "relay/app_attest_validator.py"
   "thoughts/shared/specs/coding-agent-remote-control-capability-map.json"
+  "thoughts/shared/specs/coding-agent-remote-control-capability-map.schema.json"
   "project.yml"
 )
 SOURCE_DIRTY="false"
@@ -730,54 +736,62 @@ PY
 record_notarization_receipt() {
   local label="$1" subject_kind="$2" subject_sha="$3" submitted="$4" raw_receipt="$5"
   python3 - "$DIST_DIR/NOTARIZATION-RECEIPTS.json" "$label" "$subject_kind" "$subject_sha" "$submitted" "$raw_receipt" "$VERSION" "$REVISION" <<'PY'
-import hashlib, json, os, re, sys
+import fcntl, hashlib, json, os, re, sys
 from pathlib import Path
 
 output, label, subject_kind, subject_sha, submitted_path, receipt_path, version, revision = sys.argv[1:]
 output = Path(output)
-receipt = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
-if not isinstance(receipt, dict) or receipt.get("status") != "Accepted":
-    raise SystemExit(f"notary service did not accept {label}: {receipt!r}")
-submission_id = receipt.get("id")
-if not isinstance(submission_id, str) or not re.fullmatch(
-    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-    submission_id,
-):
-    raise SystemExit(f"notary service returned an invalid submission id for {label}")
-submitted_digest = hashlib.sha256()
-with Path(submitted_path).open("rb") as handle:
-    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-        submitted_digest.update(chunk)
-submitted_sha = submitted_digest.hexdigest()
-value = {
-    "schema_version": 1,
-    "version": version,
-    "source_revision": revision,
-    "assets": {},
-}
-if output.exists():
-    value = json.loads(output.read_text(encoding="utf-8"))
-if value.get("schema_version") != 1 or value.get("version") != version or value.get("source_revision") != revision:
-    raise SystemExit("notarization receipt set does not match this package build")
-assets = value.get("assets")
-if not isinstance(assets, dict) or label in assets:
-    raise SystemExit(f"notarization receipt label is invalid or duplicated: {label}")
-assets[label] = {
-    "status": "Accepted",
-    "submission_id": submission_id.lower(),
-    "subject_kind": subject_kind,
-    "subject_sha256": subject_sha,
-    "submitted_sha256": submitted_sha,
-}
-temporary = output.with_name(output.name + f".tmp.{os.getpid()}")
-temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-temporary.chmod(0o600)
-os.replace(temporary, output)
+output.parent.mkdir(parents=True, exist_ok=True)
+lock_path = output.with_name(".notarization-receipts.lock")
+lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(lock_fd, fcntl.LOCK_EX)
+try:
+    receipt = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
+    if not isinstance(receipt, dict) or receipt.get("status") != "Accepted":
+        raise SystemExit(f"notary service did not accept {label}: {receipt!r}")
+    submission_id = receipt.get("id")
+    if not isinstance(submission_id, str) or not re.fullmatch(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        submission_id,
+    ):
+        raise SystemExit(f"notary service returned an invalid submission id for {label}")
+    submitted_digest = hashlib.sha256()
+    with Path(submitted_path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            submitted_digest.update(chunk)
+    submitted_sha = submitted_digest.hexdigest()
+    value = {
+        "schema_version": 1,
+        "version": version,
+        "source_revision": revision,
+        "assets": {},
+    }
+    if output.exists():
+        value = json.loads(output.read_text(encoding="utf-8"))
+    if value.get("schema_version") != 1 or value.get("version") != version or value.get("source_revision") != revision:
+        raise SystemExit("notarization receipt set does not match this package build")
+    assets = value.get("assets")
+    if not isinstance(assets, dict) or label in assets:
+        raise SystemExit(f"notarization receipt label is invalid or duplicated: {label}")
+    assets[label] = {
+        "status": "Accepted",
+        "submission_id": submission_id.lower(),
+        "subject_kind": subject_kind,
+        "subject_sha256": subject_sha,
+        "submitted_sha256": submitted_sha,
+    }
+    temporary = output.with_name(output.name + f".tmp.{os.getpid()}")
+    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    os.replace(temporary, output)
+finally:
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    os.close(lock_fd)
 PY
 }
 
 notarize_subject() {
-  local subject="$1" label="$2" subject_kind="$3" subject_sha="$4"
+  local subject="$1" label="$2" subject_kind="$3" subject_sha="$4" cache_receipt_dir="${5:-}"
   local zip="$WORK/$label.zip" receipt="$WORK/$label.notary.json"
   if [[ "$subject_kind" == "file-sha256" ]]; then
     /usr/bin/ditto -c -k "$subject" "$zip"
@@ -792,6 +806,11 @@ notarize_subject() {
     --output-format json > "$receipt" \
     || fail "notary submission failed for $label"
   record_notarization_receipt "$label" "$subject_kind" "$subject_sha" "$zip" "$receipt"
+  if [[ -n "$cache_receipt_dir" ]]; then
+    mkdir -p "$cache_receipt_dir"
+    /bin/cp -c "$zip" "$cache_receipt_dir/$label.zip" 2>/dev/null || /bin/cp "$zip" "$cache_receipt_dir/$label.zip"
+    /bin/cp "$receipt" "$cache_receipt_dir/$label.notary.json"
+  fi
 }
 
 CONNECTD_ARM64="$BIN_BUILD/pairling-connectd-arm64"
@@ -814,10 +833,14 @@ chmod 755 "$CONNECTD_ARM64" "$CONNECTD_X64"
 verify_connectd_build_info "$CONNECTD_ARM64" arm64
 verify_connectd_build_info "$CONNECTD_X64" x64
 if [[ "$NOTARIZE" == "1" ]]; then
-  notarize_subject "$CONNECTD_ARM64" pairling-connectd-arm64 file-sha256 \
-    "$(/usr/bin/shasum -a 256 "$CONNECTD_ARM64" | awk '{ print $1 }')"
-  notarize_subject "$CONNECTD_X64" pairling-connectd-x64 file-sha256 \
-    "$(/usr/bin/shasum -a 256 "$CONNECTD_X64" | awk '{ print $1 }')"
+  connectd_arm_sha="$(/usr/bin/shasum -a 256 "$CONNECTD_ARM64" | awk '{ print $1 }')"
+  connectd_x64_sha="$(/usr/bin/shasum -a 256 "$CONNECTD_X64" | awk '{ print $1 }')"
+  notarize_subject "$CONNECTD_ARM64" pairling-connectd-arm64 file-sha256 "$connectd_arm_sha" &
+  pid_c_arm="$!"
+  notarize_subject "$CONNECTD_X64" pairling-connectd-x64 file-sha256 "$connectd_x64_sha" &
+  pid_c_x64="$!"
+  wait "$pid_c_arm" || fail "connectd arm64 notarization failed"
+  wait "$pid_c_x64" || fail "connectd x64 notarization failed"
 fi
 
 team_of() {
@@ -865,45 +888,120 @@ archive_automation_helper() {
     || fail "Pairling automation helper archive is missing or linked: $archive"
 }
 
-if [[ -n "$PREBUILT_AUTOMATION_ARM64" || -n "$PREBUILT_AUTOMATION_X64" ]]; then
-  [[ -n "$RELEASE_EVIDENCE" && -n "$PREBUILT_AUTOMATION_ARM64" && -n "$PREBUILT_AUTOMATION_X64" ]] \
-    || fail "prebuilt Pairling automation helper archives require --release-evidence and both architectures."
-  extract_prebuilt_automation_helper \
-    "$PREBUILT_AUTOMATION_ARM64" arm64 "$EVIDENCE_AUTOMATION_ARM64_SHA" "$AUTOMATION_HELPER_ARM64"
-  extract_prebuilt_automation_helper \
-    "$PREBUILT_AUTOMATION_X64" x64 "$EVIDENCE_AUTOMATION_X64_SHA" "$AUTOMATION_HELPER_X64"
-else
-  generate_automation_helper_project
-  build_automation_helper arm64 "$AUTOMATION_HELPER_ARM64"
-  build_automation_helper x64 "$AUTOMATION_HELPER_X64"
+AUTOMATION_CACHE_KEY=""
+AUTOMATION_CACHE_HIT="0"
+if [[ "$RELEASE_MODE" == "0" && "$USE_BUILD_CACHE" == "1" && -z "$PREBUILT_AUTOMATION_ARM64" && -z "$PREBUILT_AUTOMATION_X64" ]]; then
+  AUTOMATION_CACHE_KEY="$(python3 - "$SOURCE_ROOT/mac/automation-helper" "$VERSION" "$SIGN_IDENTITY" "$EXPECTED_TEAM_ID" "$NOTARIZE" <<'PY'
+import hashlib, sys
+from pathlib import Path
+helper_dir = Path(sys.argv[1])
+h = hashlib.sha256()
+for extra in sys.argv[2:]:
+    h.update(extra.encode("utf-8") + b"\0")
+for p in sorted(helper_dir.rglob("*")):
+    if p.is_file():
+        h.update(p.relative_to(helper_dir).as_posix().encode("utf-8") + b"\0")
+        h.update(hashlib.sha256(p.read_bytes()).digest())
+print(h.hexdigest()[:32])
+PY
+  )"
+  AUTO_CACHE_ROOT="$BUILD_CACHE_DIR/automation/$AUTOMATION_CACHE_KEY"
+  if [[ -d "$AUTO_CACHE_ROOT/arm64/$AUTOMATION_HELPER_APP_NAME" && \
+        -d "$AUTO_CACHE_ROOT/x64/$AUTOMATION_HELPER_APP_NAME" && \
+        -f "$AUTO_CACHE_ROOT/pairling-automation-arm64.zip" && \
+        -f "$AUTO_CACHE_ROOT/pairling-automation-x64.zip" ]]; then
+    if [[ "$NOTARIZE" != "1" || ( \
+          -f "$AUTO_CACHE_ROOT/pairling-automation-arm64.notary.json" && \
+          -f "$AUTO_CACHE_ROOT/pairling-automation-arm64.zip.submitted" && \
+          -f "$AUTO_CACHE_ROOT/pairling-automation-arm64.tree_sha" && \
+          -f "$AUTO_CACHE_ROOT/pairling-automation-x64.notary.json" && \
+          -f "$AUTO_CACHE_ROOT/pairling-automation-x64.zip.submitted" && \
+          -f "$AUTO_CACHE_ROOT/pairling-automation-x64.tree_sha" ) ]]; then
+      mkdir -p "$(dirname "$AUTOMATION_HELPER_ARM64")" "$(dirname "$AUTOMATION_HELPER_X64")"
+      /usr/bin/ditto "$AUTO_CACHE_ROOT/arm64/$AUTOMATION_HELPER_APP_NAME" "$AUTOMATION_HELPER_ARM64"
+      /usr/bin/ditto "$AUTO_CACHE_ROOT/x64/$AUTOMATION_HELPER_APP_NAME" "$AUTOMATION_HELPER_X64"
+      verify_automation_helper_bundle "$AUTOMATION_HELPER_ARM64" arm64
+      verify_automation_helper_bundle "$AUTOMATION_HELPER_X64" x64
+      if [[ "$NOTARIZE" == "1" ]]; then
+        /usr/bin/xcrun stapler validate "$AUTOMATION_HELPER_ARM64" >/dev/null
+        /usr/bin/xcrun stapler validate "$AUTOMATION_HELPER_X64" >/dev/null
+        AUTOMATION_NOTARIZATION_TREE_ARM64="$(tr -d '[:space:]' < "$AUTO_CACHE_ROOT/pairling-automation-arm64.tree_sha")"
+        AUTOMATION_NOTARIZATION_TREE_X64="$(tr -d '[:space:]' < "$AUTO_CACHE_ROOT/pairling-automation-x64.tree_sha")"
+        record_notarization_receipt "pairling-automation-arm64" tree-sha256 "$AUTOMATION_NOTARIZATION_TREE_ARM64" \
+          "$AUTO_CACHE_ROOT/pairling-automation-arm64.zip.submitted" "$AUTO_CACHE_ROOT/pairling-automation-arm64.notary.json"
+        record_notarization_receipt "pairling-automation-x64" tree-sha256 "$AUTOMATION_NOTARIZATION_TREE_X64" \
+          "$AUTO_CACHE_ROOT/pairling-automation-x64.zip.submitted" "$AUTO_CACHE_ROOT/pairling-automation-x64.notary.json"
+      fi
+      /bin/cp -p "$AUTO_CACHE_ROOT/pairling-automation-arm64.zip" "$AUTOMATION_ARCHIVE_ARM64"
+      /bin/cp -p "$AUTO_CACHE_ROOT/pairling-automation-x64.zip" "$AUTOMATION_ARCHIVE_X64"
+      AUTOMATION_CACHE_HIT="1"
+      log "Reusing cached signed Pairling automation helpers ($AUTOMATION_CACHE_KEY)"
+    fi
+  fi
 fi
 
-if [[ "$NOTARIZE" == "1" ]]; then
-  for arch in arm64 x64; do
-    case "$arch" in
-      arm64) helper="$AUTOMATION_HELPER_ARM64" ;;
-      x64) helper="$AUTOMATION_HELPER_X64" ;;
-    esac
-    helper_tree_sha="$(tree_sha256 "$helper")"
-    notarize_subject "$helper" "pairling-automation-$arch" tree-sha256 "$helper_tree_sha"
-    /usr/bin/xcrun stapler staple "$helper" \
-      || fail "could not staple the notarization ticket to the Pairling automation helper: $arch"
-    /usr/bin/xcrun stapler validate "$helper" \
-      || fail "could not validate the stapled Pairling automation helper: $arch"
-    verify_automation_helper_bundle "$helper" "$arch"
-    case "$arch" in
-      arm64) AUTOMATION_NOTARIZATION_TREE_ARM64="$helper_tree_sha" ;;
-      x64) AUTOMATION_NOTARIZATION_TREE_X64="$helper_tree_sha" ;;
-    esac
-  done
-fi
+if [[ "$AUTOMATION_CACHE_HIT" != "1" ]]; then
+  if [[ -n "$PREBUILT_AUTOMATION_ARM64" || -n "$PREBUILT_AUTOMATION_X64" ]]; then
+    [[ -n "$RELEASE_EVIDENCE" && -n "$PREBUILT_AUTOMATION_ARM64" && -n "$PREBUILT_AUTOMATION_X64" ]] \
+      || fail "prebuilt Pairling automation helper archives require --release-evidence and both architectures."
+    extract_prebuilt_automation_helper \
+      "$PREBUILT_AUTOMATION_ARM64" arm64 "$EVIDENCE_AUTOMATION_ARM64_SHA" "$AUTOMATION_HELPER_ARM64"
+    extract_prebuilt_automation_helper \
+      "$PREBUILT_AUTOMATION_X64" x64 "$EVIDENCE_AUTOMATION_X64_SHA" "$AUTOMATION_HELPER_X64"
+  else
+    generate_automation_helper_project
+    build_automation_helper arm64 "$AUTOMATION_HELPER_ARM64"
+    build_automation_helper x64 "$AUTOMATION_HELPER_X64"
+  fi
 
-if [[ -n "$PREBUILT_AUTOMATION_ARM64" ]]; then
-  /bin/cp -p "$PREBUILT_AUTOMATION_ARM64" "$AUTOMATION_ARCHIVE_ARM64"
-  /bin/cp -p "$PREBUILT_AUTOMATION_X64" "$AUTOMATION_ARCHIVE_X64"
-else
-  archive_automation_helper "$AUTOMATION_HELPER_ARM64" "$AUTOMATION_ARCHIVE_ARM64"
-  archive_automation_helper "$AUTOMATION_HELPER_X64" "$AUTOMATION_ARCHIVE_X64"
+  if [[ "$NOTARIZE" == "1" ]]; then
+    AUTOMATION_NOTARIZATION_TREE_ARM64="$(tree_sha256 "$AUTOMATION_HELPER_ARM64")"
+    AUTOMATION_NOTARIZATION_TREE_X64="$(tree_sha256 "$AUTOMATION_HELPER_X64")"
+    notarize_subject "$AUTOMATION_HELPER_ARM64" "pairling-automation-arm64" tree-sha256 "$AUTOMATION_NOTARIZATION_TREE_ARM64" "$WORK/auto-notary-cache" &
+    pid_a_arm="$!"
+    notarize_subject "$AUTOMATION_HELPER_X64" "pairling-automation-x64" tree-sha256 "$AUTOMATION_NOTARIZATION_TREE_X64" "$WORK/auto-notary-cache" &
+    pid_a_x64="$!"
+    wait "$pid_a_arm" || fail "automation helper arm64 notarization failed"
+    wait "$pid_a_x64" || fail "automation helper x64 notarization failed"
+    for arch in arm64 x64; do
+      case "$arch" in
+        arm64) helper="$AUTOMATION_HELPER_ARM64" ;;
+        x64) helper="$AUTOMATION_HELPER_X64" ;;
+      esac
+      /usr/bin/xcrun stapler staple "$helper" \
+        || fail "could not staple the notarization ticket to the Pairling automation helper: $arch"
+      /usr/bin/xcrun stapler validate "$helper" \
+        || fail "could not validate the stapled Pairling automation helper: $arch"
+      verify_automation_helper_bundle "$helper" "$arch"
+    done
+  fi
+
+  if [[ -n "$PREBUILT_AUTOMATION_ARM64" ]]; then
+    /bin/cp -p "$PREBUILT_AUTOMATION_ARM64" "$AUTOMATION_ARCHIVE_ARM64"
+    /bin/cp -p "$PREBUILT_AUTOMATION_X64" "$AUTOMATION_ARCHIVE_X64"
+  else
+    archive_automation_helper "$AUTOMATION_HELPER_ARM64" "$AUTOMATION_ARCHIVE_ARM64"
+    archive_automation_helper "$AUTOMATION_HELPER_X64" "$AUTOMATION_ARCHIVE_X64"
+    if [[ -n "$AUTOMATION_CACHE_KEY" ]]; then
+      AUTO_CACHE_TMP="$BUILD_CACHE_DIR/automation/.tmp.$AUTOMATION_CACHE_KEY.$$"
+      rm -rf "$AUTO_CACHE_TMP"
+      mkdir -p "$AUTO_CACHE_TMP/arm64" "$AUTO_CACHE_TMP/x64"
+      /usr/bin/ditto "$AUTOMATION_HELPER_ARM64" "$AUTO_CACHE_TMP/arm64/$AUTOMATION_HELPER_APP_NAME"
+      /usr/bin/ditto "$AUTOMATION_HELPER_X64" "$AUTO_CACHE_TMP/x64/$AUTOMATION_HELPER_APP_NAME"
+      /bin/cp -p "$AUTOMATION_ARCHIVE_ARM64" "$AUTO_CACHE_TMP/pairling-automation-arm64.zip"
+      /bin/cp -p "$AUTOMATION_ARCHIVE_X64" "$AUTO_CACHE_TMP/pairling-automation-x64.zip"
+      if [[ "$NOTARIZE" == "1" ]]; then
+        printf '%s\n' "$AUTOMATION_NOTARIZATION_TREE_ARM64" > "$AUTO_CACHE_TMP/pairling-automation-arm64.tree_sha"
+        printf '%s\n' "$AUTOMATION_NOTARIZATION_TREE_X64" > "$AUTO_CACHE_TMP/pairling-automation-x64.tree_sha"
+        /bin/cp "$WORK/auto-notary-cache/pairling-automation-arm64.zip" "$AUTO_CACHE_TMP/pairling-automation-arm64.zip.submitted"
+        /bin/cp "$WORK/auto-notary-cache/pairling-automation-arm64.notary.json" "$AUTO_CACHE_TMP/pairling-automation-arm64.notary.json"
+        /bin/cp "$WORK/auto-notary-cache/pairling-automation-x64.zip" "$AUTO_CACHE_TMP/pairling-automation-x64.zip.submitted"
+        /bin/cp "$WORK/auto-notary-cache/pairling-automation-x64.notary.json" "$AUTO_CACHE_TMP/pairling-automation-x64.notary.json"
+      fi
+      rm -rf "$BUILD_CACHE_DIR/automation/$AUTOMATION_CACHE_KEY"
+      mv "$AUTO_CACHE_TMP" "$BUILD_CACHE_DIR/automation/$AUTOMATION_CACHE_KEY" 2>/dev/null || rm -rf "$AUTO_CACHE_TMP"
+    fi
+  fi
 fi
 
 # --- stage the seven inert packages -----------------------------------------
@@ -935,6 +1033,27 @@ stage_provider_sdks() {
         -L "$source/package-lock.json" || ! -f "$source/package-lock.json" ]]; then
     fail "reviewed provider SDK lock/config is missing or linked"
   fi
+  local sdk_cache_key="" sdk_cache_dir="" npm_cache_root="$WORK/npm-cache"
+  if [[ "$USE_BUILD_CACHE" == "1" ]]; then
+    mkdir -p "$BUILD_CACHE_DIR/npm-cache"
+    npm_cache_root="$BUILD_CACHE_DIR/npm-cache"
+  fi
+  if [[ "$RELEASE_MODE" == "0" && "$USE_BUILD_CACHE" == "1" ]]; then
+    sdk_cache_key="$(/usr/bin/shasum -a 256 \
+      "$source/package.json" \
+      "$source/package-lock.json" \
+      "$SOURCE_ROOT/mac/install/verify-runtime-package-manifest.py" \
+      | /usr/bin/shasum -a 256 | awk '{ print substr($1, 1, 32) }')"
+    sdk_cache_dir="$BUILD_CACHE_DIR/provider-sdks/$sdk_cache_key-$arch"
+    if [[ -d "$sdk_cache_dir/packages" && -f "$sdk_cache_dir/package.json" && -f "$sdk_cache_dir/npm-shrinkwrap.json" ]]; then
+      /bin/cp -cR "$sdk_cache_dir" "$dest" 2>/dev/null || /bin/cp -R "$sdk_cache_dir" "$dest"
+      if python3 "$SOURCE_ROOT/mac/install/verify-runtime-package-manifest.py" --provider-sdks "$dest" "$arch" >/dev/null 2>&1; then
+        log "Reusing cached verified provider SDK payload for $arch ($sdk_cache_key)"
+        return 0
+      fi
+      rm -rf "$dest"
+    fi
+  fi
   mkdir -m 700 "$install_root"
   cp "$source/package.json" "$source/package-lock.json" "$install_root/"
   python3 "$SOURCE_ROOT/mac/install/verify-runtime-package-manifest.py" \
@@ -946,7 +1065,7 @@ stage_provider_sdks() {
       npm_config_audit=false \
       npm_config_fund=false \
       npm_config_update_notifier=false \
-      npm_config_cache="$WORK/npm-cache" \
+      npm_config_cache="$npm_cache_root" \
       npm ci \
         --ignore-scripts \
         --omit=peer \
@@ -964,11 +1083,19 @@ stage_provider_sdks() {
   mkdir -p "$dest/packages"
   cp "$source/package.json" "$dest/package.json"
   cp "$source/package-lock.json" "$dest/npm-shrinkwrap.json"
-  /bin/cp -R "$install_root/node_modules/." "$dest/packages/"
+  /bin/cp -cR "$install_root/node_modules/." "$dest/packages/" 2>/dev/null || /bin/cp -R "$install_root/node_modules/." "$dest/packages/"
   rm -f "$dest/packages/.package-lock.json"
   python3 "$SOURCE_ROOT/mac/install/verify-runtime-package-manifest.py" \
     --provider-sdks "$dest" "$arch" \
     || fail "provider SDK payload failed the reviewed package/integrity/architecture contract for $arch"
+  if [[ -n "$sdk_cache_dir" ]]; then
+    local sdk_cache_tmp="$BUILD_CACHE_DIR/provider-sdks/.tmp.$sdk_cache_key-$arch.$$"
+    rm -rf "$sdk_cache_tmp"
+    mkdir -p "$(dirname "$sdk_cache_tmp")"
+    /bin/cp -cR "$dest" "$sdk_cache_tmp" 2>/dev/null || /bin/cp -R "$dest" "$sdk_cache_tmp"
+    rm -rf "$sdk_cache_dir"
+    mv "$sdk_cache_tmp" "$sdk_cache_dir" 2>/dev/null || rm -rf "$sdk_cache_tmp"
+  fi
 }
 
 
@@ -1018,34 +1145,108 @@ stage_runtime() {
     python_archive_sha="$(/usr/bin/shasum -a 256 "$verified_archive" | awk '{ print $1 }')"
     python_bin="$dir/python/bin/python3"
   elif [[ "$VENDOR_PYTHON" == "1" ]]; then
-    "$SOURCE_ROOT/mac/packaging/vendor-cpython.sh" --arch "$arch" --out "$dir"
-    python_bin="$dir/python/bin/python3"
-    [[ -x "$python_bin" ]] || fail "vendor-cpython.sh did not produce $python_bin"
-    local python_tree_sha=""
-    if [[ "$NOTARIZE" == "1" ]]; then
-      python_tree_sha="$(tree_sha256 "$dir/python")"
-      notarize_subject "$dir/python" "pairling-python-$arch" tree-sha256 "$python_tree_sha"
-      [[ "$(tree_sha256 "$dir/python")" == "$python_tree_sha" ]] \
-        || fail "Python tree changed during notarization: $arch"
+    local py_cache_key="" py_cache_dir="" py_cache_hit="0"
+    local py_inputs_file="${PAIRLING_PYTHON_RUNTIME_INPUTS:-$SOURCE_ROOT/mac/packaging/python-runtime-inputs.json}"
+    if [[ "$RELEASE_MODE" == "0" && "$USE_BUILD_CACHE" == "1" ]]; then
+      py_cache_key="$(python3 - "$py_inputs_file" "$SOURCE_ROOT/mac/packaging/vendor-cpython.sh" "$arch" "$SIGN_IDENTITY" "$EXPECTED_TEAM_ID" "$NOTARIZE" <<'PY'
+import hashlib, sys
+from pathlib import Path
+h = hashlib.sha256()
+for p in (Path(sys.argv[1]), Path(sys.argv[2])):
+    h.update(hashlib.sha256(p.read_bytes()).digest())
+for extra in sys.argv[3:]:
+    h.update(extra.encode("utf-8") + b"\0")
+print(h.hexdigest()[:32])
+PY
+      )"
+      py_cache_dir="$BUILD_CACHE_DIR/cpython/$py_cache_key"
+      if [[ -f "$py_cache_dir/pairling-python-$arch.tar.gz" ]] && \
+         [[ "$NOTARIZE" != "1" || ( \
+            -f "$py_cache_dir/pairling-python-$arch.notary.json" && \
+            -f "$py_cache_dir/pairling-python-$arch.zip" && \
+            -f "$py_cache_dir/pairling-python-$arch.tree_sha" ) ]]; then
+        local py_extract_tmp; py_extract_tmp="$(mktemp -d)"
+        if python3 "$SOURCE_ROOT/mac/packaging/verify-prebuilt-python-archive.py" \
+             --archive "$py_cache_dir/pairling-python-$arch.tar.gz" \
+             --destination "$py_extract_tmp" \
+             --arch "$arch" \
+             --team-id "$EXPECTED_TEAM_ID" \
+             --identifier dev.pairling.python >/dev/null 2>&1; then
+          rm -rf "$dir/python"
+          mv "$py_extract_tmp/python" "$dir/python"
+          rm -rf "$py_extract_tmp"
+          if [[ "$NOTARIZE" == "1" ]]; then
+            local cached_py_tree_sha
+            cached_py_tree_sha="$(tr -d '[:space:]' < "$py_cache_dir/pairling-python-$arch.tree_sha")"
+            if [[ "$(tree_sha256 "$dir/python")" == "$cached_py_tree_sha" ]]; then
+              record_notarization_receipt "pairling-python-$arch" tree-sha256 "$cached_py_tree_sha" \
+                "$py_cache_dir/pairling-python-$arch.zip" "$py_cache_dir/pairling-python-$arch.notary.json"
+              /bin/cp -c "$py_cache_dir/pairling-python-$arch.tar.gz" "$DIST_DIR/pairling-python-$arch.tar.gz" 2>/dev/null \
+                || /bin/cp "$py_cache_dir/pairling-python-$arch.tar.gz" "$DIST_DIR/pairling-python-$arch.tar.gz"
+              python_archive_sha="$(/usr/bin/shasum -a 256 "$DIST_DIR/pairling-python-$arch.tar.gz" | awk '{ print $1 }')"
+              python_bin="$dir/python/bin/python3"
+              py_cache_hit="1"
+              log "Reusing cached signed CPython for $arch ($py_cache_key)"
+            else
+              rm -rf "$dir/python"
+            fi
+          else
+            /bin/cp -c "$py_cache_dir/pairling-python-$arch.tar.gz" "$DIST_DIR/pairling-python-$arch.tar.gz" 2>/dev/null \
+              || /bin/cp "$py_cache_dir/pairling-python-$arch.tar.gz" "$DIST_DIR/pairling-python-$arch.tar.gz"
+            python_archive_sha="$(/usr/bin/shasum -a 256 "$DIST_DIR/pairling-python-$arch.tar.gz" | awk '{ print $1 }')"
+            python_bin="$dir/python/bin/python3"
+            py_cache_hit="1"
+            log "Reusing cached signed CPython for $arch ($py_cache_key)"
+          fi
+        else
+          rm -rf "$py_extract_tmp"
+        fi
+      fi
     fi
-    # Emit the signed python as a standalone release asset so CI can consume it
-    # as a prebuilt (CI cannot sign). Deterministic tarball.
-    ( cd "$dir" && find python -exec touch -h -t 202001010000 {} + && \
-      COPYFILE_DISABLE=1 tar -czf "$DIST_DIR/pairling-python-$arch.tar.gz" python )
-    if [[ -n "$python_tree_sha" ]]; then
-      [[ "$(tree_sha256 "$dir/python")" == "$python_tree_sha" ]] \
-        || fail "Python tree changed before archive creation: $arch"
+    if [[ "$py_cache_hit" != "1" ]]; then
+      "$SOURCE_ROOT/mac/packaging/vendor-cpython.sh" --arch "$arch" --out "$dir"
+      python_bin="$dir/python/bin/python3"
+      [[ -x "$python_bin" ]] || fail "vendor-cpython.sh did not produce $python_bin"
+      local python_tree_sha=""
+      if [[ "$NOTARIZE" == "1" ]]; then
+        python_tree_sha="$(tree_sha256 "$dir/python")"
+        notarize_subject "$dir/python" "pairling-python-$arch" tree-sha256 "$python_tree_sha" "$WORK/py-notary-cache-$arch"
+        [[ "$(tree_sha256 "$dir/python")" == "$python_tree_sha" ]] \
+          || fail "Python tree changed during notarization: $arch"
+      fi
+      # Emit the signed python as a standalone release asset so CI can consume it
+      # as a prebuilt (CI cannot sign). Deterministic tarball.
+      ( cd "$dir" && find python -exec touch -h -t 202001010000 {} + && \
+        COPYFILE_DISABLE=1 tar -czf "$DIST_DIR/pairling-python-$arch.tar.gz" python )
+      if [[ -n "$python_tree_sha" ]]; then
+        [[ "$(tree_sha256 "$dir/python")" == "$python_tree_sha" ]] \
+          || fail "Python tree changed before archive creation: $arch"
+      fi
+      local verify_tmp; verify_tmp="$(mktemp -d)"
+      python3 "$SOURCE_ROOT/mac/packaging/verify-prebuilt-python-archive.py" \
+        --archive "$DIST_DIR/pairling-python-$arch.tar.gz" \
+        --destination "$verify_tmp" \
+        --arch "$arch" \
+        --team-id "$EXPECTED_TEAM_ID" \
+        --identifier dev.pairling.python \
+        >/dev/null || fail "new vendored Python archive failed safe extraction, identity, architecture, or smoke verification"
+      python_archive_sha="$(/usr/bin/shasum -a 256 "$DIST_DIR/pairling-python-$arch.tar.gz" | awk '{ print $1 }')"
+      rm -rf "$verify_tmp"
+      if [[ -n "$py_cache_dir" ]]; then
+        local py_cache_tmp="$BUILD_CACHE_DIR/cpython/.tmp.$py_cache_key.$$"
+        rm -rf "$py_cache_tmp"
+        mkdir -p "$py_cache_tmp"
+        /bin/cp -c "$DIST_DIR/pairling-python-$arch.tar.gz" "$py_cache_tmp/pairling-python-$arch.tar.gz" 2>/dev/null \
+          || /bin/cp "$DIST_DIR/pairling-python-$arch.tar.gz" "$py_cache_tmp/pairling-python-$arch.tar.gz"
+        if [[ "$NOTARIZE" == "1" ]]; then
+          printf '%s\n' "$python_tree_sha" > "$py_cache_tmp/pairling-python-$arch.tree_sha"
+          /bin/cp "$WORK/py-notary-cache-$arch/pairling-python-$arch.zip" "$py_cache_tmp/pairling-python-$arch.zip"
+          /bin/cp "$WORK/py-notary-cache-$arch/pairling-python-$arch.notary.json" "$py_cache_tmp/pairling-python-$arch.notary.json"
+        fi
+        rm -rf "$py_cache_dir"
+        mv "$py_cache_tmp" "$py_cache_dir" 2>/dev/null || rm -rf "$py_cache_tmp"
+      fi
     fi
-    local verify_tmp; verify_tmp="$(mktemp -d)"
-    python3 "$SOURCE_ROOT/mac/packaging/verify-prebuilt-python-archive.py" \
-      --archive "$DIST_DIR/pairling-python-$arch.tar.gz" \
-      --destination "$verify_tmp" \
-      --arch "$arch" \
-      --team-id "$EXPECTED_TEAM_ID" \
-      --identifier dev.pairling.python \
-      >/dev/null || fail "new vendored Python archive failed safe extraction, identity, architecture, or smoke verification"
-    python_archive_sha="$(/usr/bin/shasum -a 256 "$DIST_DIR/pairling-python-$arch.tar.gz" | awk '{ print $1 }')"
-    rm -rf "$verify_tmp"
   fi
   if [[ -n "$python_bin" ]]; then
     python_team="$(team_of "$python_bin")"

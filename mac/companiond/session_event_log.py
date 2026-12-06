@@ -1294,18 +1294,12 @@ class SessionEventLog:
             conn = cached
         else:
             if cached is not None:
-                self._local.conn = None
-                self._local.conn_ino = None
-                with self._connections_lock:
-                    self._open_connections.discard(cached)
-                try:
-                    cached.close()
-                except sqlite3.Error:
-                    pass
+                self.close_thread_connection()
             conn, ino = self._open_raw_connection()
-            weakref.finalize(self, _safe_close_sqlite, conn)
+            finalizer = weakref.finalize(self, _safe_close_sqlite, conn)
             self._local.conn = conn
             self._local.conn_ino = ino
+            self._local.finalizer = finalizer
             with self._connections_lock:
                 self._open_connections.add(conn)
         self._local.in_use = True
@@ -1320,6 +1314,23 @@ class SessionEventLog:
             except sqlite3.Error:
                 pass
             self._local.in_use = False
+
+    def close_thread_connection(self) -> None:
+        cached: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        finalizer = getattr(self._local, "finalizer", None)
+        self._local.conn = None
+        self._local.conn_ino = None
+        self._local.finalizer = None
+        self._local.in_use = False
+        if finalizer is not None:
+            try:
+                finalizer.detach()
+            except Exception:
+                pass
+        if cached is not None:
+            with self._connections_lock:
+                self._open_connections.discard(cached)
+            _safe_close_sqlite(cached)
 
     @contextmanager
     def _connect(self):

@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  constants as fsConstants,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -1130,7 +1131,7 @@ function copyManifestEntries(sourceRoot, destinationRoot, entries) {
       chmodSync(destination, mode);
     } else {
       mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
-      copyFileSync(source, destination);
+      copyFileSync(source, destination, fsConstants.COPYFILE_FICLONE);
       chmodSync(destination, mode);
     }
   }

@@ -974,6 +974,11 @@ def create_control_driver(
             event_dir=owned_store.event_dir(),
         )
         _DRIVERS[key] = driver
+        while len(_DRIVERS) > 128:
+            oldest_key = next(iter(_DRIVERS))
+            if oldest_key == key:
+                break
+            _DRIVERS.pop(oldest_key, None)
         return driver
 
 
@@ -1142,6 +1147,11 @@ def launch_owned_server(
                 key = (binding.binding_id, record.owner_nonce, record.launch_digest)
                 with _DRIVERS_LOCK:
                     _DRIVERS[key] = driver
+                    while len(_DRIVERS) > 128:
+                        oldest_key = next(iter(_DRIVERS))
+                        if oldest_key == key:
+                            break
+                        _DRIVERS.pop(oldest_key, None)
                 return driver
             if blocked_reason not in {
                 "hermes_owned_server_unreachable",

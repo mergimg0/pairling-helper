@@ -752,7 +752,7 @@ REVIEWED_OPERATION_CATALOG = OperationCatalog(
 
 CODEX_APP_SERVER_SAFE_LAUNCH_PROFILE = {
     "provider_id": "codex",
-    "provider_version": "0.149.1",
+    "provider_version": "0.157.0",
     "provider_channel": "app-server-stdio",
     "argv_suffix": ("app-server", "--listen", "stdio://"),
     "client_version": "2026.08.03",
@@ -760,6 +760,7 @@ CODEX_APP_SERVER_SAFE_LAUNCH_PROFILE = {
 _CODEX_REVIEWED_APP_SERVER_VERSIONS = frozenset({
     "0.147.0",
     "0.149.1",
+    "0.157.0",
 })
 
 
@@ -1015,30 +1016,6 @@ _RELEASE_CAPABILITIES_BY_MAP_PROVIDER_ID = MappingProxyType(
                 ),
             ),
         ),
-        "openhands": (
-            (
-                "openhands.server_sessions_events",
-                (
-                    "session.prompt.send",
-                    "session.resume",
-                    "provider.auth.read",
-                    "provider.config.read",
-                    "provider.usage.read",
-                    "provider.diagnostics.read",
-                ),
-            ),
-            (
-                "openhands.control_context",
-                (
-                    "session.turn.interrupt",
-                    "session.approval.decide",
-                    "session.fork",
-                    "session.compact",
-                    "session.rewind",
-                    "session.model.set",
-                ),
-            ),
-        ),
         "droid": (
             (
                 "droid.session_lifecycle_input",
@@ -1081,7 +1058,7 @@ _DIRECT_RELEASE_DRIVER_PROFILES = MappingProxyType(
     {
         "codex": {
             "map_provider_id": "codex",
-            "provider_version": "0.149.1",
+            "provider_version": "0.157.0",
             "provider_channel": "app-server-stdio",
             "driver_contract": CODEX_APP_SERVER_SAFE_LAUNCH_PROFILE,
             "source_paths": (
@@ -1179,19 +1156,6 @@ _DIRECT_RELEASE_DRIVER_PROFILES = MappingProxyType(
                 "mac/companiond/providers/opencode.py",
                 "mac/companiond/providers/opencode_protocol.py",
             ),
-        },
-        "openhands": {
-            "map_provider_id": "openhands",
-            "provider_version": "1.40.0",
-            "provider_channel": "stable",
-            "driver_contract": {
-                "driver": "openhands-agent-server",
-                "host": "127.0.0.1",
-                "port": "ephemeral",
-                "auth": "owned_session_api_key",
-                "confirmation_policy": "AlwaysConfirm",
-            },
-            "source_paths": ("mac/companiond/providers/openhands.py",),
         },
         "qwen_code": {
             "map_provider_id": "qwen_code",

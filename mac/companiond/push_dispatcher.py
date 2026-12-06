@@ -1439,8 +1439,90 @@ class PairlingPushDispatcher:
         cleaned = self._reconcile_terminal_retry_payloads() if expired else 0
         return expired, cleaned
 
+    def _has_no_due_work_in_cached_snapshots(self) -> bool:
+        reg_key = os.path.abspath(os.fspath(self.registry_path))
+        sec_key = os.path.abspath(os.fspath(self.secret_path))
+        reg_sig = _file_cache_signature(self.registry_path)
+        sec_sig = _file_cache_signature(self.secret_path)
+        if reg_sig is None or sec_sig is None:
+            return False
+        with _PUSH_JSON_CACHE_GUARD:
+            reg_cached = _PUSH_REGISTRY_CACHE.get(reg_key)
+            sec_cached = _PUSH_SECRETS_CACHE.get(sec_key)
+        if (
+            reg_cached is None
+            or reg_cached[0] != reg_sig
+            or sec_cached is None
+            or sec_cached[0] != sec_sig
+        ):
+            return False
+        reg_data = reg_cached[1]
+        sec_data = sec_cached[1]
+        outbox = reg_data.get("delivery_outbox")
+        retry_payloads = sec_data.get("retry_payloads")
+        if not isinstance(outbox, list) or not isinstance(retry_payloads, dict):
+            return False
+        if not outbox and not retry_payloads:
+            return True
+        now = float(self.now_fn())
+        public_identities: set[tuple[str, str, str]] = set()
+        for row in outbox:
+            if not isinstance(row, dict):
+                return False
+            ident = (
+                str(row.get("device_id") or ""),
+                str(row.get("event_id") or ""),
+                str(row.get("push_type") or ""),
+            )
+            public_identities.add(ident)
+            state = str(row.get("state") or "")
+            if state in OUTBOX_ACTIVE_STATES:
+                try:
+                    created_at = float(row.get("created_at"))
+                except (TypeError, ValueError):
+                    created_at = now
+                if now >= created_at + OUTBOX_ACTIVE_RETENTION_SECONDS:
+                    return False
+                next_attempt_at = row.get("next_attempt_at")
+                if (
+                    state in {"pending", "credential_blocked"}
+                    and next_attempt_at is not None
+                    and float(next_attempt_at) <= now
+                ):
+                    return False
+                if (
+                    state == "sending"
+                    and float(row.get("locked_at") or 0)
+                    <= now - OUTBOX_SENDING_LEASE_SECONDS
+                ):
+                    return False
+            else:
+                key = str(row.get("retry_payload_key") or "")
+                if key and key in retry_payloads:
+                    return False
+        for record in retry_payloads.values():
+            if not isinstance(record, dict):
+                return False
+            ident = (
+                str(record.get("device_id") or ""),
+                str(record.get("event_id") or ""),
+                str(record.get("push_type") or ""),
+            )
+            if ident not in public_identities:
+                return False
+        return True
+
     def drain_due_deliveries(self, *, limit: int = OUTBOX_RETRY_DRAIN_LIMIT) -> dict[str, Any]:
         """Replay persisted jobs after restart without holding a file lock during I/O."""
+        if self._has_no_due_work_in_cached_snapshots():
+            return {
+                "ok": True,
+                "cleaned": 0,
+                "orphaned": 0,
+                "claimed": 0,
+                "completed": 0,
+                "errors": 0,
+            }
         bounded_limit = max(1, min(int(limit), OUTBOX_RETRY_DRAIN_LIMIT))
         _, cleaned = self._expire_active_deliveries()
         cleaned += self._reconcile_terminal_retry_payloads()
@@ -1837,12 +1919,30 @@ class PairlingPushDispatcher:
         }
 
     def status(self, *, device_id: str | None = None) -> dict[str, Any]:
-        payload = self._read()
+        reg_key = os.path.abspath(os.fspath(self.registry_path))
+        sec_key = os.path.abspath(os.fspath(self.secret_path))
+        reg_sig = _file_cache_signature(self.registry_path)
+        sec_sig = _file_cache_signature(self.secret_path)
+        payload = None
+        secret_devices = None
+        if reg_sig is not None:
+            with _PUSH_JSON_CACHE_GUARD:
+                reg_cached = _PUSH_REGISTRY_CACHE.get(reg_key)
+                sec_cached = _PUSH_SECRETS_CACHE.get(sec_key) if sec_sig is not None else None
+            if reg_cached is not None and reg_cached[0] == reg_sig:
+                payload = reg_cached[1]
+            if sec_cached is not None and sec_sig is not None and sec_cached[0] == sec_sig:
+                raw_sec_devs = sec_cached[1].get("devices", {})
+                if isinstance(raw_sec_devs, dict):
+                    secret_devices = raw_sec_devs
+        if payload is None:
+            payload = self._read()
+        if secret_devices is None:
+            try:
+                secret_devices = self._read_secrets().get("devices", {})
+            except PushDispatcherError:
+                secret_devices = {}
         devices = payload.get("devices", [])
-        try:
-            secret_devices = self._read_secrets().get("devices", {})
-        except PushDispatcherError:
-            secret_devices = {}
         outbox = payload.get("delivery_outbox", [])
         deliveries = payload.get("deliveries", [])
         if device_id:
@@ -1860,9 +1960,9 @@ class PairlingPushDispatcher:
                 )
                 for item in devices
             ],
-            "delivery_outbox": outbox[-50:],
-            "deliveries": deliveries[-100:],
-            "events": payload.get("events", [])[-20:],
+            "delivery_outbox": copy.deepcopy(outbox[-50:]),
+            "deliveries": copy.deepcopy(deliveries[-100:]),
+            "events": copy.deepcopy(payload.get("events", [])[-20:]),
             "updated_at": payload.get("updated_at"),
         }
 

@@ -14,6 +14,11 @@ from pty_broker import (
     secure_sensitive_local_storage,
 )
 
+try:
+    import fd_watchdog as _fd_watchdog
+except Exception:
+    _fd_watchdog = None
+
 
 SERVICE_SCRIPT_PATH = Path(__file__).resolve()
 
@@ -49,6 +54,8 @@ def _source_revision(runtime_root: Path) -> str | None:
 
 def main() -> int:
     os.umask(0o077)
+    if _fd_watchdog is not None:
+        _fd_watchdog.raise_soft_limit()
     home = Path.home()
     companion_dir = home / ".claude" / "companion"
     terminal_capture_dir = companion_dir / "terminal-capture"

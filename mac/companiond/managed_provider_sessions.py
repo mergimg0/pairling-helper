@@ -1463,25 +1463,80 @@ class ManagedProviderSessionStore:
                     "ADD COLUMN revoked_at REAL"
                 )
 
+    def close_thread_connection(self) -> None:
+        local = getattr(self, "_local", None)
+        if local is None:
+            return
+        conn = getattr(local, "conn", None)
+        local.conn = None
+        local.conn_path = None
+        local.in_use = False
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=3.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=3000")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            yield conn
-            changes = conn.total_changes
-            conn.commit()
-            if changes > 0:
-                self._mutation_generation += 1
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        local = getattr(self, "_local", None)
+        if local is None:
+            local = threading.local()
+            self._local = local
+        target_path = str(self.db_path)
+        reused = not bool(getattr(local, "in_use", False))
+        if reused:
+            conn = getattr(local, "conn", None)
+            if conn is not None and getattr(local, "conn_path", None) != target_path:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+                local.conn = None
+            if conn is None:
+                conn = sqlite3.connect(self.db_path, timeout=3.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA busy_timeout=3000")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                local.conn = conn
+                local.conn_path = target_path
+            local.in_use = True
+            before_changes = conn.total_changes
+            try:
+                yield conn
+                changes = conn.total_changes - before_changes
+                conn.commit()
+                if changes > 0:
+                    self._mutation_generation += 1
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    self.close_thread_connection()
+                raise
+            finally:
+                local.in_use = False
+        else:
+            conn = sqlite3.connect(self.db_path, timeout=3.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA busy_timeout=3000")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                yield conn
+                changes = conn.total_changes
+                conn.commit()
+                if changes > 0:
+                    self._mutation_generation += 1
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     @staticmethod
     def _allocate_protocol_session_id(conn: sqlite3.Connection) -> str:
