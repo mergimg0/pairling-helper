@@ -211,6 +211,13 @@ final class InteractiveInputInjector: @unchecked Sendable {
         return value
     }
 
+    var currentVirtualCursorPoint: CGPoint {
+        lock.lock()
+        let pt = virtualCursorGlobalPt
+        lock.unlock()
+        return pt
+    }
+
     var isLocalOverrideActive: Bool {
         let now = nowProvider()
         lock.lock()
@@ -556,8 +563,10 @@ final class InteractiveInputInjector: @unchecked Sendable {
     ) -> CGPoint {
         let clampedX = max(0.0, min(1.0, normX))
         let clampedY = max(0.0, min(1.0, normY))
-        let gx = geometry.sourceOriginXPt + clampedX * max(1.0, geometry.sourceWidthPt)
-        let gy = geometry.sourceOriginYPt + clampedY * max(1.0, geometry.sourceHeightPt)
+        let width = max(1.0, geometry.sourceWidthPt)
+        let height = max(1.0, geometry.sourceHeightPt)
+        let gx = min(geometry.sourceOriginXPt + width - 0.01, geometry.sourceOriginXPt + clampedX * width)
+        let gy = min(geometry.sourceOriginYPt + height - 0.01, geometry.sourceOriginYPt + clampedY * height)
         return CGPoint(x: CGFloat(gx), y: CGFloat(gy))
     }
 
@@ -601,6 +610,15 @@ final class InteractiveInputInjector: @unchecked Sendable {
                 geometry: g
             )
         case .trackpadDelta:
+            if input.normX.isFinite, input.normY.isFinite,
+               input.normX >= 0.0, input.normX <= 1.0,
+               input.normY >= 0.0, input.normY <= 1.0 {
+                return Self.mapNormalizedToGlobalPoint(
+                    normX: input.normX,
+                    normY: input.normY,
+                    geometry: g
+                )
+            }
             let nextX = min(max(virtualCursorGlobalPt.x + CGFloat(input.deltaXPt), minX), maxX)
             let nextY = min(max(virtualCursorGlobalPt.y + CGFloat(input.deltaYPt), minY), maxY)
             return CGPoint(x: nextX, y: nextY)

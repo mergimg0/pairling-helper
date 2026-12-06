@@ -93,7 +93,7 @@ enum AdaptiveStreamPolicy {
             let effectiveH = Double(vh) * zoom
             let viewportRatio = min(
                 1.0,
-                max(effectiveW / Double(safeBaseW), effectiveH / Double(safeBaseH))
+                min(effectiveW / Double(safeBaseW), effectiveH / Double(safeBaseH))
             )
             // Keep at least 0.5x of source unless severely constrained so code remains sharp.
             scaleFactor = min(scaleFactor, max(0.5, viewportRatio))
@@ -378,7 +378,7 @@ final class HardwareScreenEncoder: @unchecked Sendable {
             kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue!,
         ]
         let pixelFormat: OSType = use444
-            ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+            ? kCVPixelFormatType_32BGRA
             : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let sourceAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormat,

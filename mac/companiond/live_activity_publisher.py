@@ -318,8 +318,8 @@ class LiveActivityTurnStatePublisher:
         })
         if state == "tool" and tool:
             outgoing["content_state"]["currentStep"] = current_step or f"Running {tool}"
-        outgoing["stale_seconds"] = 75
-        outgoing["dismissal_seconds"] = 300 if state in {"attention", "failed"} else 120
+        outgoing["stale_seconds"] = 270
+        outgoing["dismissal_seconds"] = 300 if state in {"attention", "failed"} else 75
         outgoing["content_state"]["verb"] = _verb_for_state(state, tool)
         visible = {
             key: value

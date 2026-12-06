@@ -47,7 +47,7 @@ ACTIVE_TIERS = (NEEDS_YOU, ATTENTION, RUNNING)
 # wiring step sets this as the ActivityKit staleDate so a suspended app that
 # stops receiving pushes fades the activity instead of showing frozen counts as
 # if they were live.
-STALE_AFTER_SECONDS = 90.0
+STALE_AFTER_SECONDS = 300.0
 
 
 def classify_session_tier(row: dict[str, Any], now: float) -> str:

@@ -85,6 +85,8 @@ def _public_file(item: dict) -> dict:
             "byte_size",
             "sha256",
             "tags",
+            "pinned",
+            "has_ocr_text",
             "source_provider",
             "source_repository",
             "source_session_id",
@@ -131,6 +133,16 @@ def _add(args: argparse.Namespace) -> int:
 
 def _list(args: argparse.Namespace) -> int:
     store = PairDropStore(_vault_root())
+    query = str(getattr(args, "query", "") or "").strip() or None
+    kind_filter = str(getattr(args, "kind", "") or "").strip() or None
+    session_id = str(getattr(args, "session", "") or "").strip() or None
+    filter_kwargs: dict[str, str | None] = {}
+    if query or kind_filter or session_id:
+        filter_kwargs = {
+            "query": query,
+            "kind_filter": kind_filter,
+            "session_id": session_id,
+        }
     try:
         if getattr(args, "all", False):
             files_raw: list[dict] = []
@@ -138,14 +150,18 @@ def _list(args: argparse.Namespace) -> int:
             has_more = True
             next_cursor: str | None = None
             while has_more:
-                page = store.list_files_page(limit=200, cursor=cursor)
+                page = store.list_files_page(limit=200, cursor=cursor, **filter_kwargs)
                 files_raw.extend(page["files"])
                 has_more = bool(page["has_more"])
                 next_cursor = page["next_cursor"]
                 cursor = next_cursor
             page = {"files": files_raw, "has_more": False, "next_cursor": None}
         else:
-            page = store.list_files_page(limit=args.limit, cursor=getattr(args, "cursor", None))
+            page = store.list_files_page(
+                limit=args.limit,
+                cursor=getattr(args, "cursor", None),
+                **filter_kwargs,
+            )
         files = [_public_file(item) for item in page["files"]]
         if args.json:
             payload = {
@@ -357,6 +373,9 @@ def _parser() -> argparse.ArgumentParser:
     listing = subparsers.add_parser("list", help="List files in PairDrop.")
     listing.add_argument("--limit", type=int, choices=range(1, 201), default=100, metavar="1-200")
     listing.add_argument("--cursor", default=None)
+    listing.add_argument("--query", "-q", default="", help="Optional case-insensitive search query.")
+    listing.add_argument("--kind", default="", help="Optional kind filter (image, audio, video, doc, agent, pinned, folder).")
+    listing.add_argument("--session", default="", help="Optional source session ID filter.")
     listing.add_argument("--all", action="store_true")
     listing.add_argument("--json", action="store_true")
     listing.set_defaults(run=_list)

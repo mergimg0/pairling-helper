@@ -426,15 +426,8 @@ def child_complete(child_session_id: str, summary: str = "") -> str:
     )
 
 
-@mcp.tool()
-def publish_to_pairdrop(path: str, display_name: str = "", tags: str = "") -> str:
-    """Publish a file from the current project workspace into PairDrop so the paired iPhone receives it immediately."""
-    try:
-        from pairdrop_store import PairDropStore, PairDropStoreError
-    except Exception as exc:
-        return json.dumps({"ok": False, "error": {"code": "pairdrop_unavailable", "message": str(exc)}})
-
-    workspace_root = Path(os.environ.get("PAIRLING_WORKSPACE_ROOT") or os.getcwd()).resolve()
+def _resolve_workspace_root() -> Path:
+    workspace_root = Path(os.environ.get("PAIRLING_WORKSPACE_ROOT") or os.getcwd()).expanduser().resolve()
     try:
         git_root = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
@@ -444,43 +437,176 @@ def publish_to_pairdrop(path: str, display_name: str = "", tags: str = "") -> st
             timeout=3,
         )
         if git_root.returncode == 0 and git_root.stdout.strip():
-            workspace_root = Path(git_root.stdout.strip()).resolve()
+            return Path(git_root.stdout.strip()).resolve()
     except Exception:
         pass
+    return workspace_root
 
+
+def _run_pairdrop_tool_with_fallback(
+    tool_name: str,
+    input_payload: dict[str, Any],
+    offline_fn: Callable[[], dict[str, Any]],
+) -> str:
+    try:
+        daemon_response = CLIENT.run(tool_name, input_payload)
+        if (
+            isinstance(daemon_response, str)
+            and daemon_response
+            and not daemon_response.startswith("[phone-tools] Pairling tools unavailable:")
+        ):
+            return daemon_response
+    except Exception:
+        pass
+    return json.dumps(offline_fn(), ensure_ascii=False)
+
+
+@mcp.tool()
+def publish_to_pairdrop(path: str, display_name: str = "", tags: str = "") -> str:
+    """Publish a file from the current project workspace into PairDrop so the paired iPhone receives it immediately."""
+    workspace_root = _resolve_workspace_root()
     candidate = Path(path).expanduser()
     if not candidate.is_absolute():
         candidate = workspace_root / candidate
     ctx = _agent_context_from_environment()
-    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
-    pairdrop_root = Path(
-        os.environ.get(
-            "PAIRLING_PAIRDROP_ROOT",
-            str(Path.home() / "Library" / "Application Support" / "Pairling" / "pairdrop"),
-        )
-    )
+    input_payload = {
+        "path": str(candidate),
+        "workspace_root": str(workspace_root),
+        "display_name": display_name,
+        "tags": tags,
+        "source_provider": ctx.get("agent_provider") or "",
+        "source_session_id": ctx.get("session_identity") or "",
+        "source_repository": workspace_root.name,
+    }
+
+    def _offline_publish() -> dict[str, Any]:
+        try:
+            from pairdrop_store import PairDropStore, PairDropStoreError
+            from runtime_paths import pairdrop_root
+        except Exception as exc:
+            return {"ok": False, "error": {"code": "pairdrop_unavailable", "message": str(exc)}}
+        tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
+        store = None
+        try:
+            store = PairDropStore(pairdrop_root())
+            record = store.publish_file(
+                candidate,
+                project_root=workspace_root,
+                display_name=display_name or None,
+                tags=tag_list or None,
+                source_provider=ctx.get("agent_provider") or None,
+                source_session_id=ctx.get("session_identity") or None,
+                source_repository=workspace_root.name,
+            )
+            return {"ok": True, "file": PairDropStore._public_mcp_item(record)}
+        except PairDropStoreError as exc:
+            return {"ok": False, "error": {"code": exc.code, "message": str(exc)}}
+        except Exception as exc:
+            return {"ok": False, "error": {"code": "publish_failed", "message": str(exc)}}
+        finally:
+            if store is not None:
+                store.close()
+
+    return _run_pairdrop_tool_with_fallback("publish_to_pairdrop", input_payload, _offline_publish)
+
+
+@mcp.tool()
+def list_pairdrop(query: str = "", kind: str = "", limit: int = 25) -> str:
+    """List files in PairDrop matching optional search query or kind filter."""
     try:
-        store = PairDropStore(pairdrop_root)
-        record = store.publish_file(
-            candidate,
-            project_root=workspace_root,
-            display_name=display_name or None,
-            tags=tag_list or None,
-            source_provider=ctx.get("agent_provider") or None,
-            source_session_id=ctx.get("session_identity") or None,
-            source_repository=workspace_root.name,
-        )
-        return json.dumps({"ok": True, "file": record}, ensure_ascii=False)
-    except PairDropStoreError as exc:
-        return json.dumps(
-            {"ok": False, "error": {"code": exc.code, "message": exc.message}},
-            ensure_ascii=False,
-        )
-    except Exception as exc:
-        return json.dumps(
-            {"ok": False, "error": {"code": "publish_failed", "message": str(exc)}},
-            ensure_ascii=False,
-        )
+        clamped_limit = max(1, min(int(limit or 25), 200))
+    except (TypeError, ValueError):
+        clamped_limit = 25
+    input_payload = {
+        "query": query,
+        "kind": kind,
+        "limit": clamped_limit,
+    }
+
+    def _offline_list() -> dict[str, Any]:
+        try:
+            from pairdrop_store import PairDropStore, PairDropStoreError
+            from runtime_paths import pairdrop_root
+        except Exception as exc:
+            return {"ok": False, "error": {"code": "pairdrop_unavailable", "message": str(exc)}}
+        store = None
+        try:
+            store = PairDropStore(pairdrop_root())
+            page = store.list_files_page(
+                limit=clamped_limit,
+                query=query or None,
+                kind_filter=kind or None,
+            )
+            files_out = [
+                {
+                    "id": item.get("id"),
+                    "kind": item.get("kind"),
+                    "display_name": item.get("display_name"),
+                    "content_type": item.get("content_type"),
+                    "byte_size": item.get("byte_size"),
+                    "sha256": item.get("sha256"),
+                    "tags": item.get("tags", []),
+                    "pinned": bool(item.get("pinned", False)),
+                    "has_ocr_text": bool(item.get("has_ocr_text", False)),
+                    "source_provider": item.get("source_provider"),
+                    "source_repository": item.get("source_repository"),
+                    "source_session_id": item.get("source_session_id"),
+                    "created_at": item.get("created_at"),
+                    "updated_at": item.get("updated_at"),
+                }
+                for item in page["files"]
+            ]
+            return {
+                "ok": True,
+                "files": files_out,
+                "count": len(files_out),
+                "has_more": bool(page.get("has_more")),
+            }
+        except PairDropStoreError as exc:
+            return {"ok": False, "error": {"code": exc.code, "message": str(exc)}}
+        except Exception as exc:
+            return {"ok": False, "error": {"code": "list_failed", "message": str(exc)}}
+        finally:
+            if store is not None:
+                store.close()
+
+    return _run_pairdrop_tool_with_fallback("list_pairdrop", input_payload, _offline_list)
+
+
+@mcp.tool()
+def read_from_pairdrop(file_id: str, export_to_workspace: bool = False) -> str:
+    """Read PairDrop file metadata, OCR text, inline text content (<=128 KiB), or export into .pairling/pairdrop/."""
+    workspace_root = _resolve_workspace_root() if export_to_workspace else None
+    input_payload: dict[str, Any] = {
+        "file_id": file_id,
+        "export_to_workspace": bool(export_to_workspace),
+    }
+    if workspace_root is not None:
+        input_payload["workspace_root"] = str(workspace_root)
+
+    def _offline_read() -> dict[str, Any]:
+        try:
+            from pairdrop_store import PairDropStore, PairDropStoreError
+            from runtime_paths import pairdrop_root
+        except Exception as exc:
+            return {"ok": False, "error": {"code": "pairdrop_unavailable", "message": str(exc)}}
+        store = None
+        try:
+            store = PairDropStore(pairdrop_root())
+            return store.read_for_mcp(
+                file_id,
+                export_to_workspace=bool(export_to_workspace),
+                workspace_root=workspace_root,
+            )
+        except PairDropStoreError as exc:
+            return {"ok": False, "error": {"code": exc.code, "message": str(exc)}}
+        except Exception as exc:
+            return {"ok": False, "error": {"code": "read_failed", "message": str(exc)}}
+        finally:
+            if store is not None:
+                store.close()
+
+    return _run_pairdrop_tool_with_fallback("read_from_pairdrop", input_payload, _offline_read)
 
 
 if __name__ == "__main__":

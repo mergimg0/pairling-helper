@@ -303,4 +303,123 @@ final class ScreenStreamingHelperTests: XCTestCase {
             XCTAssertEqual((err as? AutomationValidationError)?.code, .macLocked)
         }
     }
+
+    func testRetinaContentRectNeverCropsFullDisplayOrDownscaledSurface() {
+        // 1. 16" MacBook Pro Retina (2056x1329 pt, scaleFactor = 2.0, contentScale = 1.0, 4112x2658 px)
+        let nativeRetina = ScreenCaptureCoordinator.computeNormalizedContentRect(
+            contentRectPt: CGRect(x: 0, y: 0, width: 2056, height: 1329),
+            bufWidthPx: 4112,
+            bufHeightPx: 2658,
+            scaleFactor: 2.0,
+            contentScale: 1.0
+        )
+        XCTAssertEqual(nativeRetina.normRect, .full)
+        XCTAssertEqual(Double(nativeRetina.unscaledSizePt?.width ?? 0), 2056.0, accuracy: 0.5)
+        XCTAssertEqual(Double(nativeRetina.unscaledSizePt?.height ?? 0), 1329.0, accuracy: 0.5)
+
+        // 2. Downscaled 0.5x Retina surface (2056x1328 px, scaleFactor = 2.0, contentScale = 0.4996,
+        //    surface contentRect = 1027.2x664.0 pt) — must map to full buffer, never 0.25x0.25!
+        let halfScaledRetina = ScreenCaptureCoordinator.computeNormalizedContentRect(
+            contentRectPt: CGRect(x: 0.39, y: 0, width: 1027.22, height: 664.0),
+            bufWidthPx: 2056,
+            bufHeightPx: 1328,
+            scaleFactor: 2.0,
+            contentScale: 0.49962
+        )
+        XCTAssertEqual(halfScaledRetina.normRect, .full)
+        XCTAssertEqual(Double(halfScaledRetina.unscaledSizePt?.width ?? 0), 2056.0, accuracy: 1.0)
+        XCTAssertEqual(Double(halfScaledRetina.unscaledSizePt?.height ?? 0), 1329.0, accuracy: 1.0)
+
+        // 3. Pillarboxed 600x900 pt window inside 1600x1200 px surface (scaleFactor = 2.0, contentScale = 0.6667)
+        let pillarboxedWindow = ScreenCaptureCoordinator.computeNormalizedContentRect(
+            contentRectPt: CGRect(x: 200, y: 0, width: 400, height: 600),
+            bufWidthPx: 1600,
+            bufHeightPx: 1200,
+            scaleFactor: 2.0,
+            contentScale: 2.0 / 3.0
+        )
+        XCTAssertEqual(pillarboxedWindow.normRect.x, 0.25, accuracy: 0.002)
+        XCTAssertEqual(pillarboxedWindow.normRect.y, 0.0, accuracy: 0.002)
+        XCTAssertEqual(pillarboxedWindow.normRect.width, 0.50, accuracy: 0.002)
+        XCTAssertEqual(pillarboxedWindow.normRect.height, 1.0, accuracy: 0.002)
+
+        // 4. Virtual HiDPI display reporting scaleFactor = 1.0 on a 2x 3840x2160 buffer
+        let virtualHiDPI = ScreenCaptureCoordinator.computeNormalizedContentRect(
+            contentRectPt: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            bufWidthPx: 3840,
+            bufHeightPx: 2160,
+            scaleFactor: 1.0,
+            contentScale: 1.0
+        )
+        XCTAssertEqual(virtualHiDPI.normRect, .full)
+    }
+
+    func testTrackpadInputMapsAcrossEntirePrimaryAndSecondaryMacDisplays() {
+        let clock = TestClock()
+        let injector = InteractiveInputInjector(
+            occlusionChecker: StubOcclusionChecker(unobstructed: true),
+            postEventEnabled: false,
+            nowProvider: { clock.now }
+        )
+        injector.setControlAuthorized(true)
+
+        // Primary 2056x1329 display
+        injector.updateShareTarget(ShareTargetContext(
+            kind: .display(1),
+            geometry: CapturedFrameGeometry(
+                frameRevision: 1,
+                sourceOriginXPt: 0,
+                sourceOriginYPt: 0,
+                sourceWidthPt: 2056,
+                sourceHeightPt: 1329,
+                backingScale: 2.0,
+                contentRectNorm: .full,
+                ptsNanoseconds: 1_000
+            )
+        ))
+
+        let bottomRightMove = ScreenPointerInputEvent(
+            action: .move,
+            modifiers: [],
+            inputMode: .trackpadDelta,
+            frameRevision: 1,
+            normX: 1.0,
+            normY: 1.0,
+            deltaXPt: 4.0,
+            deltaYPt: 4.0,
+            timestampMs: 10
+        )
+        XCTAssertNil(injector.handlePointerInput(bottomRightMove))
+        XCTAssertEqual(Double(injector.currentVirtualCursorPoint.x), 2055.99, accuracy: 0.2)
+        XCTAssertEqual(Double(injector.currentVirtualCursorPoint.y), 1328.99, accuracy: 0.2)
+
+        // Secondary external display at negative origin (-2560, -120, 2560x1440)
+        injector.updateShareTarget(ShareTargetContext(
+            kind: .display(2),
+            geometry: CapturedFrameGeometry(
+                frameRevision: 2,
+                sourceOriginXPt: -2560,
+                sourceOriginYPt: -120,
+                sourceWidthPt: 2560,
+                sourceHeightPt: 1440,
+                backingScale: 2.0,
+                contentRectNorm: .full,
+                ptsNanoseconds: 2_000
+            )
+        ))
+        let midMove = ScreenPointerInputEvent(
+            action: .leftClick,
+            modifiers: [],
+            inputMode: .trackpadDelta,
+            frameRevision: 2,
+            normX: 0.25,
+            normY: 0.75,
+            deltaXPt: 0,
+            deltaYPt: 0,
+            timestampMs: 20
+        )
+        XCTAssertNil(injector.handlePointerInput(midMove))
+        XCTAssertEqual(Double(injector.currentVirtualCursorPoint.x), -1920.0, accuracy: 0.5)
+        XCTAssertEqual(Double(injector.currentVirtualCursorPoint.y), 960.0, accuracy: 0.5)
+    }
 }

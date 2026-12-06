@@ -5503,6 +5503,41 @@ PAIRING_STORE = (
 REAUTH_STORE = ReauthStore(DEVICE_REGISTRY) if ReauthStore and DEVICE_REGISTRY else None
 _PAIRDROP_STORE_SINGLETON = None
 _PAIRDROP_STORE_SINGLETON_LOCK = threading.Lock()
+
+
+def _get_pairdrop_store_singleton():
+    global _PAIRDROP_STORE_SINGLETON
+    if PairDropStore is None:
+        raise RuntimeError("PairDrop store unavailable")
+    if _PAIRDROP_STORE_SINGLETON is None:
+        with _PAIRDROP_STORE_SINGLETON_LOCK:
+            if _PAIRDROP_STORE_SINGLETON is None:
+                _PAIRDROP_STORE_SINGLETON = PairDropStore(pairdrop_root())
+    return _PAIRDROP_STORE_SINGLETON
+
+
+def _run_pairdrop_inbox_watch(
+    *,
+    stop_event: threading.Event | None = None,
+    poll_interval: float = 3.0,
+) -> None:
+    interval = max(0.1, float(poll_interval))
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return
+        try:
+            if PairDropStore is not None:
+                root = pairdrop_root()
+                if root.is_dir() and not root.is_symlink():
+                    store = _get_pairdrop_store_singleton()
+                    store.ingest_inbox_files()
+        except Exception:
+            pass
+        if stop_event is not None:
+            if stop_event.wait(timeout=interval):
+                return
+        else:
+            _time.sleep(interval)
 (
     RELAY_CLAIM_VERIFIER,
     RELAY_CLAIM_VERIFIER_ERROR,
@@ -34440,7 +34475,190 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return device_id
 
+    _LOCAL_PAIRDROP_MCP_TOOLS = frozenset({
+        "publish_to_pairdrop",
+        "list_pairdrop",
+        "read_from_pairdrop",
+    })
+
+    def _run_local_pairdrop_mcp_tool(self, tool_name: str, payload: dict) -> str:
+        store_fn = getattr(self, "_pairdrop_store", None)
+        store = store_fn() if callable(store_fn) else Handler._pairdrop_store(self)
+        input_obj = payload.get("input") if isinstance(payload.get("input"), dict) else {}
+        try:
+            if tool_name == "publish_to_pairdrop":
+                raw_path = str(input_obj.get("path") or "").strip()
+                if not raw_path:
+                    return json.dumps(
+                        {"ok": False, "error": {"code": "missing_input", "message": "missing input field 'path'"}},
+                        ensure_ascii=False,
+                    )
+                raw_ws = str(
+                    input_obj.get("workspace_root")
+                    or os.environ.get("PAIRLING_WORKSPACE_ROOT")
+                    or os.getcwd()
+                ).strip()
+                ws_root = Path(raw_ws).expanduser().resolve()
+                candidate = Path(raw_path).expanduser()
+                if not candidate.is_absolute():
+                    candidate = ws_root / candidate
+                display_name = str(input_obj.get("display_name") or "").strip() or None
+                raw_tags = input_obj.get("tags")
+                if isinstance(raw_tags, list):
+                    tag_list = [str(t).strip() for t in raw_tags if str(t).strip()]
+                else:
+                    tag_list = [t.strip() for t in str(raw_tags or "").split(",") if t.strip()]
+                provider = str(
+                    input_obj.get("source_provider")
+                    or payload.get("agent_provider")
+                    or ""
+                ).strip() or None
+                session_id = str(
+                    input_obj.get("source_session_id")
+                    or payload.get("session_identity")
+                    or ""
+                ).strip() or None
+                repo = str(input_obj.get("source_repository") or ws_root.name or "").strip() or None
+                record = store.publish_file(
+                    candidate,
+                    project_root=ws_root,
+                    display_name=display_name,
+                    tags=tag_list or None,
+                    source_provider=provider,
+                    source_session_id=session_id,
+                    source_repository=repo,
+                )
+                public_fn = getattr(self, "_public_pairdrop_file", None)
+                pub = (
+                    public_fn(record)
+                    if callable(public_fn)
+                    else Handler._public_pairdrop_file(self, record)
+                )
+                return json.dumps({"ok": True, "file": pub}, ensure_ascii=False)
+
+            if tool_name == "list_pairdrop":
+                query = str(input_obj.get("query") or "").strip()
+                kind = str(input_obj.get("kind") or "").strip()
+                raw_limit = input_obj.get("limit", 25)
+                try:
+                    clamped_limit = max(1, min(int(raw_limit), 200))
+                except (TypeError, ValueError):
+                    clamped_limit = 25
+                page = store.list_files_page(
+                    limit=clamped_limit,
+                    query=query or None,
+                    kind_filter=kind or None,
+                )
+                files_out = [
+                    {
+                        "id": item.get("id"),
+                        "kind": item.get("kind"),
+                        "display_name": item.get("display_name"),
+                        "content_type": item.get("content_type"),
+                        "byte_size": item.get("byte_size"),
+                        "sha256": item.get("sha256"),
+                        "tags": item.get("tags", []),
+                        "pinned": bool(item.get("pinned", False)),
+                        "has_ocr_text": bool(item.get("has_ocr_text", False)),
+                        "source_provider": item.get("source_provider"),
+                        "source_repository": item.get("source_repository"),
+                        "source_session_id": item.get("source_session_id"),
+                        "created_at": item.get("created_at"),
+                        "updated_at": item.get("updated_at"),
+                    }
+                    for item in page["files"]
+                ]
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "files": files_out,
+                        "count": len(files_out),
+                        "has_more": bool(page.get("has_more")),
+                    },
+                    ensure_ascii=False,
+                )
+
+            if tool_name == "read_from_pairdrop":
+                file_id = str(input_obj.get("file_id") or "").strip()
+                if not file_id:
+                    return json.dumps(
+                        {"ok": False, "error": {"code": "missing_input", "message": "missing input field 'file_id'"}},
+                        ensure_ascii=False,
+                    )
+                export_flag = bool(input_obj.get("export_to_workspace") is True)
+                ws_root = None
+                if export_flag:
+                    raw_ws = str(
+                        input_obj.get("workspace_root")
+                        or os.environ.get("PAIRLING_WORKSPACE_ROOT")
+                        or os.getcwd()
+                    ).strip()
+                    ws_root = Path(raw_ws)
+                result_obj = store.read_for_mcp(
+                    file_id,
+                    export_to_workspace=export_flag,
+                    workspace_root=ws_root,
+                )
+                return json.dumps(result_obj, ensure_ascii=False)
+
+            return json.dumps(
+                {"ok": False, "error": {"code": "invalid_tool", "message": f"Unknown tool: {tool_name}"}},
+                ensure_ascii=False,
+            )
+        except PairDropStoreError as exc:
+            return json.dumps(
+                {"ok": False, "error": {"code": exc.code, "message": str(exc)}},
+                ensure_ascii=False,
+            )
+        except Exception as exc:
+            return json.dumps(
+                {"ok": False, "error": {"code": "pairdrop_tool_failed", "message": str(exc)}},
+                ensure_ascii=False,
+            )
+
     def _handle_pairling_tools_run(self, q):
+        try:
+            payload = self._read_json_object()
+        except (json.JSONDecodeError, ValueError) as exc:
+            self._send_json({"ok": False, "error": {"code": "bad_request", "message": str(exc)}}, status=400)
+            return
+
+        requested_tool = str(payload.get("tool") or "").strip()
+        if requested_tool in Handler._LOCAL_PAIRDROP_MCP_TOOLS:
+            scopes = set(getattr(getattr(self, "pairling_auth", None), "scopes", []) or [])
+            if LOCAL_MCP_DISPATCH_SCOPE not in scopes:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "local_mcp_dispatch_required",
+                            "message": "PairDrop MCP tools may only be dispatched by a local MCP bridge.",
+                        },
+                    },
+                    status=403,
+                )
+                return
+            started = _time.time()
+            tool_result_json = Handler._run_local_pairdrop_mcp_tool(self, requested_tool, payload)
+            result = {
+                "ok": True,
+                "tool": requested_tool,
+                "provider": "mac_local",
+                "strategy": str(payload.get("strategy") or "auto"),
+                "result": tool_result_json,
+                "latency_ms": max(0, int((_time.time() - started) * 1000)),
+            }
+            if DEVICE_REGISTRY is not None and audit_detail_for_tool_run is not None:
+                DEVICE_REGISTRY.record_audit(
+                    "pairling_tools.run",
+                    device_id=getattr(self.pairling_auth, "device_id", None),
+                    outcome="ok",
+                    path="/pairling-tools/run",
+                    detail=audit_detail_for_tool_run(payload, result),
+                )
+            self._send_json(result, status=200)
+            return
+
         if run_pairling_tool is None:
             self._send_json({
                 "ok": False,
@@ -34449,11 +34667,6 @@ class Handler(BaseHTTPRequestHandler):
                     "message": "Pairling tools router is unavailable",
                 },
             }, status=503)
-            return
-        try:
-            payload = self._read_json_object()
-        except (json.JSONDecodeError, ValueError) as exc:
-            self._send_json({"ok": False, "error": {"code": "bad_request", "message": str(exc)}}, status=400)
             return
 
         payload, target_error = _pairling_tools_payload_for_auth(self.pairling_auth, payload)
@@ -58723,14 +58936,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----- /pairdrop/*: private Mac-backed Pairling Connect file vault -----
     def _pairdrop_store(self):
-        global _PAIRDROP_STORE_SINGLETON
-        if PairDropStore is None:
-            raise RuntimeError("PairDrop store unavailable")
-        if _PAIRDROP_STORE_SINGLETON is None:
-            with _PAIRDROP_STORE_SINGLETON_LOCK:
-                if _PAIRDROP_STORE_SINGLETON is None:
-                    _PAIRDROP_STORE_SINGLETON = PairDropStore(pairdrop_root())
-        return _PAIRDROP_STORE_SINGLETON
+        return _get_pairdrop_store_singleton()
 
     def _pairdrop_source(self) -> tuple[str, str]:
         auth = getattr(self, "pairling_auth", None)
@@ -59011,7 +59217,7 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def _public_pairdrop_file(self, item: dict) -> dict:
-        return {
+        out = {
             key: item.get(key)
             for key in (
                 "id",
@@ -59030,8 +59236,14 @@ class Handler(BaseHTTPRequestHandler):
                 "deleted_at",
                 "last_opened_at",
                 "tags",
+                "ocr_text",
             )
         }
+        out["pinned"] = bool(item.get("pinned", False))
+        out["has_ocr_text"] = bool(
+            item.get("has_ocr_text", bool(str(item.get("ocr_text") or "").strip()))
+        )
+        return out
 
     def _handle_pairdrop_create_folder(self):
         payload = self._read_pairdrop_json_object()
@@ -59063,12 +59275,26 @@ class Handler(BaseHTTPRequestHandler):
                 parent_id = raw_parent.strip()
             else:
                 raise PairDropStoreError("bad_parent_id")
-        updated = self._pairdrop_store().update_file_metadata(
+        extra_kwargs = {}
+        if "ocr_text" in payload:
+            raw_ocr = payload.get("ocr_text")
+            if raw_ocr is not None and not isinstance(raw_ocr, str):
+                raise PairDropStoreError("bad_ocr_text")
+            extra_kwargs["ocr_text"] = raw_ocr
+        if "pinned" in payload:
+            raw_pinned = payload.get("pinned")
+            if not isinstance(raw_pinned, bool):
+                raise PairDropStoreError("bad_pinned")
+            extra_kwargs["pinned"] = raw_pinned
+        store = self._pairdrop_store()
+        update_fn = getattr(store, "update_file", None) or store.update_file_metadata
+        updated = update_fn(
             file_id,
             display_name=str(display_name) if display_name is not None else None,
             tags=tags,
             parent_id=parent_id,
             clear_parent=clear_parent,
+            **extra_kwargs,
         )
         self._send_json({"ok": True, "file": self._public_pairdrop_file(updated)})
 
@@ -59135,6 +59361,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(content_type, str):
             raise PairDropStoreError("bad_content_type")
         create_idempotency_key = payload.get("create_idempotency_key")
+        deduplicate = bool(payload.get("deduplicate") is True)
         device_id, install_id = self._pairdrop_source()
         session = self._pairdrop_store().create_upload_session(
             filename=filename,
@@ -59145,6 +59372,7 @@ class Handler(BaseHTTPRequestHandler):
             source_install_id=install_id,
             source_route=self._pairdrop_source_route(),
             create_idempotency_key=create_idempotency_key,
+            deduplicate=deduplicate,
         )
         self._send_json({"ok": True, "upload": self._public_upload_session(session)}, status=201)
 
@@ -59230,14 +59458,91 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_pairdrop_list(self, q):
         if q.get("include_deleted", ["false"])[0].lower() == "true":
             raise PairDropStoreError("include_deleted_not_supported")
+
+        raw_thumbnails_for = ",".join(q.get("thumbnails_for", [])).strip()
+        if raw_thumbnails_for:
+            raw_size = (q.get("size", ["320"])[0] or "320").strip()
+            try:
+                max_px = max(64, min(int(raw_size), 640))
+            except ValueError:
+                max_px = 320
+            seen_ids: set[str] = set()
+            candidates: list[str] = []
+            for part in raw_thumbnails_for.split(","):
+                fid = part.strip()
+                if not fid or fid in seen_ids:
+                    continue
+                seen_ids.add(fid)
+                candidates.append(fid)
+                if len(candidates) >= 24:
+                    break
+            store = self._pairdrop_store()
+            thumbnails: dict[str, dict[str, str]] = {}
+            unavailable_ids: list[str] = []
+            for fid in candidates:
+                if not re.fullmatch(r"pd_[a-f0-9]{32}", fid):
+                    unavailable_ids.append(fid)
+                    continue
+                try:
+                    thumb = store.get_or_generate_thumbnail(fid, max_px=max_px)
+                    data_b64 = base64.b64encode(Path(thumb["path"]).read_bytes()).decode("ascii")
+                    thumbnails[fid] = {
+                        "content_type": str(thumb["content_type"]),
+                        "etag": str(thumb["etag"]),
+                        "data_base64": data_b64,
+                    }
+                except (PairDropStoreError, OSError):
+                    unavailable_ids.append(fid)
+            self._send_json({
+                "ok": True,
+                "size": max_px,
+                "thumbnails": thumbnails,
+                "unavailable_ids": unavailable_ids,
+            })
+            return
+
+        if "lookup_sha256" in q:
+            sha256 = str(q.get("lookup_sha256", [""])[0] or "").strip()
+            if not re.fullmatch(r"[a-f0-9]{64}", sha256):
+                raise PairDropStoreError("bad_sha256")
+            raw_byte_size = str(
+                q.get("byte_size", q.get("total_byte_count", [""]))[0] or ""
+            ).strip()
+            byte_size: int | None = None
+            if raw_byte_size:
+                if not re.fullmatch(r"\d+", raw_byte_size) or int(raw_byte_size) <= 0:
+                    raise PairDropStoreError("bad_byte_size")
+                byte_size = int(raw_byte_size)
+            exists = bool(
+                self._pairdrop_store().has_verified_blob(sha256, byte_size=byte_size)
+            )
+            self._send_json({
+                "ok": True,
+                "exists": exists,
+                "sha256": sha256,
+            })
+            return
+
         raw_limit = q.get("limit", ["100"])[0]
         if not re.fullmatch(r"\d+", raw_limit):
             raise PairDropStoreError("bad_limit")
         cursor = q.get("cursor", [None])[0]
-        page = self._pairdrop_store().list_files_page(
-            limit=int(raw_limit),
-            cursor=cursor,
-        )
+        search_query = str(q.get("q", [""])[0] or "").strip()
+        kind_filter = str(q.get("kind", [""])[0] or "").strip()
+        session_filter = str(q.get("session", [""])[0] or "").strip()
+        if search_query or kind_filter or session_filter:
+            page = self._pairdrop_store().list_files_page(
+                limit=int(raw_limit),
+                cursor=cursor,
+                query=search_query or None,
+                kind_filter=kind_filter or None,
+                session_id=session_filter or None,
+            )
+        else:
+            page = self._pairdrop_store().list_files_page(
+                limit=int(raw_limit),
+                cursor=cursor,
+            )
         files = [self._public_pairdrop_file(item) for item in page["files"]]
         self._send_json({
             "ok": True,
@@ -59449,7 +59754,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_pairdrop_batch_delete(self):
         payload = self._read_pairdrop_json_object()
-        file_ids = payload.get("file_ids")
+        file_ids = (
+            payload.get("file_ids")
+            if payload.get("file_ids") is not None
+            else payload.get("ids")
+        )
         result = self._pairdrop_store().delete_files_batch(file_ids)
         self._send_json(result)
 
@@ -59473,6 +59782,37 @@ class Handler(BaseHTTPRequestHandler):
         )
         self._send_json(self._public_attachment_handle(attachment))
 
+    _PAIRDROP_INLINE_FILE_EVENT_TYPES = frozenset({
+        "created",
+        "published",
+        "folder_created",
+        "uploaded",
+        "committed",
+        "updated",
+        "upload_session_committed",
+        "upload_session_recovered",
+    })
+
+    def _enrich_pairdrop_event(self, store, ev: dict) -> dict:
+        payload = dict(ev)
+        file_id = ev.get("file_id")
+        if (
+            ev.get("type") in Handler._PAIRDROP_INLINE_FILE_EVENT_TYPES
+            and file_id
+            and hasattr(store, "get_file")
+        ):
+            try:
+                raw_item = store.get_file(file_id)
+                public_fn = getattr(self, "_public_pairdrop_file", None)
+                payload["file"] = (
+                    public_fn(raw_item)
+                    if callable(public_fn)
+                    else Handler._public_pairdrop_file(self, raw_item)
+                )
+            except PairDropStoreError:
+                pass
+        return payload
+
     def _handle_pairdrop_events(self, q):
         try:
             since = int(q.get("since", ["0"])[0] or "0")
@@ -59485,14 +59825,14 @@ class Handler(BaseHTTPRequestHandler):
         store = self._pairdrop_store()
         if hasattr(store, "events_page"):
             page = store.events_page(seq=since, limit=limit)
-            events = page["events"]
+            raw_events = page["events"]
             latest_seq = int(page["latest_seq"])
             has_more = bool(page["has_more"])
         else:
-            events = store.events_since(since)
-            latest_seq = max((int(ev.get("seq", 0)) for ev in events), default=since)
+            raw_events = store.events_since(since)
+            latest_seq = max((int(ev.get("seq", 0)) for ev in raw_events), default=since)
             has_more = False
-        etag = f'"pd-events-{since}-{latest_seq}-{len(events)}"'
+        etag = f'"pd-events-{since}-{latest_seq}-{len(raw_events)}"'
         headers = getattr(self, "headers", None) or {}
         if_none_match = str(headers.get("If-None-Match") or "").strip()
         if if_none_match and if_none_match == etag:
@@ -59500,6 +59840,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("ETag", etag)
             self.end_headers()
             return
+        events = [Handler._enrich_pairdrop_event(self, store, ev) for ev in raw_events]
         self._send_json(
             {
                 "ok": True,
@@ -59540,13 +59881,7 @@ class Handler(BaseHTTPRequestHandler):
                         seq = int(ev.get("seq", 0))
                         if seq > cursor:
                             cursor = seq
-                        payload = dict(ev)
-                        file_id = ev.get("file_id")
-                        if ev.get("type") == "created" and file_id:
-                            try:
-                                payload["file"] = self._public_pairdrop_file(store.get_file(file_id))
-                            except PairDropStoreError:
-                                pass
+                        payload = Handler._enrich_pairdrop_event(self, store, ev)
                         frame = (
                             f"id: {seq}\n"
                             f"event: pairdrop_event\n"
@@ -60484,6 +60819,11 @@ if __name__ == "__main__":
     threading.Thread(
         target=_pairdrop_background_maintenance,
         name="pairling-pairdrop-maintenance",
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=_run_pairdrop_inbox_watch,
+        name="pairling-pairdrop-inbox-watch",
         daemon=True,
     ).start()
 

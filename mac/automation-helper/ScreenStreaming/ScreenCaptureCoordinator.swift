@@ -111,6 +111,8 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
     private var appliedCaptureHeightPx: Int = 0
     private var appliedCaptureFPS: Int = 0
     private var appliedCapture444: Bool = false
+    private var lastDeliveredBufferWidthPx: Int = 0
+    private var lastDeliveredBufferHeightPx: Int = 0
 
     private var adaptiveInputs: AdaptiveStreamInputs
     private var currentAdaptiveTarget: AdaptiveStreamTarget
@@ -274,8 +276,9 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
                 throw AutomationValidationError(code: .operationUnavailable)
             }
             let bounds = CGDisplayBounds(display.displayID)
-            let scale = Float(Self.backingScale(for: display.displayID))
             filter = SCContentFilter(display: display, excludingWindows: [])
+            let filterScale = Float(filter.pointPixelScale)
+            let scale = filterScale >= 1.0 ? filterScale : Float(Self.backingScale(for: display.displayID))
             initialGeometry = CapturedFrameGeometry(
                 frameRevision: 1,
                 sourceOriginXPt: Float(bounds.origin.x),
@@ -295,9 +298,10 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
                 throw AutomationValidationError(code: .operationUnavailable)
             }
             let frame = window.frame
-            let scale = Float(NSScreen.main?.backingScaleFactor ?? 2.0)
             let ownerPID = window.owningApplication?.processID ?? 0
             filter = SCContentFilter(desktopIndependentWindow: window)
+            let filterScale = Float(filter.pointPixelScale)
+            let scale = filterScale >= 1.0 ? filterScale : Float(NSScreen.main?.backingScaleFactor ?? 2.0)
             cachedWindowOriginPt = frame.origin
             initialGeometry = CapturedFrameGeometry(
                 frameRevision: 1,
@@ -522,6 +526,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
 
         let geometryResult = extractAndUpdateGeometry(info: info, pixelBuffer: pixelBuffer, ptsNanoseconds: ptsNs)
         if !geometryResult.geometryChanged,
+           !geometryResult.bufferSizeChanged,
            let dirtyRects = info[.dirtyRects] as? [NSDictionary],
            dirtyRects.isEmpty {
             return
@@ -548,13 +553,90 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
 
     // MARK: - Private Helpers
 
+    static func computeNormalizedContentRect(
+        contentRectPt: CGRect?,
+        bufWidthPx: Float,
+        bufHeightPx: Float,
+        scaleFactor: Float,
+        contentScale: Float?
+    ) -> (normRect: NormalizedRect, unscaledSizePt: CGSize?) {
+        let safeBufW = max(1.0, bufWidthPx)
+        let safeBufH = max(1.0, bufHeightPx)
+        guard let contentRect = contentRectPt,
+              contentRect.width > 0,
+              contentRect.height > 0 else {
+            return (.full, nil)
+        }
+
+        // SCStreamFrameInfo.contentRect is the size and location of content in points in
+        // surface coordinates, while SCStreamFrameInfo.scaleFactor is the display pixel-to-point
+        // ratio (e.g. 2.0 on Retina Macs). Converting surface points to surface pixels must
+        // multiply by scaleFactor rather than contentScale.
+        let pointToPixel = max(1.0, scaleFactor)
+        var pxX = Float(contentRect.origin.x) * pointToPixel
+        var pxY = Float(contentRect.origin.y) * pointToPixel
+        var pxW = Float(contentRect.width) * pointToPixel
+        var pxH = Float(contentRect.height) * pointToPixel
+        var appliedContentScaleFallback = false
+
+        if let cs = contentScale, cs > 0.01, cs < 0.99,
+           (pxW > safeBufW * 1.02 || pxH > safeBufH * 1.02) {
+            pxX *= cs
+            pxY *= cs
+            pxW *= cs
+            pxH *= cs
+            appliedContentScaleFallback = true
+        }
+
+        var xNorm = pxX / safeBufW
+        var yNorm = pxY / safeBufH
+        var wNorm = pxW / safeBufW
+        var hNorm = pxH / safeBufH
+
+        // With scalesToFit = true and preservesAspectRatio = true, active content always fills
+        // 100% of at least one buffer dimension. Normalize if a virtual HiDPI display reports
+        // scaleFactor = 1.0 on a 2x pixel buffer so frames never crop to the top-left quadrant.
+        let dominantFill = max(wNorm, hNorm)
+        if dominantFill > 0.05 && dominantFill < 0.96 {
+            let inv = 1.0 / dominantFill
+            xNorm *= inv
+            yNorm *= inv
+            wNorm *= inv
+            hNorm *= inv
+        }
+
+        let clampedX = max(0.0, min(0.99, xNorm))
+        let clampedY = max(0.0, min(0.99, yNorm))
+        let clampedW = max(0.01, min(1.0 - clampedX, wNorm))
+        let clampedH = max(0.01, min(1.0 - clampedY, hNorm))
+
+        let resolvedNorm: NormalizedRect
+        if clampedX <= 0.003 && clampedY <= 0.003 && clampedW >= 0.994 && clampedH >= 0.994 {
+            resolvedNorm = .full
+        } else {
+            resolvedNorm = NormalizedRect(
+                x: clampedX,
+                y: clampedY,
+                width: clampedW,
+                height: clampedH
+            )
+        }
+
+        let cs = max(0.05, contentScale ?? 1.0)
+        let unscaledW = appliedContentScaleFallback ? contentRect.width : (contentRect.width / CGFloat(cs))
+        let unscaledH = appliedContentScaleFallback ? contentRect.height : (contentRect.height / CGFloat(cs))
+        return (resolvedNorm, CGSize(width: unscaledW, height: unscaledH))
+    }
+
     private func extractAndUpdateGeometry(
         info: [SCStreamFrameInfo: Any],
         pixelBuffer: CVPixelBuffer,
         ptsNanoseconds: Int64
-    ) -> (geometry: CapturedFrameGeometry, geometryChanged: Bool) {
-        let bufW = Float(max(1, CVPixelBufferGetWidth(pixelBuffer)))
-        let bufH = Float(max(1, CVPixelBufferGetHeight(pixelBuffer)))
+    ) -> (geometry: CapturedFrameGeometry, geometryChanged: Bool, bufferSizeChanged: Bool) {
+        let rawBufW = max(1, CVPixelBufferGetWidth(pixelBuffer))
+        let rawBufH = max(1, CVPixelBufferGetHeight(pixelBuffer))
+        let bufW = Float(rawBufW)
+        let bufH = Float(rawBufH)
         let scaleFactor = (info[.scaleFactor] as? NSNumber)?.floatValue
         let contentScale = (info[.contentScale] as? NSNumber)?.floatValue
 
@@ -567,6 +649,10 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         }
 
         stateLock.lock()
+        let bufferSizeChanged = (rawBufW != lastDeliveredBufferWidthPx) || (rawBufH != lastDeliveredBufferHeightPx)
+        lastDeliveredBufferWidthPx = rawBufW
+        lastDeliveredBufferHeightPx = rawBufH
+
         guard var currentCtx = resolvedTargetContext else {
             stateLock.unlock()
             return (
@@ -580,7 +666,8 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
                     contentRectNorm: .full,
                     ptsNanoseconds: ptsNanoseconds
                 ),
-                false
+                false,
+                bufferSizeChanged
             )
         }
 
@@ -590,24 +677,18 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         var nextOriginY = g.sourceOriginYPt
         var nextWidthPt = g.sourceWidthPt
         var nextHeightPt = g.sourceHeightPt
-        var normRect = NormalizedRect.full
 
-        if let contentRect = parsedContentRectPt {
-            let effScale = contentScale ?? nextScale
-            let pxX = Float(contentRect.origin.x) * effScale
-            let pxY = Float(contentRect.origin.y) * effScale
-            let pxW = Float(contentRect.width) * effScale
-            let pxH = Float(contentRect.height) * effScale
-            normRect = NormalizedRect(
-                x: max(0, min(1, pxX / bufW)),
-                y: max(0, min(1, pxY / bufH)),
-                width: max(0.01, min(1, pxW / bufW)),
-                height: max(0.01, min(1, pxH / bufH))
-            )
-            if case .window = currentCtx.kind {
-                nextWidthPt = Float(contentRect.width)
-                nextHeightPt = Float(contentRect.height)
-            }
+        let computed = Self.computeNormalizedContentRect(
+            contentRectPt: parsedContentRectPt,
+            bufWidthPx: bufW,
+            bufHeightPx: bufH,
+            scaleFactor: nextScale,
+            contentScale: contentScale
+        )
+        let normRect = computed.normRect
+        if case .window = currentCtx.kind, let unscaled = computed.unscaledSizePt {
+            nextWidthPt = Float(unscaled.width)
+            nextHeightPt = Float(unscaled.height)
         }
 
         if case let .window(windowID, _) = currentCtx.kind {
@@ -658,7 +739,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
             callbacks.onGeometryUpdated(currentCtx)
             recomputeAndApplyAdaptiveTarget()
         }
-        return (g, changed)
+        return (g, changed, bufferSizeChanged)
     }
 
     @discardableResult
@@ -700,7 +781,11 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         // Only update SCStreamConfiguration when capture dimensions, FPS ceiling, or pixel format changed.
         if needsSCStreamUpdate, let stream {
             let newConfig = Self.makeStreamConfiguration(for: nextTarget)
-            stream.updateConfiguration(newConfig) { _ in }
+            stream.updateConfiguration(newConfig) { [weak self] err in
+                if err == nil {
+                    self?.encoder.requestKeyframe()
+                }
+            }
         }
     }
 
@@ -848,16 +933,19 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         config.width = target.widthPx
         config.height = target.heightPx
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, target.fps)))
-        config.pixelFormat = target.use444
-            ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
-            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        if target.use444 {
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+        } else {
+            config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+        }
         config.queueDepth = 5
         config.showsCursor = false
         config.capturesAudio = false
         config.scalesToFit = true
         config.preservesAspectRatio = true
+        config.ignoreShadowsSingleWindow = true
         config.colorSpaceName = CGColorSpace.itur_709
-        config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         return config
     }
 
@@ -873,6 +961,12 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
     }
 
     private static func backingScale(for displayID: CGDirectDisplayID) -> Double {
+        if let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0, mode.pixelWidth > 0 {
+            let ratio = Double(mode.pixelWidth) / Double(mode.width)
+            if ratio >= 1.0 {
+                return ratio
+            }
+        }
         for screen in NSScreen.screens {
             if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
                num.uint32Value == displayID {

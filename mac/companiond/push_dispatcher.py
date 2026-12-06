@@ -394,6 +394,7 @@ class LocalAPNSProvider:
             "aps": {
                 "alert": {"title": title, "body": body},
                 "sound": "default",
+                "mutable-content": 1,
                 "category": resolved_category,
                 "thread-id": _bounded_optional(thread_id, 120) or _thread_id(kind, route),
             },
@@ -404,6 +405,15 @@ class LocalAPNSProvider:
             payload["aps"]["interruption-level"] = level
         elif kind in TIME_SENSITIVE_KINDS:
             payload["aps"]["interruption-level"] = "time-sensitive"
+        explicit_collapse = (
+            _bounded_optional((pairling_extra or {}).get("collapse_id"), 64)
+            if isinstance(pairling_extra, dict) else None
+        )
+        default_collapse = None
+        if not explicit_collapse and isinstance(pairling_extra, dict):
+            sid = _bounded_optional(pairling_extra.get("session_id"), 40)
+            if sid:
+                default_collapse = _bounded_optional(f"{kind}:{sid}", 64)
         return self._send(
             token=token,
             payload=payload,
@@ -412,10 +422,7 @@ class LocalAPNSProvider:
             priority="10",
             event_id=event_id,
             config=config,
-            collapse_id=(
-                _bounded_optional((pairling_extra or {}).get("collapse_id"), 64)
-                if isinstance(pairling_extra, dict) else None
-            ),
+            collapse_id=explicit_collapse or default_collapse,
         )
 
     def send_live_activity(
@@ -425,8 +432,8 @@ class LocalAPNSProvider:
         event_id: str,
         event: str,
         content_state: dict[str, Any],
-        stale_seconds: int = 75,
-        dismissal_seconds: int = 300,
+        stale_seconds: int = 270,
+        dismissal_seconds: int = 75,
     ) -> dict[str, Any]:
         config = self._config()
         if not config["local_apns_configured"]:
@@ -446,7 +453,7 @@ class LocalAPNSProvider:
             aps["stale-date"] = now + max(30, int(stale_seconds))
             if content["state"] in {"attention", "failed"}:
                 aps["alert"] = {
-                    "title": "Pairling",
+                    "title": _live_activity_alert_title(content),
                     "body": _live_activity_alert_body(content),
                 }
         payload = {"aps": aps}
@@ -2913,8 +2920,8 @@ class PairlingPushDispatcher:
                     event_id=event_id,
                     event=activity_event,
                     content_state=content_state,
-                    stale_seconds=int(payload.get("stale_seconds") or 75),
-                    dismissal_seconds=int(payload.get("dismissal_seconds") or 300),
+                    stale_seconds=int(payload.get("stale_seconds") or 270),
+                    dismissal_seconds=int(payload.get("dismissal_seconds") or 75),
                 )
                 sent = bool(result.get("sent"))
                 outcome = str(result.get("outcome") or ("sent" if sent else "failed"))
@@ -2944,13 +2951,13 @@ class PairlingPushDispatcher:
                         "content_state": bounded_content_state,
                         "stale_seconds": _bounded_int(
                             payload.get("stale_seconds"),
-                            default=75,
+                            default=270,
                             minimum=30,
                             maximum=3600,
                         ),
                         "dismissal_seconds": _bounded_int(
                             payload.get("dismissal_seconds"),
-                            default=300,
+                            default=75,
                             minimum=0,
                             maximum=86400,
                         ),
@@ -4721,10 +4728,26 @@ def _refresh_outbox_attempt_freshness(row: dict[str, Any]) -> None:
         row["freshness_seconds_at_send"] = max(0.0, sent_at - observed_at)
 
 
+def _live_activity_alert_title(content: dict[str, Any]) -> str:
+    project = str(content.get("project") or "").strip()
+    if project:
+        if content.get("state") == "attention":
+            return f"{project[:48]} needs you"
+        if content.get("state") == "failed":
+            return f"{project[:48]} failed"
+    return "Pairling"
+
+
 def _live_activity_alert_body(content: dict[str, Any]) -> str:
     if content.get("state") == "attention":
+        action = str(content.get("requiredAction") or content.get("riskSummary") or "").strip()
+        if action:
+            return action[:140]
         return "Pairling needs your attention."
     if content.get("state") == "failed":
+        result = str(content.get("resultSummary") or "").strip()
+        if result:
+            return result[:140]
         return "Pairling activity failed."
     return "Pairling activity updated."
 

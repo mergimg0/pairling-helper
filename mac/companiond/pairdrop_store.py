@@ -14,6 +14,7 @@ import hashlib
 import errno
 import fcntl
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -49,6 +50,40 @@ _THUMBNAIL_QUICKLOOK_EXTENSIONS = frozenset({
     ".pdf", ".mov", ".mp4", ".m4v", ".avi", ".mkv", ".webm",
     ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
     ".pages", ".numbers", ".key", ".rtf", ".svg",
+})
+_PREWARM_VIDEO_PDF_EXTENSIONS = frozenset({
+    ".pdf", ".mov", ".mp4", ".m4v", ".avi", ".mkv", ".webm",
+})
+_OCR_UNSET: Any = object()
+_OCR_MAX_BYTES = 65_536
+_OCR_LIST_PREVIEW_CHARS = 4_096
+_INBOX_TEMP_SUFFIXES = (".part", ".download", ".crdownload", ".tmp", ".partial")
+_MCP_TEXT_MAX_BYTES = 128 * 1024
+_MCP_TEXT_CONTENT_TYPES = frozenset({
+    "application/json",
+    "application/ld+json",
+    "application/ndjson",
+    "application/x-ndjson",
+    "application/xml",
+    "application/xhtml+xml",
+    "application/yaml",
+    "application/x-yaml",
+    "application/toml",
+    "application/javascript",
+    "application/x-javascript",
+    "application/typescript",
+    "application/sql",
+    "application/x-sh",
+    "application/csv",
+    "application/x-patch",
+    "application/x-diff",
+})
+_MCP_TEXT_EXTENSIONS = frozenset({
+    ".txt", ".md", ".markdown", ".json", ".jsonl", ".ndjson",
+    ".diff", ".patch", ".yaml", ".yml", ".xml", ".csv", ".tsv", ".log",
+    ".py", ".swift", ".go", ".rs", ".js", ".ts", ".tsx", ".jsx",
+    ".sh", ".zsh", ".bash", ".toml", ".ini", ".cfg", ".conf",
+    ".sql", ".html", ".css", ".rtf",
 })
 
 
@@ -88,6 +123,7 @@ class PairDropStoreError(ValueError):
     def __init__(self, code: str, message: str | None = None):
         super().__init__(message or code)
         self.code = code
+        self.message = message or code
 
 
 GIB = 1024 * 1024 * 1024
@@ -176,7 +212,7 @@ def _safe_display_name(filename: str) -> str:
         for character in base
         if unicodedata.category(character) not in {"Cc", "Cf"}
     ).strip()
-    if not safe:
+    if not safe or safe in {".", ".."}:
         return "upload.bin"
     if len(safe) <= 120:
         return safe
@@ -184,6 +220,17 @@ def _safe_display_name(filename: str) -> str:
     if dot and 1 <= len(ext) <= 12:
         return stem[: 120 - len(ext) - 1] + "." + ext
     return safe[:120]
+
+
+def _truncate_utf8_bytes(value: str, max_bytes: int = _OCR_MAX_BYTES) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _escape_sql_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _validated_original_name(filename: Any) -> str:
@@ -295,6 +342,7 @@ class PairDropStore:
         free_space_provider: Callable[[Path], int] | None = None,
     ):
         self._schema_ready = False
+        self._closed = False
         self._local = threading.local()
         self._connections_lock = threading.Lock()
         self._open_connections: set[sqlite3.Connection] = set()
@@ -308,6 +356,13 @@ class PairDropStore:
         self._upload_hashers: dict[str, tuple[int, tuple[int, ...] | None, Any]] = {}
         self._verified_digest_lock = threading.Lock()
         self._verified_digests: dict[tuple[int, int, int, int, int], str] = {}
+        self._thumb_inflight_guard = threading.Lock()
+        self._thumb_inflight_locks: dict[tuple[str, int], list] = {}
+        self._thumb_warm_lock = threading.Lock()
+        self._thumb_warm_queue: list[str] = []
+        self._thumb_warm_worker_running = False
+        self._thumb_warm_thread: threading.Thread | None = None
+        self._inbox_ingest_lock = threading.Lock()
         self._event_condition = threading.Condition()
         self._event_generation = 0
         self._events_since_prune = 0
@@ -330,6 +385,7 @@ class PairDropStore:
         self.thumbnails_dir = self.root / "thumbnails"
         self.exports_dir = self.root / "exports"
         self.send_staging_dir = self.root / "send-staging"
+        self.inbox_dir = self.root / "Inbox"
         self.db_path = self.root / "index.sqlite"
         self._resolved_db_path = str(self.db_path.resolve(strict=False))
         self.audit_path = self.root / "audit.jsonl"
@@ -355,6 +411,7 @@ class PairDropStore:
             self.thumbnails_dir,
             self.exports_dir,
             self.send_staging_dir,
+            self.inbox_dir,
         ]
         for path in owned_directories:
             path.mkdir(parents=True, exist_ok=True)
@@ -369,6 +426,7 @@ class PairDropStore:
             os.chmod(self.root, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
             os.chmod(self.purge_dir, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
             os.chmod(self.send_staging_dir, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+            os.chmod(self.inbox_dir, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
         except OSError:
             pass
         with self._initialization_lock():
@@ -447,7 +505,7 @@ class PairDropStore:
 
     @contextmanager
     def _owned_child_directory_fd(self, name: str, error_code: str) -> Iterator[int]:
-        if name not in {"objects", "partials", "send-staging"}:
+        if name not in {"objects", "partials", "send-staging", "Inbox"}:
             raise PairDropStoreError(error_code)
         flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         root_fd = -1
@@ -792,6 +850,20 @@ class PairDropStore:
             raise
 
     def close(self) -> None:
+        self._closed = True
+        worker = None
+        with self._thumb_warm_lock:
+            self._thumb_warm_queue.clear()
+            worker = self._thumb_warm_thread
+        if (
+            worker is not None
+            and worker.is_alive()
+            and worker is not threading.current_thread()
+        ):
+            try:
+                worker.join(timeout=1.5)
+            except Exception:
+                pass
         self._local.conn = None
         self._local.conn_key = None
         self._local.in_use = False
@@ -1048,9 +1120,19 @@ class PairDropStore:
         file_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(files)").fetchall()
         }
-        for column in ("source_provider", "source_repository", "source_session_id"):
+        for column in ("source_provider", "source_repository", "source_session_id", "ocr_text"):
             if column not in file_columns:
                 conn.execute(f"ALTER TABLE files ADD COLUMN {column} TEXT")
+        if "pinned" not in file_columns:
+            conn.execute("ALTER TABLE files ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pairdrop_files_sha256_size "
+            "ON files(deleted_at, sha256, byte_size)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pairdrop_files_pinned "
+            "ON files(deleted_at, pinned, created_at DESC, id DESC)"
+        )
         conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_pairdrop_upload_create_idempotency
@@ -1691,6 +1773,7 @@ class PairDropStore:
                 raise
         self._notify_event_listeners()
         item = self.get_file(file_id)
+        self._maybe_warm_thumbnail_for_item(item)
         self._audit("file.created", {
             "file_id": file_id,
             "byte_size": len(data),
@@ -1698,6 +1781,196 @@ class PairDropStore:
             "sha256": digest,
         })
         return item
+
+    def _find_verified_blob_path(
+        self,
+        sha256: str,
+        *,
+        byte_size: int | None = None,
+    ) -> tuple[Path, int] | None:
+        digest = str(sha256 or "").strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise PairDropStoreError("bad_sha256")
+        if byte_size is not None and (type(byte_size) is not int or byte_size <= 0):
+            raise PairDropStoreError("bad_byte_size")
+        with self._connect() as conn:
+            self._ensure_schema(conn)
+            if byte_size is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM files
+                     WHERE deleted_at IS NULL
+                       AND kind = 'file'
+                       AND sha256 = ?
+                       AND byte_size = ?
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 8
+                    """,
+                    (digest, byte_size),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM files
+                     WHERE deleted_at IS NULL
+                       AND kind = 'file'
+                       AND sha256 = ?
+                       AND byte_size > 0
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 8
+                    """,
+                    (digest,),
+                ).fetchall()
+        for row in rows:
+            item = self._public_row(row)
+            expected_size = int(item.get("byte_size") or 0)
+            if expected_size <= 0 or (byte_size is not None and expected_size != byte_size):
+                continue
+            fd = -1
+            try:
+                fd = self._open_committed_object_fd(item)
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or before.st_size != expected_size:
+                    continue
+                self._verified_fd_matches_sha256(
+                    fd,
+                    before,
+                    digest,
+                    changed_error="object_changed",
+                )
+                return self.root / str(item.get("storage_relpath") or ""), expected_size
+            except (PairDropStoreError, OSError):
+                continue
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        return None
+
+    def has_verified_blob(
+        self,
+        sha256: str,
+        *,
+        byte_size: int | None = None,
+    ) -> bool:
+        return self._find_verified_blob_path(sha256, byte_size=byte_size) is not None
+
+    def _try_deduplicate_upload_session(
+        self,
+        upload_id: str,
+        *,
+        expected_sha256: str,
+        total_byte_count: int,
+    ) -> bool:
+        verified = self._find_verified_blob_path(
+            expected_sha256,
+            byte_size=total_byte_count,
+        )
+        if verified is None:
+            return False
+        blob_path, _ = verified
+        with self._upload_operation_lock(upload_id):
+            with self._connect() as conn:
+                self._ensure_schema(conn)
+                row = conn.execute(
+                    "SELECT state, verified_offset FROM upload_sessions WHERE upload_id = ?",
+                    (upload_id,),
+                ).fetchone()
+            if (
+                row is None
+                or str(row["state"] or "") not in {"created", "receiving", "failed_retryable"}
+                or int(row["verified_offset"] or 0) != 0
+            ):
+                return False
+            partial = self._partial_path(upload_id)
+            if partial.is_symlink():
+                raise PairDropStoreError("unsafe_partial_path")
+            try:
+                partial.unlink(missing_ok=True)
+                if _try_apfs_clonefile(blob_path, partial):
+                    os.chmod(partial, 0o600)
+                    with self._owned_child_directory_fd("partials", "unsafe_partial_path") as partials_fd:
+                        p_fd = os.open(
+                            partial.name,
+                            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                            dir_fd=partials_fd,
+                        )
+                        try:
+                            st = os.fstat(p_fd)
+                            if not stat.S_ISREG(st.st_mode) or st.st_size != total_byte_count:
+                                raise PairDropStoreError("byte_count_mismatch")
+                            os.fsync(p_fd)
+                        finally:
+                            os.close(p_fd)
+                        os.fsync(partials_fd)
+                else:
+                    src_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                    src_fd = os.open(blob_path, src_flags)
+                    try:
+                        src_before = os.fstat(src_fd)
+                        if not stat.S_ISREG(src_before.st_mode) or src_before.st_size != total_byte_count:
+                            raise PairDropStoreError("byte_count_mismatch")
+                        with self._owned_child_directory_fd("partials", "unsafe_partial_path") as partials_fd:
+                            dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                            dst_fd = os.open(partial.name, dst_flags, 0o600, dir_fd=partials_fd)
+                            hasher = hashlib.sha256()
+                            copied = 0
+                            try:
+                                while True:
+                                    chunk = os.read(src_fd, 4 * 1024 * 1024)
+                                    if not chunk:
+                                        break
+                                    hasher.update(chunk)
+                                    view = memoryview(chunk)
+                                    while view:
+                                        written = os.write(dst_fd, view)
+                                        if written <= 0:
+                                            raise OSError(errno.EIO, "short PairDrop dedup write")
+                                        view = view[written:]
+                                    copied += len(chunk)
+                                if copied != total_byte_count or hasher.hexdigest() != expected_sha256:
+                                    raise PairDropStoreError("sha256_mismatch")
+                                os.fsync(dst_fd)
+                            finally:
+                                os.close(dst_fd)
+                            os.fsync(partials_fd)
+                    finally:
+                        os.close(src_fd)
+
+                partial_identity = self._file_identity(partial)
+                with self._hashers_lock:
+                    if len(self._upload_hashers) >= 128 and upload_id not in self._upload_hashers:
+                        self._upload_hashers.pop(next(iter(self._upload_hashers)), None)
+                    self._upload_hashers[upload_id] = (
+                        total_byte_count,
+                        partial_identity,
+                        expected_sha256,
+                    )
+                now = _now_iso()
+                with self._connect() as conn:
+                    self._ensure_schema(conn)
+                    conn.execute("BEGIN IMMEDIATE")
+                    changed = conn.execute(
+                        """
+                        UPDATE upload_sessions
+                           SET verified_offset = ?, state = 'receiving', updated_at = ?, last_error = NULL
+                         WHERE upload_id = ?
+                           AND state IN ('created', 'receiving', 'failed_retryable')
+                           AND verified_offset = 0
+                        """,
+                        (total_byte_count, now, upload_id),
+                    ).rowcount
+                    conn.commit()
+                if changed != 1:
+                    self._drop_upload_hasher(upload_id)
+                    partial.unlink(missing_ok=True)
+                    return False
+                return True
+            except (PairDropStoreError, OSError) as exc:
+                self._drop_upload_hasher(upload_id)
+                partial.unlink(missing_ok=True)
+                if isinstance(exc, PairDropStoreError) and exc.code == "unsafe_partial_path":
+                    raise
+                return False
 
     def create_upload_session(
         self,
@@ -1711,6 +1984,7 @@ class PairDropStore:
         source_route: str = "pairling-connectd",
         create_idempotency_key: str | None = None,
         expires_in_seconds: int = 24 * 60 * 60,
+        deduplicate: bool = False,
     ) -> dict[str, Any]:
         if type(total_byte_count) is not int:
             raise PairDropStoreError("bad_total_byte_count")
@@ -1840,15 +2114,29 @@ class PairDropStore:
                     continue
                 raise
         if reused_upload_id is not None:
+            if deduplicate:
+                self._try_deduplicate_upload_session(
+                    reused_upload_id,
+                    expected_sha256=digest,
+                    total_byte_count=total,
+                )
             return self.get_upload_session(
                 reused_upload_id,
                 source_device_id=source_device_id,
                 source_install_id=source_install_id,
             )
+        deduplicated = False
+        if deduplicate:
+            deduplicated = self._try_deduplicate_upload_session(
+                upload_id,
+                expected_sha256=digest,
+                total_byte_count=total,
+            )
         self._audit("upload_session.created", {
             "upload_id": upload_id,
             "byte_size": total,
             "content_type": normalized_content_type,
+            "deduplicated": deduplicated,
         })
         return self.get_upload_session(upload_id)
 
@@ -2610,6 +2898,7 @@ class PairDropStore:
             conn.commit()
         self._notify_event_listeners()
         item = self.get_file(file_id)
+        self._maybe_warm_thumbnail_for_item(item)
         audit_event = (
             "upload_session.committed"
             if event_type == "upload_session_committed"
@@ -2689,32 +2978,103 @@ class PairDropStore:
         *,
         limit: int = DEFAULT_LIST_PAGE_SIZE,
         cursor: str | None = None,
+        query: str | None = None,
+        kind_filter: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         if type(limit) is not int or limit < 1 or limit > MAX_LIST_PAGE_SIZE:
             raise PairDropStoreError("bad_limit")
         cursor_values = _decode_file_cursor(cursor) if cursor is not None else None
+        clean_query = str(query or "").strip()[:512]
+        clean_kind = str(kind_filter or "").strip().lower()
+        if clean_kind == "all":
+            clean_kind = ""
+        clean_session = str(session_id or "").strip()[:256]
+
         parameters: list[Any]
-        if cursor_values is not None:
-            created_at, file_id = cursor_values
-            query = """
-                SELECT * FROM files
-                 WHERE deleted_at IS NULL
-                   AND (created_at < ? OR (created_at = ? AND id < ?))
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?
-            """
-            parameters = [created_at, created_at, file_id, limit + 1]
+        if not clean_query and not clean_kind and not clean_session:
+            if cursor_values is not None:
+                created_at, file_id = cursor_values
+                sql_query = """
+                    SELECT * FROM files
+                     WHERE deleted_at IS NULL
+                       AND (created_at < ? OR (created_at = ? AND id < ?))
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT ?
+                """
+                parameters = [created_at, created_at, file_id, limit + 1]
+            else:
+                sql_query = """
+                    SELECT * FROM files
+                     WHERE deleted_at IS NULL
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT ?
+                """
+                parameters = [limit + 1]
         else:
-            query = """
-                SELECT * FROM files
-                 WHERE deleted_at IS NULL
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?
-            """
-            parameters = [limit + 1]
+            clauses: list[str] = ["deleted_at IS NULL"]
+            parameters = []
+            if clean_session:
+                clauses.append("kind = 'file'")
+                if ":" in clean_session:
+                    prov, _, native = clean_session.partition(":")
+                    clauses.append(
+                        "(source_session_id = ? OR (source_provider = ? AND source_session_id = ?))"
+                    )
+                    parameters.extend([clean_session, prov, native])
+                else:
+                    clauses.append("source_session_id = ?")
+                    parameters.append(clean_session)
+            if clean_kind:
+                if clean_kind == "image":
+                    clauses.append("kind = 'file' AND content_type LIKE 'image/%'")
+                elif clean_kind == "audio":
+                    clauses.append("kind = 'file' AND content_type LIKE 'audio/%'")
+                elif clean_kind == "video":
+                    clauses.append("kind = 'file' AND content_type LIKE 'video/%'")
+                elif clean_kind == "doc":
+                    clauses.append(
+                        "kind != 'folder' "
+                        "AND content_type NOT LIKE 'image/%' "
+                        "AND content_type NOT LIKE 'audio/%' "
+                        "AND content_type NOT LIKE 'video/%'"
+                    )
+                elif clean_kind == "agent":
+                    clauses.append(
+                        "((source_session_id IS NOT NULL AND source_session_id != '') "
+                        "OR (source_provider IS NOT NULL AND source_provider != ''))"
+                    )
+                elif clean_kind == "pinned":
+                    clauses.append("pinned = 1")
+                elif clean_kind == "folder":
+                    clauses.append("kind = 'folder'")
+                else:
+                    raise PairDropStoreError("bad_kind_filter")
+            if clean_query:
+                like_pattern = f"%{_escape_sql_like(clean_query)}%"
+                clauses.append(
+                    "("
+                    "COALESCE(display_name, '') LIKE ? ESCAPE '\\' "
+                    "OR COALESCE(tags_json, '') LIKE ? ESCAPE '\\' "
+                    "OR COALESCE(source_provider, '') LIKE ? ESCAPE '\\' "
+                    "OR COALESCE(source_repository, '') LIKE ? ESCAPE '\\' "
+                    "OR COALESCE(ocr_text, '') LIKE ? ESCAPE '\\'"
+                    ")"
+                )
+                parameters.extend([like_pattern] * 5)
+            if cursor_values is not None:
+                created_at, file_id = cursor_values
+                clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+                parameters.extend([created_at, created_at, file_id])
+            parameters.append(limit + 1)
+            sql_query = (
+                f"SELECT * FROM files WHERE {' AND '.join(clauses)} "
+                "ORDER BY created_at DESC, id DESC LIMIT ?"
+            )
+
         with self._connect() as conn:
             self._ensure_schema(conn)
-            rows = conn.execute(query, parameters).fetchall()
+            rows = conn.execute(sql_query, parameters).fetchall()
         has_more = len(rows) > limit
         page_rows = rows[:limit]
         next_cursor = None
@@ -2738,7 +3098,7 @@ class PairDropStore:
             raise PairDropStoreError("not_found")
         if row["deleted_at"] and not include_deleted:
             raise PairDropStoreError("deleted")
-        return self._public_row(row)
+        return self._public_row(row, full_ocr=True)
 
     def create_folder(
         self,
@@ -2794,7 +3154,7 @@ class PairDropStore:
             conn.commit()
         self._notify_event_listeners()
         self._audit("folder.created", {"file_id": folder_id, "display_name": clean_name})
-        return self._public_row(row)
+        return self._public_row(row, full_ocr=True)
 
     @staticmethod
     def _normalize_tags(tags: Any) -> list[str]:
@@ -2825,6 +3185,8 @@ class PairDropStore:
         tags: list[str] | None = None,
         parent_id: str | None = None,
         clear_parent: bool = False,
+        ocr_text: Any = _OCR_UNSET,
+        pinned: bool | None = None,
     ) -> dict[str, Any]:
         if not self._valid_id(file_id):
             raise PairDropStoreError("bad_file_id")
@@ -2849,6 +3211,24 @@ class PairDropStore:
                 raise PairDropStoreError("invalid_parent_cycle")
             updates.append("parent_id = ?")
             params.append(parent_id)
+        if ocr_text is not _OCR_UNSET:
+            if ocr_text is None:
+                clean_ocr = None
+            elif isinstance(ocr_text, str):
+                if ocr_text == "":
+                    clean_ocr = None
+                else:
+                    truncated_ocr = _truncate_utf8_bytes(ocr_text, _OCR_MAX_BYTES)
+                    clean_ocr = truncated_ocr if truncated_ocr.strip() else None
+            else:
+                raise PairDropStoreError("bad_ocr_text", "ocr_text must be a string or null")
+            updates.append("ocr_text = ?")
+            params.append(clean_ocr)
+        if pinned is not None:
+            if not isinstance(pinned, bool):
+                raise PairDropStoreError("bad_pinned", "pinned must be a boolean")
+            updates.append("pinned = ?")
+            params.append(1 if pinned else 0)
         if not updates:
             return self.get_file(file_id)
         now = _now_iso()
@@ -2889,7 +3269,28 @@ class PairDropStore:
             conn.commit()
         self._notify_event_listeners()
         self._audit("file.updated", {"file_id": file_id})
-        return self._public_row(row)
+        return self._public_row(row, full_ocr=True)
+
+    def update_file(
+        self,
+        file_id: str,
+        *,
+        display_name: str | None = None,
+        tags: list[str] | None = None,
+        parent_id: str | None = None,
+        clear_parent: bool = False,
+        ocr_text: Any = _OCR_UNSET,
+        pinned: bool | None = None,
+    ) -> dict[str, Any]:
+        return self.update_file_metadata(
+            file_id,
+            display_name=display_name,
+            tags=tags,
+            parent_id=parent_id,
+            clear_parent=clear_parent,
+            ocr_text=ocr_text,
+            pinned=pinned,
+        )
 
     def publish_file(
         self,
@@ -2991,7 +3392,7 @@ class PairDropStore:
                 "source_repository": clean_repo,
             },
         )
-        return self._public_row(row)
+        return self._public_row(row, full_ocr=True)
 
     def delete_file(self, file_id: str) -> dict[str, Any]:
         if not self._valid_id(file_id):
@@ -3127,6 +3528,17 @@ class PairDropStore:
             "ok": True,
             "deleted": deleted_items,
             "errors": errors,
+            "deleted_ids": [entry["id"] for entry in deleted_items],
+            "missing_ids": [err["id"] for err in errors if err.get("code") == "not_found"],
+            "failed": [
+                {
+                    "id": err["id"],
+                    "code": err.get("code", "delete_failed"),
+                    "message": err.get("message") or err.get("code", "delete_failed"),
+                }
+                for err in errors
+                if err.get("code") != "not_found"
+            ],
         }
 
     def _unlink_thumbnails_for_file(self, file_id: str, sha256: str) -> None:
@@ -3147,8 +3559,77 @@ class PairDropStore:
             except OSError:
                 pass
 
+    def _maybe_warm_thumbnail_for_item(self, item: dict[str, Any]) -> None:
+        if self._closed or item.get("kind") != "file":
+            return
+        content_type = str(item.get("content_type") or "").split(";", 1)[0].strip().lower()
+        ext = Path(str(item.get("display_name") or "")).suffix.lower()
+        if (
+            content_type.startswith("image/")
+            or content_type.startswith("video/")
+            or content_type == "application/pdf"
+            or ext in _THUMBNAIL_IMAGE_EXTENSIONS
+            or ext in _PREWARM_VIDEO_PDF_EXTENSIONS
+        ):
+            self._warm_thumbnail_async(str(item.get("id") or ""))
+
+    def _warm_thumbnail_async(self, file_id: str) -> bool:
+        if self._closed or not self._valid_id(file_id):
+            return False
+        if (
+            os.environ.get("PAIRLING_PAIRDROP_DISABLE_THUMB_WARMUP", "")
+            .strip()
+            .lower()
+            in {"1", "true", "yes"}
+        ):
+            return False
+        thread_to_start: threading.Thread | None = None
+        with self._thumb_warm_lock:
+            if self._closed:
+                return False
+            if file_id not in self._thumb_warm_queue and len(self._thumb_warm_queue) < 32:
+                self._thumb_warm_queue.append(file_id)
+            if not self._thumb_warm_worker_running:
+                self._thumb_warm_worker_running = True
+                thread_to_start = threading.Thread(
+                    target=self._drain_thumb_warm_queue,
+                    name="pairdrop-thumb-warm",
+                    daemon=True,
+                )
+                self._thumb_warm_thread = thread_to_start
+        if thread_to_start is not None:
+            thread_to_start.start()
+        return True
+
+    def _drain_thumb_warm_queue(self) -> None:
+        try:
+            while True:
+                with self._thumb_warm_lock:
+                    if self._closed or not self._thumb_warm_queue:
+                        self._thumb_warm_worker_running = False
+                        self._thumb_warm_thread = None
+                        return
+                    fid = self._thumb_warm_queue.pop(0)
+                if self._closed or not self.thumbnails_dir.is_dir() or not self.db_path.is_file():
+                    continue
+                try:
+                    self.get_or_generate_thumbnail(fid, max_px=320)
+                except (PairDropStoreError, OSError, sqlite3.Error, RuntimeError, ValueError):
+                    pass
+        except Exception:
+            with self._thumb_warm_lock:
+                self._thumb_warm_worker_running = False
+                self._thumb_warm_thread = None
+        finally:
+            try:
+                self.close_thread_connection()
+            except Exception:
+                pass
+
     def get_or_generate_thumbnail(self, file_id: str, *, max_px: int = 320) -> dict[str, Any]:
         """Generate and cache a JPEG thumbnail under thumbnails/ for images and QuickLook-supported files."""
+        if self._closed or not self.thumbnails_dir.is_dir():
+            raise PairDropStoreError("thumbnail_unavailable")
         clamped_px = max(64, min(int(max_px or 320), 640))
         item = self.get_file(file_id)
         if item.get("kind") != "file":
@@ -3169,7 +3650,10 @@ class PairDropStore:
             raise PairDropStoreError("thumbnail_unavailable")
 
         shard_dir = self.thumbnails_dir / digest[:2]
-        shard_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            shard_dir.mkdir(parents=False, exist_ok=True)
+        except OSError as exc:
+            raise PairDropStoreError("thumbnail_unavailable") from exc
         cache_path = shard_dir / f"{file_id}_{clamped_px}.jpg"
         etag = f'"thumb-{digest}-{clamped_px}"'
         try:
@@ -3185,14 +3669,7 @@ class PairDropStore:
             pass
 
         thumb_key = (file_id, clamped_px)
-        inflight_guard = getattr(self, "_thumb_inflight_guard", None)
-        if inflight_guard is None:
-            with self._db_lock:
-                inflight_guard = getattr(self, "_thumb_inflight_guard", None)
-                if inflight_guard is None:
-                    inflight_guard = threading.Lock()
-                    self._thumb_inflight_guard = inflight_guard
-                    self._thumb_inflight_locks: dict[tuple[str, int], list] = {}
+        inflight_guard = self._thumb_inflight_guard
         with inflight_guard:
             inflight_entry = self._thumb_inflight_locks.get(thumb_key)
             if inflight_entry is None:
@@ -3316,9 +3793,11 @@ class PairDropStore:
         source_install_id: str = "local-mac",
         source_route: str = "pairling-mac-cli",
         create_idempotency_key: str | None = None,
+        tags: list[str] | None = None,
     ) -> dict[str, Any]:
         """Single-pass local Mac ingest (uses APFS clonefile when possible; 1 read, 1 hash, 1 txn)."""
         src_path = Path(source_path).expanduser()
+        normalized_tags = self._normalize_tags(tags) if tags is not None else []
         flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
             src_fd = os.open(src_path, flags)
@@ -3447,7 +3926,7 @@ class PairDropStore:
                                 source_route,
                                 now,
                                 now,
-                                _json_list([]),
+                                json.dumps(normalized_tags, ensure_ascii=False),
                             ),
                         )
                         if idem_key:
@@ -3492,6 +3971,7 @@ class PairDropStore:
                 self._record_verified_object_path(self.root / relpath, digest)
                 self._notify_event_listeners()
                 item = self.get_file(file_id)
+                self._maybe_warm_thumbnail_for_item(item)
                 self._audit("file.created", {
                     "file_id": file_id,
                     "byte_size": total,
@@ -3505,6 +3985,276 @@ class PairDropStore:
                 raise
         finally:
             os.close(src_fd)
+
+    def ingest_inbox_files(
+        self,
+        *,
+        min_stable_age_seconds: float = 1.0,
+    ) -> list[dict[str, Any]]:
+        """Non-recursively ingest stable regular files from ~/PairDrop/Inbox and unlink after commit."""
+        min_age = max(0.0, float(min_stable_age_seconds))
+        imported_items: list[dict[str, Any]] = []
+        with self._inbox_ingest_lock:
+            if not self.inbox_dir.exists():
+                return []
+            try:
+                inbox_stat = self.inbox_dir.lstat()
+            except OSError as exc:
+                raise PairDropStoreError("unsafe_owned_directory") from exc
+            if stat.S_ISLNK(inbox_stat.st_mode) or not stat.S_ISDIR(inbox_stat.st_mode):
+                raise PairDropStoreError("unsafe_owned_directory")
+
+            with self._owned_child_directory_fd("Inbox", "unsafe_owned_directory") as inbox_fd:
+                names = sorted(os.listdir(inbox_fd))
+                for name in names:
+                    if not name or name.startswith("."):
+                        continue
+                    if name.lower().endswith(_INBOX_TEMP_SUFFIXES):
+                        continue
+                    try:
+                        st_before = os.stat(name, dir_fd=inbox_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISLNK(st_before.st_mode) or stat.S_ISDIR(st_before.st_mode):
+                        continue
+                    if not stat.S_ISREG(st_before.st_mode) or st_before.st_size <= 0:
+                        continue
+                    if min_age > 0.0 and (time.time() - st_before.st_mtime) < min_age:
+                        continue
+                    entry_path = self.inbox_dir / name
+                    guessed_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+                    try:
+                        result = self.import_local_file(
+                            entry_path,
+                            filename=name,
+                            content_type=guessed_type,
+                            source_device_id="pairling-mac-inbox",
+                            source_install_id="local-mac",
+                            source_route="finder-inbox",
+                            tags=["inbox"],
+                        )
+                    except (PairDropStoreError, OSError):
+                        continue
+                    try:
+                        st_after = os.stat(name, dir_fd=inbox_fd, follow_symlinks=False)
+                        if (
+                            stat.S_ISREG(st_after.st_mode)
+                            and not stat.S_ISLNK(st_after.st_mode)
+                            and st_after.st_dev == st_before.st_dev
+                            and st_after.st_ino == st_before.st_ino
+                            and st_after.st_size == st_before.st_size
+                            and st_after.st_mtime_ns == st_before.st_mtime_ns
+                        ):
+                            os.unlink(name, dir_fd=inbox_fd)
+                    except FileNotFoundError:
+                        pass
+                    imported_items.append(result["file"])
+        return imported_items
+
+    @staticmethod
+    def _is_mcp_text_like(content_type: str, display_name: str) -> bool:
+        ct = str(content_type or "").split(";", 1)[0].strip().lower()
+        if ct.startswith("text/") or ct in _MCP_TEXT_CONTENT_TYPES:
+            return True
+        if ct.endswith("+json") or ct.endswith("+xml") or ct.endswith("+yaml"):
+            return True
+        ext = Path(str(display_name or "")).suffix.lower()
+        return ext in _MCP_TEXT_EXTENSIONS
+
+    @staticmethod
+    def _public_mcp_item(item: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: item.get(key)
+            for key in (
+                "id",
+                "parent_id",
+                "kind",
+                "display_name",
+                "content_type",
+                "byte_size",
+                "sha256",
+                "tags",
+                "pinned",
+                "has_ocr_text",
+                "ocr_text",
+                "source_route",
+                "source_provider",
+                "source_repository",
+                "source_session_id",
+                "created_at",
+                "updated_at",
+                "last_opened_at",
+            )
+        }
+
+    def read_for_mcp(
+        self,
+        file_id: str,
+        *,
+        export_to_workspace: bool = False,
+        workspace_root: Path | None = None,
+    ) -> dict[str, Any]:
+        item = self.get_file(file_id)
+        public_item = self._public_mcp_item(item)
+        text_content: str | None = None
+        exported_path: str | None = None
+
+        if item.get("kind") != "file":
+            if export_to_workspace:
+                raise PairDropStoreError("not_a_file", "Only regular files can be exported to workspace.")
+            response: dict[str, Any] = {"ok": True, "file": public_item}
+            if public_item.get("ocr_text") is not None:
+                response["ocr_text"] = public_item["ocr_text"]
+            return response
+
+        descriptor = self.verified_read_descriptor(file_id)
+        blob_path = Path(descriptor["path"])
+        byte_size = int(item.get("byte_size") or 0)
+        expected_sha256 = str(item.get("sha256") or "")
+        display_name = str(item.get("display_name") or "")
+        content_type = str(item.get("content_type") or "")
+
+        if 0 <= byte_size <= _MCP_TEXT_MAX_BYTES and self._is_mcp_text_like(content_type, display_name):
+            with self.open_download(file_id, record_download=False) as dl:
+                raw_bytes = dl["handle"].read(_MCP_TEXT_MAX_BYTES + 1)
+            if len(raw_bytes) <= _MCP_TEXT_MAX_BYTES:
+                text_content = raw_bytes.decode("utf-8", errors="replace")
+
+        if export_to_workspace:
+            if workspace_root is None:
+                raise PairDropStoreError("unsafe_export_path", "Workspace root is required for export.")
+            ws_candidate = Path(workspace_root).expanduser()
+            try:
+                ws_stat = ws_candidate.lstat()
+            except OSError as exc:
+                raise PairDropStoreError("unsafe_export_path", f"Workspace root unavailable: {exc}") from exc
+            if stat.S_ISLNK(ws_stat.st_mode) or not stat.S_ISDIR(ws_stat.st_mode):
+                raise PairDropStoreError("unsafe_export_path", "Workspace root must be a real directory.")
+            ws_resolved = ws_candidate.resolve(strict=True)
+
+            dot_pairling = ws_candidate / ".pairling"
+            if dot_pairling.exists() or dot_pairling.is_symlink():
+                dp_stat = dot_pairling.lstat()
+                if stat.S_ISLNK(dp_stat.st_mode) or not stat.S_ISDIR(dp_stat.st_mode):
+                    raise PairDropStoreError("unsafe_export_path", "Refusing symlinked .pairling directory.")
+            else:
+                dot_pairling.mkdir(mode=0o700, exist_ok=True)
+                dp_stat = dot_pairling.lstat()
+                if stat.S_ISLNK(dp_stat.st_mode) or not stat.S_ISDIR(dp_stat.st_mode):
+                    raise PairDropStoreError("unsafe_export_path", "Refusing unsafe .pairling directory.")
+
+            export_dir = dot_pairling / "pairdrop"
+            if export_dir.exists() or export_dir.is_symlink():
+                ed_stat = export_dir.lstat()
+                if stat.S_ISLNK(ed_stat.st_mode) or not stat.S_ISDIR(ed_stat.st_mode):
+                    raise PairDropStoreError("unsafe_export_path", "Refusing symlinked .pairling/pairdrop directory.")
+            else:
+                export_dir.mkdir(mode=0o700, exist_ok=True)
+                ed_stat = export_dir.lstat()
+                if stat.S_ISLNK(ed_stat.st_mode) or not stat.S_ISDIR(ed_stat.st_mode):
+                    raise PairDropStoreError("unsafe_export_path", "Refusing unsafe .pairling/pairdrop directory.")
+
+            if export_dir.resolve(strict=True) != (ws_resolved / ".pairling" / "pairdrop"):
+                raise PairDropStoreError("unsafe_export_path", "Export directory escaped workspace boundary.")
+
+            safe_name = _safe_display_name(display_name)
+            if (
+                not safe_name
+                or safe_name in {".", ".."}
+                or "/" in safe_name
+                or "\\" in safe_name
+                or "\x00" in safe_name
+            ):
+                safe_name = f"{file_id}.bin"
+
+            dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            export_dir_fd = os.open(export_dir, dir_flags)
+            tmp_name = f".pairdrop-export-{os.getpid()}-{secrets.token_hex(8)}.tmp"
+            tmp_path = export_dir / tmp_name
+            try:
+                try:
+                    existing_st = os.stat(safe_name, dir_fd=export_dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    existing_st = None
+                if existing_st is not None and (
+                    stat.S_ISLNK(existing_st.st_mode) or not stat.S_ISREG(existing_st.st_mode)
+                ):
+                    raise PairDropStoreError("unsafe_export_path", "Refusing to overwrite non-regular destination.")
+
+                if _try_apfs_clonefile(blob_path, tmp_path):
+                    os.chmod(tmp_path, 0o600)
+                    verify_fd = os.open(
+                        tmp_name,
+                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=export_dir_fd,
+                    )
+                    try:
+                        hasher = hashlib.sha256()
+                        copied = 0
+                        while True:
+                            chunk = os.read(verify_fd, 4 * 1024 * 1024)
+                            if not chunk:
+                                break
+                            hasher.update(chunk)
+                            copied += len(chunk)
+                        if copied != byte_size or hasher.hexdigest() != expected_sha256:
+                            raise PairDropStoreError("sha256_mismatch", "Export verification failed.")
+                        os.fsync(verify_fd)
+                    finally:
+                        os.close(verify_fd)
+                else:
+                    with self.open_download(file_id, record_download=False) as dl:
+                        in_handle = dl["handle"]
+                        out_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                        out_fd = os.open(tmp_name, out_flags, 0o600, dir_fd=export_dir_fd)
+                        try:
+                            hasher = hashlib.sha256()
+                            copied = 0
+                            while True:
+                                chunk = in_handle.read(4 * 1024 * 1024)
+                                if not chunk:
+                                    break
+                                hasher.update(chunk)
+                                view = memoryview(chunk)
+                                while view:
+                                    written = os.write(out_fd, view)
+                                    if written <= 0:
+                                        raise OSError(errno.EIO, "short workspace export write")
+                                    view = view[written:]
+                                copied += len(chunk)
+                            if copied != byte_size or hasher.hexdigest() != expected_sha256:
+                                raise PairDropStoreError("sha256_mismatch", "Export verification failed.")
+                            os.fsync(out_fd)
+                        finally:
+                            os.close(out_fd)
+
+                try:
+                    post_st = os.stat(safe_name, dir_fd=export_dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    post_st = None
+                if post_st is not None and (
+                    stat.S_ISLNK(post_st.st_mode) or not stat.S_ISREG(post_st.st_mode)
+                ):
+                    raise PairDropStoreError("unsafe_export_path", "Refusing to overwrite non-regular destination.")
+
+                os.replace(tmp_name, safe_name, src_dir_fd=export_dir_fd, dst_dir_fd=export_dir_fd)
+                os.fsync(export_dir_fd)
+                exported_path = str((export_dir / safe_name).resolve(strict=True))
+            finally:
+                try:
+                    os.unlink(tmp_name, dir_fd=export_dir_fd)
+                except FileNotFoundError:
+                    pass
+                os.close(export_dir_fd)
+
+        response = {"ok": True, "file": public_item}
+        if public_item.get("ocr_text") is not None:
+            response["ocr_text"] = public_item["ocr_text"]
+        if text_content is not None:
+            response["text_content"] = text_content
+        if exported_path is not None:
+            response["exported_path"] = exported_path
+        return response
 
     def purge_deleted_file(self, file_id: str, *, expected_display_name: str) -> dict[str, Any]:
         """Physically remove one known deleted fixture.
@@ -4998,8 +5748,20 @@ class PairDropStore:
                 )
             conn.commit()
 
-    def _public_row(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _public_row(self, row: sqlite3.Row, *, full_ocr: bool = False) -> dict[str, Any]:
         keys = set(row.keys())
+        raw_pinned = row["pinned"] if "pinned" in keys else 0
+        raw_ocr = row["ocr_text"] if "ocr_text" in keys else None
+        has_ocr = bool(str(raw_ocr or "").strip())
+        if raw_ocr:
+            ocr_str = str(raw_ocr)
+            ocr_value: str | None = (
+                _truncate_utf8_bytes(ocr_str, _OCR_MAX_BYTES)
+                if full_ocr
+                else ocr_str[:_OCR_LIST_PREVIEW_CHARS]
+            )
+        else:
+            ocr_value = None
         return {
             "id": row["id"],
             "parent_id": row["parent_id"],
@@ -5021,6 +5783,9 @@ class PairDropStore:
             "session_hint": row["session_hint"],
             "storage_relpath": row["storage_relpath"],
             "tags": json.loads(row["tags_json"] or "[]"),
+            "pinned": bool(int(raw_pinned or 0)),
+            "has_ocr_text": has_ocr,
+            "ocr_text": ocr_value,
         }
 
     def _public_upload_row(self, row: sqlite3.Row) -> dict[str, Any]:

@@ -40,6 +40,8 @@ def fleet_activity_payload(summary: fleet_tier.FleetSummary, now: float) -> dict
             "headline": summary.headline,
             "updatedAtEpoch": now,
             "eventId": "fleet_" + uuid.uuid4().hex,
+            "topSessionProject": getattr(summary, "top_session_project", None),
+            "topSessionLine": getattr(summary, "top_session_line", None),
         },
         "stale_seconds": int(fleet_tier.STALE_AFTER_SECONDS),
         # The fleet activity ends (not just fades) once nothing is worth a
