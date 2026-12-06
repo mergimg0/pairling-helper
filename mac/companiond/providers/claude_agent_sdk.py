@@ -1906,14 +1906,26 @@ def _normalize_question_rows(
     expected = expected_questions if isinstance(expected_questions, (list, tuple)) else None
     normalized: list[dict[str, Any]] = []
     seen_indexes: set[int] = set()
+    required_keys = {"index", "topic", "question", "options", "answer"}
+    optional_answer_keys = {"required", "multiple", "custom", "selections"}
     for item in value:
-        if not isinstance(item, Mapping) or set(item) != {
-            "index",
-            "topic",
-            "question",
-            "options",
-            "answer",
-        }:
+        if not isinstance(item, Mapping):
+            raise error_type("Claude question row shape is invalid")
+        item_keys = set(item)
+        if answer_required:
+            if not required_keys.issubset(item_keys) or (
+                item_keys - required_keys - optional_answer_keys
+            ):
+                raise error_type("Claude question row shape is invalid")
+            if (
+                ("required" in item and item["required"] not in (None, True))
+                or ("required" in item and item["required"] is not None and type(item["required"]) is not bool)
+                or ("multiple" in item and item["multiple"] is not None and item["multiple"] is not False)
+                or ("custom" in item and item["custom"] is not None and item["custom"] is not False)
+                or ("selections" in item and item["selections"] != [])
+            ):
+                raise error_type("Claude question row shape is invalid")
+        elif item_keys != required_keys:
             raise error_type("Claude question row shape is invalid")
         index = item.get("index")
         topic = item.get("topic")

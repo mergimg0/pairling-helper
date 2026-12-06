@@ -139,10 +139,46 @@ class ProviderControlService:
                 )
             except ControlContractError:
                 provider_snapshot = None
+            session_truth = target["session_truth"]
+            manager = target.get("manager")
+            if (
+                manager is not None
+                and isinstance(session_truth, Mapping)
+                and target.get("session_id")
+            ):
+                live_gen = getattr(driver, "capability_generation", None)
+                if callable(live_gen):
+                    live_gen = live_gen()
+                truth_gen = session_truth.get("capability_generation")
+                if (
+                    live_gen is not None
+                    and not isinstance(live_gen, bool)
+                    and live_gen != truth_gen
+                    and callable(getattr(manager, "poll", None))
+                ):
+                    manager.poll(target["session_id"])
+                    store = getattr(manager, "store", None)
+                    refreshed = (
+                        store.session_truth(target["session_id"])
+                        if store is not None and callable(getattr(store, "session_truth", None))
+                        else None
+                    )
+                    if isinstance(refreshed, Mapping):
+                        lifecycle = str(refreshed.get("lifecycle") or "")
+                        available = bool(refreshed.get("driver_available"))
+                        normalized_truth = dict(refreshed)
+                        normalized_truth["is_live"] = bool(
+                            available
+                            and lifecycle in {"launching", "running", "waiting", "blocked", "closing"}
+                        )
+                        normalized_truth["controllable"] = bool(
+                            available and lifecycle in {"launching", "running", "waiting"}
+                        )
+                        session_truth = normalized_truth
             snapshot = validated_driver_snapshot(
                 driver,
                 session_id=target["session_id"],
-                session_truth=target["session_truth"],
+                session_truth=session_truth,
                 now=validation_now,
                 catalog=self._catalog,
             )

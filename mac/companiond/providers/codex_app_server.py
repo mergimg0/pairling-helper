@@ -357,6 +357,74 @@ def _redact_secrets(value: Any, *, key: str = "") -> Any:
     return _bounded_text(value)
 
 
+def _bound_public_config_key(key: str, *, max_length: int = 128) -> str:
+    if len(key) <= max_length:
+        return key
+    digest = hashlib.sha256(key.encode("utf-8", errors="replace")).hexdigest()[:16]
+    prefix_len = max_length - 1 - len(digest)
+    return f"{key[:prefix_len]}~{digest}"
+
+
+def _bound_public_config_json(
+    value: Any,
+    *,
+    depth: int = 0,
+    max_depth: int = 8,
+    max_items: int = 1024,
+    max_key_length: int = 128,
+    max_string_length: int = 64 * 1024,
+) -> Any:
+    if depth > max_depth:
+        return "[truncated]"
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if (value == value and value not in (float("inf"), float("-inf"))) else None
+    if isinstance(value, str):
+        if len(value) <= max_string_length:
+            return value
+        return value[: max_string_length - 12] + "...[clipped]"
+    if isinstance(value, (list, tuple)):
+        if depth == max_depth:
+            return f"[{len(value)} items truncated]"
+        return [
+            _bound_public_config_json(
+                item,
+                depth=depth + 1,
+                max_depth=max_depth,
+                max_items=max_items,
+                max_key_length=max_key_length,
+                max_string_length=max_string_length,
+            )
+            for item in value[:max_items]
+        ]
+    if isinstance(value, Mapping):
+        if depth == max_depth:
+            return f"{{{len(value)} keys truncated}}"
+        out: dict[str, Any] = {}
+        overflow = 0
+        limit = max_items - 1 if len(value) > max_items else max_items
+        for idx, (child_key, child_value) in enumerate(value.items()):
+            if idx >= limit:
+                overflow += 1
+                continue
+            bounded_key = _bound_public_config_key(str(child_key), max_length=max_key_length)
+            out[bounded_key] = _bound_public_config_json(
+                child_value,
+                depth=depth + 1,
+                max_depth=max_depth,
+                max_items=max_items,
+                max_key_length=max_key_length,
+                max_string_length=max_string_length,
+            )
+        if overflow:
+            out["_truncated_keys"] = overflow
+        return out
+    return _bounded_text(value)
+
+
 def _sanitized_account(result: Mapping[str, Any]) -> dict[str, Any]:
     account = result.get("account")
     safe_account: dict[str, Any] | None = None
@@ -1719,7 +1787,9 @@ class _CodexAppServerProcess:
         result = self._request("config/read", params)
         if not isinstance(result, Mapping):
             raise CodexAppServerProtocolError("config/read result was not an object")
-        return _redact_secrets(result)
+        # Redact using full original key names before bounding keys/collections to
+        # satisfy providers.controls._json_safe() on real ~/.codex/config.toml files.
+        return _bound_public_config_json(_redact_secrets(result))
 
     def read_account(self) -> dict[str, Any]:
         result = self._request("account/read", {"refreshToken": False})
