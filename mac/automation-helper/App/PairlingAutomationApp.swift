@@ -5,6 +5,8 @@ import Foundation
 @main
 final class PairlingAutomationApp: NSObject, NSApplicationDelegate {
     private var server: UnixSocketServer?
+    private var mediaServer: ScreenMediaSocketServer?
+    private var screenSessions: ScreenStreamSessionManager?
     private var identity = HelperIdentity.current()
 
     static func main() {
@@ -25,6 +27,7 @@ final class PairlingAutomationApp: NSObject, NSApplicationDelegate {
             let root = Self.stableRoot
             let secret = try Self.loadLocalSecret(from: root)
             identity = HelperIdentity.current()
+            let sessionManager = ScreenStreamSessionManager(root: root)
             let validator = RequestValidator(
                 localSecret: secret,
                 capabilityStore: FileSetupCapabilityStore(root: root)
@@ -32,12 +35,20 @@ final class PairlingAutomationApp: NSObject, NSApplicationDelegate {
             let handler = AutomationRequestHandler(
                 validator: validator,
                 identity: identity,
-                probeEvidence: FileTerminalProbeEvidenceStore(root: root)
+                probeEvidence: FileTerminalProbeEvidenceStore(root: root),
+                screenSessions: sessionManager
             )
+            let mediaSocketServer = ScreenMediaSocketServer(root: root) { [weak sessionManager] conn, handshake in
+                sessionManager?.attachMediaConnection(conn, handshake: handshake)
+            }
+            try mediaSocketServer.start()
+
             let server = UnixSocketServer(root: root) { data, peerUID in
                 handler.handle(data: data, peerUID: peerUID)
             }
             try server.start()
+            self.screenSessions = sessionManager
+            self.mediaServer = mediaSocketServer
             self.server = server
         } catch {
             fputs("Pairling automation helper failed to start.\n", stderr)
@@ -46,6 +57,8 @@ final class PairlingAutomationApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_: Notification) {
+        mediaServer?.stop()
+        screenSessions?.shutdown()
         server?.stop()
     }
 

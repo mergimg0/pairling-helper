@@ -63,6 +63,11 @@ class Subscription:
                 return self._events.popleft()
             return None
 
+    def wake(self) -> None:
+        """Unblock a waiting get() without enqueueing an event."""
+        with self._ready:
+            self._ready.notify_all()
+
     def close(self) -> None:
         with self._ready:
             if self._closed:
@@ -109,6 +114,18 @@ class EventHub:
             subscription._offer(event)
         return len(subscribers)
 
+    def wake_all(self) -> int:
+        """Wake all active subscribers across topics (e.g. on auth/revocation change)."""
+        with self._lock:
+            seen: dict[int, Subscription] = {}
+            for bucket in self._topics.values():
+                for sub in bucket:
+                    seen[id(sub)] = sub
+            subscribers = list(seen.values())
+        for subscription in subscribers:
+            subscription.wake()
+        return len(subscribers)
+
     def subscriber_count(self, topic: str) -> int:
         with self._lock:
             return len(self._topics.get(str(topic), ()))
@@ -144,6 +161,11 @@ class WatchHandle:
         self._path = path
         self._topic = topic
         self._closed = False
+
+    def wake(self) -> None:
+        """Unblock a waiting get() without enqueueing an event."""
+        with self._ready:
+            self._ready.notify_all()
 
     def close(self) -> None:
         if self._closed:
@@ -244,6 +266,11 @@ class FileWatcher:
     def active_watch_count(self) -> int:
         with self._lock:
             return len(self._watches)
+
+    def wake(self) -> None:
+        """Unblock a waiting get() without enqueueing an event."""
+        with self._ready:
+            self._ready.notify_all()
 
     def close(self) -> None:
         with self._lock:

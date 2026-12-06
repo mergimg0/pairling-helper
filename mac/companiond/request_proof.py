@@ -449,11 +449,23 @@ class ReplayCache:
                 if journal_mode != "wal":
                     raise RuntimeError(f"Replay cache requires SQLite WAL mode, got {journal_mode}")
                 connection.execute("PRAGMA synchronous=NORMAL")
+                connection.execute("PRAGMA journal_size_limit=8388608")
             else:
                 journal_mode = str(connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
                 if journal_mode != "wal":
                     raise RuntimeError(f"Replay cache requires SQLite WAL mode, got {journal_mode}")
                 connection.execute("PRAGMA synchronous=NORMAL")
+                connection.execute("PRAGMA journal_size_limit=8388608")
+                try:
+                    from safe_filesystem import exclude_from_time_machine
+
+                    if self.database_path is not None:
+                        exclude_from_time_machine(self.database_path.parent)
+                        exclude_from_time_machine(self.database_path)
+                        exclude_from_time_machine(f"{self.database_path}-wal")
+                        exclude_from_time_machine(f"{self.database_path}-shm")
+                except Exception:
+                    pass
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS request_proofs (

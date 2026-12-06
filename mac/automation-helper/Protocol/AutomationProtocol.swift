@@ -28,6 +28,8 @@ enum AutomationOperation: String, Codable, CaseIterable, Sendable {
     case startPairlingSession
     case inspectTerminalTab
     case closePairlingSession
+    case listScreenSources
+    case manageScreenSession
 
     var requiresSetupCapability: Bool {
         self == .requestPermissions
@@ -73,6 +75,7 @@ enum AutomationErrorCode: String, Codable, Equatable, Sendable {
     case ownershipMismatch = "ownership_mismatch"
     case helperUnavailable = "helper_unavailable"
     case macPermissionsNeeded = "mac_permissions_needed"
+    case macLocked = "mac_locked"
     case terminalProbeFailed = "terminal_probe_failed"
     case internalError = "internal_error"
 
@@ -106,6 +109,8 @@ enum AutomationErrorCode: String, Codable, Equatable, Sendable {
             return "This local setup action needs a fresh setup approval."
         case .macPermissionsNeeded:
             return "Pairling needs Mac permission before it can control Terminal."
+        case .macLocked:
+            return "The Mac screen is locked."
         case .terminalProbeFailed:
             return "Pairling could not confirm Terminal control."
         case .helperUnavailable:
@@ -296,12 +301,13 @@ enum AutomationArguments: Equatable, Sendable {
     case specialKey(SpecialKeyArguments)
     case startSession(StartPairlingSessionArguments)
     case closeSession(ClosePairlingSessionArguments)
+    case screenManage(ScreenSessionManageArguments)
 
     static func decode(_ value: JSONValue?, for operation: AutomationOperation) throws -> AutomationArguments {
         let values = try object(value)
 
         switch operation {
-        case .status, .probeTerminal:
+        case .status, .probeTerminal, .listScreenSources:
             try requireOnly(values, keys: [])
             return .none
         case .requestPermissions:
@@ -349,6 +355,35 @@ enum AutomationArguments: Equatable, Sendable {
                 tty: try requiredString(values, key: "tty"),
                 ownershipMarker: try requiredString(values, key: "ownershipMarker")
             ))
+        case .manageScreenSession:
+            try requireOnly(values, keys: [
+                "action",
+                "deviceID",
+                "installID",
+                "sessionID",
+                "targetKind",
+                "targetID",
+                "codec",
+                "qualityPreset",
+                "highSharpness444",
+                "routeHint",
+                "clientLabel",
+                "promptPermissions",
+            ])
+            return .screenManage(ScreenSessionManageArguments(
+                action: try requiredString(values, key: "action"),
+                deviceID: try requiredString(values, key: "deviceID"),
+                installID: try requiredString(values, key: "installID"),
+                sessionID: try optionalString(values, key: "sessionID"),
+                targetKind: try optionalString(values, key: "targetKind"),
+                targetID: try optionalInt(values, key: "targetID"),
+                codec: try optionalString(values, key: "codec"),
+                qualityPreset: try optionalString(values, key: "qualityPreset"),
+                highSharpness444: try optionalBoolean(values, key: "highSharpness444"),
+                routeHint: try optionalString(values, key: "routeHint"),
+                clientLabel: try optionalString(values, key: "clientLabel"),
+                promptPermissions: try optionalBoolean(values, key: "promptPermissions")
+            ))
         }
     }
 
@@ -383,6 +418,22 @@ enum AutomationArguments: Equatable, Sendable {
                 "tty": .string(arguments.tty),
                 "ownershipMarker": .string(arguments.ownershipMarker),
             ])
+        case .screenManage(let arguments):
+            var dict: [String: JSONValue] = [
+                "action": .string(arguments.action),
+                "deviceID": .string(arguments.deviceID),
+                "installID": .string(arguments.installID),
+            ]
+            if let v = arguments.sessionID { dict["sessionID"] = .string(v) }
+            if let v = arguments.targetKind { dict["targetKind"] = .string(v) }
+            if let v = arguments.targetID { dict["targetID"] = .number(Double(v)) }
+            if let v = arguments.codec { dict["codec"] = .string(v) }
+            if let v = arguments.qualityPreset { dict["qualityPreset"] = .string(v) }
+            if let v = arguments.highSharpness444 { dict["highSharpness444"] = .bool(v) }
+            if let v = arguments.routeHint { dict["routeHint"] = .string(v) }
+            if let v = arguments.clientLabel { dict["clientLabel"] = .string(v) }
+            if let v = arguments.promptPermissions { dict["promptPermissions"] = .bool(v) }
+            return .object(dict)
         }
     }
 
@@ -421,6 +472,26 @@ enum AutomationArguments: Equatable, Sendable {
             throw AutomationValidationError(code: .invalidRequest)
         }
         return boolean
+    }
+
+    private static func optionalString(_ values: [String: JSONValue], key: String) throws -> String? {
+        guard let value = values[key], value != .null else {
+            return nil
+        }
+        guard case let .string(text) = value else {
+            throw AutomationValidationError(code: .invalidRequest)
+        }
+        return text
+    }
+
+    private static func optionalInt(_ values: [String: JSONValue], key: String) throws -> Int? {
+        guard let value = values[key], value != .null else {
+            return nil
+        }
+        guard case let .number(num) = value, num.isFinite else {
+            throw AutomationValidationError(code: .invalidRequest)
+        }
+        return Int(num)
     }
 }
 
@@ -484,6 +555,21 @@ struct StartPairlingSessionArguments: Equatable, Sendable {
 struct ClosePairlingSessionArguments: Equatable, Sendable {
     let tty: String
     let ownershipMarker: String
+}
+
+struct ScreenSessionManageArguments: Equatable, Sendable {
+    let action: String
+    let deviceID: String
+    let installID: String
+    let sessionID: String?
+    let targetKind: String?
+    let targetID: Int?
+    let codec: String?
+    let qualityPreset: String?
+    let highSharpness444: Bool?
+    let routeHint: String?
+    let clientLabel: String?
+    let promptPermissions: Bool?
 }
 
 enum JSONValue: Codable, Equatable, Sendable {

@@ -660,6 +660,7 @@ class PairDropStore:
                 timeout=self.sqlite_busy_timeout_ms / 1000,
             )
             connection.execute("PRAGMA busy_timeout=10000")
+            connection.execute("PRAGMA journal_size_limit=8388608")
             return connection.execute(
                 "SELECT 1 FROM files WHERE id = ?",
                 (file_id,),
@@ -679,6 +680,7 @@ class PairDropStore:
             timeout=self.sqlite_busy_timeout_ms / 1000,
         )
         connection.execute("PRAGMA busy_timeout=10000")
+        connection.execute("PRAGMA journal_size_limit=8388608")
         connection.row_factory = sqlite3.Row
         return connection
 
@@ -781,6 +783,7 @@ class PairDropStore:
             conn.row_factory = sqlite3.Row
             conn.execute(f"PRAGMA busy_timeout={int(self.sqlite_busy_timeout_ms)}")
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA journal_size_limit=8388608")
             conn.execute("PRAGMA synchronous=NORMAL")
             ino = int(os.stat(self.db_path).st_ino)
             return conn, ino

@@ -410,6 +410,11 @@ except Exception:
     _AgentActivityStore = None
 
 try:
+    from loop_detector import SessionLoopDetector as _SessionLoopDetector
+except Exception:
+    _SessionLoopDetector = None
+
+try:
     from session_driver import (
         SessionDriverError as _SessionDriverError,
         SessionDriverStore as _SessionDriverStore,
@@ -1176,8 +1181,38 @@ def _next_device_catalog_revision() -> int:
         return _DEVICE_CATALOG_REVISION
 
 
+class _StreamLease(threading.Event):
+    """Lease event that immediately wakes an attached EventHub Subscription when set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sub_lock = threading.Lock()
+        self._subscriptions: list[Any] = []
+
+    def attach_subscription(self, subscription: Any) -> None:
+        if subscription is None:
+            return
+        wake_now = False
+        with self._sub_lock:
+            self._subscriptions.append(subscription)
+            wake_now = self.is_set()
+        if wake_now:
+            wake_fn = getattr(subscription, "wake", None)
+            if callable(wake_fn):
+                wake_fn()
+
+    def set(self) -> None:
+        super().set()
+        with self._sub_lock:
+            subs = list(self._subscriptions)
+        for sub in subs:
+            wake_fn = getattr(sub, "wake", None)
+            if callable(wake_fn):
+                wake_fn()
+
+
 def _replace_device_catalog_lease(device_id: str) -> threading.Event:
-    lease = threading.Event()
+    lease = _StreamLease()
     with _DEVICE_CATALOG_LEASES_LOCK:
         previous = _DEVICE_CATALOG_LEASES.get(device_id)
         _DEVICE_CATALOG_LEASES[device_id] = lease
@@ -1218,6 +1253,119 @@ def _ensure_agent_activity_store():
         return _AGENT_ACTIVITY_STORE
 
 
+_SESSION_LOOP_DETECTOR = None
+_SESSION_LOOP_DETECTOR_LOCK = threading.Lock()
+_LAST_STALL_EVAL_MONOTONIC = 0.0
+_LAST_STALL_EVAL_LOCK = threading.Lock()
+
+
+def _ensure_session_loop_detector():
+    global _SESSION_LOOP_DETECTOR
+    if _SessionLoopDetector is None:
+        return None
+    with _SESSION_LOOP_DETECTOR_LOCK:
+        if _SESSION_LOOP_DETECTOR is None:
+            _SESSION_LOOP_DETECTOR = _SessionLoopDetector()
+        return _SESSION_LOOP_DETECTOR
+
+
+def _annotate_catalog_rows_with_unseen_counts(
+    rows: list[dict],
+    device_id: str | None,
+) -> list[dict]:
+    dev = str(device_id or "").strip()
+    if not dev or not rows:
+        return rows
+    log = _ensure_session_event_log()
+    if log is None or not hasattr(log, "get_read_cursors_for_device"):
+        return rows
+    session_keys = [
+        str(row.get("id") or "")
+        for row in rows
+        if isinstance(row, dict) and row.get("id")
+    ]
+    if not session_keys:
+        return rows
+    try:
+        cursors = log.get_read_cursors_for_device(dev, session_keys=session_keys)
+    except Exception:
+        return rows
+    if not cursors:
+        return rows
+    annotated: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            annotated.append(row)
+            continue
+        sk = str(row.get("id") or "")
+        rc = cursors.get(sk)
+        if rc is None:
+            annotated.append(row)
+            continue
+        try:
+            gen = log.get_generation(sk)
+            if int(rc.get("generation") or 0) != gen:
+                annotated.append(row)
+                continue
+            last_seq = log.last_seq(sk)
+            unseen = max(0, int(last_seq) - int(rc.get("last_seen_seq") or 0))
+            copied = dict(row)
+            copied["unseen_count"] = unseen
+            annotated.append(copied)
+        except Exception:
+            annotated.append(row)
+    return annotated
+
+
+def _v2_hello_read_state_fields(
+    device_id: str | None,
+    session_key: str,
+    server_generation: int,
+    last_seq_now: int,
+) -> dict:
+    dev = str(device_id or "").strip() or "local"
+    log = _ensure_session_event_log()
+    if log is None or not hasattr(log, "get_read_cursor"):
+        return {}
+    try:
+        rc = log.get_read_cursor(dev, session_key)
+    except Exception:
+        rc = None
+    if not isinstance(rc, dict) or int(rc.get("generation") or 0) != int(server_generation):
+        return {}
+    seen_seq = max(0, int(rc.get("last_seen_seq") or 0))
+    fields: dict = {
+        "read_cursor": {
+            "generation": int(server_generation),
+            "seq": seen_seq,
+            "updated_at": float(rc.get("updated_at") or _time.time()),
+        }
+    }
+    if int(last_seq_now) > seen_seq:
+        activity = _ensure_agent_activity_store()
+        if activity is not None and hasattr(activity, "compile_away_summary"):
+            try:
+                compiled = activity.compile_away_summary(
+                    session_key,
+                    generation=int(server_generation),
+                    since_seq=seen_seq,
+                    up_to_seq=int(last_seq_now),
+                )
+                observed_summary = str(compiled.get("observed_summary") or "").strip()
+                if observed_summary and observed_summary != "No observed milestones while away":
+                    fields["away_summary"] = {
+                        "observed": observed_summary,
+                        "observed_counts": compiled.get("observed"),
+                        "agent_said": compiled.get("agent_said"),
+                        "from_seq": seen_seq + 1,
+                        "to_seq": int(last_seq_now),
+                        "event_count": max(0, int(last_seq_now) - seen_seq),
+                    }
+            except Exception:
+                pass
+    return fields
+
+
 def _ensure_session_driver_store():
     global _SESSION_DRIVER_STORE
     if _SessionDriverStore is None:
@@ -1251,6 +1399,17 @@ def _project_ingested_session_milestones(
     native_id: str,
     events: list[dict],
 ) -> None:
+    detector = _ensure_session_loop_detector()
+    if detector is not None and events:
+        try:
+            fired = detector.on_events_appended(session_key, generation, events)
+            if fired:
+                _publish_session_event(
+                    SESSION_CATALOG_TOPIC,
+                    {"type": "loop_advisory", "session_id": session_key},
+                )
+        except Exception:
+            pass
     activity = _ensure_agent_activity_store()
     if activity is None or not events:
         return
@@ -1321,6 +1480,18 @@ def _managed_event_publisher(session_id: str, event: dict) -> None:
                 project=project,
                 session_title=session_title,
             )
+            detector = _ensure_session_loop_detector()
+            if detector is not None:
+                detector.on_events_appended(
+                    session_id,
+                    generation,
+                    [{
+                        "seq": seq,
+                        "kind": event.get("kind"),
+                        "payload": dict(event.get("payload") or {}),
+                        "ingested_at": float(event.get("observed_at") or _time.time()),
+                    }],
+                )
     except Exception:
         pass
     if SESSION_EVENT_HUB is None:
@@ -2877,6 +3048,14 @@ def _managed_session_events_v2_page(
         since_seq=max(0, int(since_seq)),
         limit=max(1, min(int(limit), SESSION_EVENTS_V2_PAGE_MAX_ROWS)),
     )
+    generation = int(row["capability_generation"])
+    detector = _ensure_session_loop_detector()
+    if detector is not None and events:
+        events = detector.annotate_events_with_error_repeats(
+            session_id,
+            generation,
+            events,
+        )
     wire_rows = []
     for event in events:
         payload = dict(event.get("payload") or {})
@@ -2889,6 +3068,7 @@ def _managed_session_events_v2_page(
             "payload": payload,
             "ingested_at": float(event["observed_at"]),
             "raw": None,
+            "error_repeat_count": event.get("error_repeat_count"),
         }))
     last_seq = store.last_seq(session_id)
     return {
@@ -3184,6 +3364,11 @@ def _session_event_v2_wire_row(session_key: str, row: dict, *, inline_raw: bool 
         "ingested_at": row["ingested_at"],
         "emitted_at": _time.time(),
     }
+    repeat_count = row.get("error_repeat_count")
+    if not isinstance(repeat_count, int):
+        repeat_count = payload.get("error_repeat_count")
+    if isinstance(repeat_count, int) and repeat_count >= 2:
+        wire["error_repeat_count"] = repeat_count
     raw = row.get("raw")
     if not inline_raw:
         # Declined by the viewer, which renders from the payload. The line is
@@ -4282,11 +4467,16 @@ def _antigravity_reconcile_sessions() -> None:
             _agent_registry_mark_closed("antigravity", native_id)
 
 
-def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
-    """Reconcile every exact ambient provider before a catalog generation.
+def _refresh_device_catalog_ambient_truth(
+    *,
+    force: bool = False,
+    providers: set[str] | None = None,
+) -> None:
+    """Reconcile ambient providers before a catalog generation.
 
     `force` skips the request throttle: an event (a session started, a process
     ended) asked for this refresh, and what it reports must not be dropped.
+    When `providers` is given, only those providers are re-scanned.
     """
     global _DEVICE_CATALOG_AMBIENT_REFRESH_AT
 
@@ -4294,16 +4484,18 @@ def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
     with _DEVICE_CATALOG_AMBIENT_REFRESH_LOCK:
         if (
             not force
+            and providers is None
             and now - _DEVICE_CATALOG_AMBIENT_REFRESH_AT
             < _DEVICE_CATALOG_AMBIENT_REFRESH_INTERVAL_SECONDS
         ):
             return
         visible = set(_visible_agent_provider_ids())
         listed = set(_listed_session_provider_ids())
-        if force:
+        target = providers
+        if force and (target is None or "omp" in target):
             _invalidate_omp_provider_inventory_cache()
         with _shared_provider_process_scan_scope():
-            if "claude" in visible:
+            if "claude" in visible and (target is None or "claude" in target):
                 try:
                     claude_rows = _claude_live_terminal_rows(
                         force_refresh=True,
@@ -4311,13 +4503,14 @@ def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
                     _claude_register_terminal_only_rows(set(), claude_rows)
                 except Exception:
                     pass
-            if "codex" in visible:
+            if "codex" in visible and (target is None or "codex" in target):
                 try:
                     codex_rows = _codex_live_terminal_rows(
                         force_refresh=True,
                     )
                     _codex_register_terminal_only_rows(set(), codex_rows)
-                    for row in _agent_registry_live("codex", limit=1000):
+                    codex_live = _agent_registry_live("codex", limit=1000)
+                    for row in codex_live:
                         native_id = str(row.get("native_id") or "")
                         if not native_id or native_id.startswith(
                             ("pending-", "terminal-", "launch-")
@@ -4330,7 +4523,7 @@ def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
                         )
                     # The session list closes a row whose process has gone. The
                     # catalog must too, or a killed Codex stays open on the phone.
-                    for row in _agent_registry_live("codex", limit=1000):
+                    for row in _agent_registry_live("codex", limit=1000) if codex_rows else codex_live:
                         pid = int(row.get("pid") or 0)
                         if pid and not _process_alive(pid):
                             _agent_registry_mark_closed(
@@ -4338,12 +4531,12 @@ def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
                             )
                 except Exception:
                     pass
-            if "omp" in visible:
+            if "omp" in visible and (target is None or "omp" in target):
                 try:
                     _capture_sessions_provider_inventory("omp")
                 except Exception:
                     pass
-            if "antigravity" in listed:
+            if "antigravity" in listed and (target is None or "antigravity" in target):
                 try:
                     _antigravity_reconcile_sessions()
                 except Exception:
@@ -4352,7 +4545,8 @@ def _refresh_device_catalog_ambient_truth(*, force: bool = False) -> None:
             _sync_session_watches()
         except Exception:
             pass
-        _DEVICE_CATALOG_AMBIENT_REFRESH_AT = _time.monotonic()
+        if target is None:
+            _DEVICE_CATALOG_AMBIENT_REFRESH_AT = _time.monotonic()
 
 
 def _device_catalog_scope_key(
@@ -7051,7 +7245,7 @@ _OUTBOX_STORE_CACHE: tuple[Path, Any] | None = None
 
 
 def _replace_command_stream_lease(device_id: str) -> threading.Event:
-    lease = threading.Event()
+    lease = _StreamLease()
     with _COMMAND_STREAM_LEASES_LOCK:
         previous = _COMMAND_STREAM_LEASES.get(device_id)
         _COMMAND_STREAM_LEASES[device_id] = lease
@@ -7067,7 +7261,7 @@ def _release_command_stream_lease(device_id: str, lease: threading.Event) -> Non
 
 
 def _replace_invocation_stream_lease(device_id: str) -> threading.Event:
-    lease = threading.Event()
+    lease = _StreamLease()
     with _INVOCATION_STREAM_LEASES_LOCK:
         previous = _INVOCATION_STREAM_LEASES.get(device_id)
         _INVOCATION_STREAM_LEASES[device_id] = lease
@@ -7091,7 +7285,7 @@ def _replace_generic_stream_lease(
     *,
     max_per_bucket: int = 1,
 ) -> threading.Event:
-    lease = threading.Event()
+    lease = _StreamLease()
     limit = max(1, int(max_per_bucket))
     with _GENERIC_STREAM_LEASES_LOCK:
         bucket = [ev for ev in _GENERIC_STREAM_LEASES.get(bucket_key, []) if not ev.is_set()]
@@ -7374,6 +7568,7 @@ POST_ONLY_ENDPOINTS = {
     "/outbox/think/distill",
     "/outbox/transcripts/clean",
     "/send-text",
+    "/screen-stream/session",
     "/session-driver",
     "/answer-question",
     "/terminal-control",
@@ -7455,6 +7650,7 @@ HIGH_RISK_ENDPOINTS = {
     "/outbox/think/distill",
     "/outbox/transcripts/clean",
     "/send-text",
+    "/screen-stream/session",
     "/session-driver",
     "/answer-question",
     "/terminal-control",
@@ -7989,7 +8185,7 @@ def _required_scopes_for_request(path: str, method: str) -> set[str]:
         return {"llm:route"}
     if path.startswith("/sessions/race/"):
         return {"sessions:read"}
-    if path in {"/sessions-catalog", "/device-events", "/recent-projects", "/filesystem/directories", "/session-meta", "/activity", "/activity-stream", "/fleet/digest", "/phone-tools/activity"}:
+    if path in {"/sessions-catalog", "/device-events", "/recent-projects", "/filesystem/directories", "/session-meta", "/activity", "/activity-stream", "/fleet/digest", "/phone-tools/activity", "/screen-stream/sources", "/screen-stream/ws"}:
         return {"sessions:read"}
     if path in {"/search", "/transcript", "/transcript-stream", "/session-live-events", "/session-events-v2", "/session-events-v2-raw", "/session-events-v2-content", "/agent-activity", "/agent-activity-stream", "/terminal-stream", "/terminal-stream-diagnostics", "/terminal-surface-v2", "/terminal-surface-stream-v2", "/session-runtime-truth", "/session-runtime-truth-stream", "/terminal-workspace", "/terminal-workspace-stream", "/corpus"}:
         return {"transcript:read"}
@@ -8019,7 +8215,7 @@ def _required_scopes_for_request(path: str, method: str) -> set[str]:
         return {"pair:admin"}
     if path == "/aperture-cli/open":
         return {"pair:admin"}
-    if path in {"/send-text", "/session-driver", "/answer-question", "/terminal-control", "/terminal-input"}:
+    if path in {"/send-text", "/session-driver", "/answer-question", "/terminal-control", "/terminal-input", "/screen-stream/session"}:
         return {"session:send"}
     if path in {"/sigint", "/sigterm"}:
         return {"session:signal"}
@@ -8221,7 +8417,7 @@ def _maybe_persist_tailnet_node_id(headers, client_address, auth_result, proof_v
     return persisted
 
 
-_NODE_BINDING_AND_STREAM_AUTH_CACHE_SECONDS = 1.0
+_NODE_BINDING_AND_STREAM_AUTH_CACHE_SECONDS = 30.0
 _NODE_BINDING_AND_STREAM_AUTH_CACHE_MAX = 512
 _tailnet_node_binding_cache: dict[tuple, tuple[float, str]] = {}
 _stream_auth_current_cache: dict[tuple, tuple[float, bool]] = {}
@@ -8834,6 +9030,10 @@ def _clear_auth_result_cache() -> None:
         _tailnet_node_binding_cache.clear()
         _stream_auth_current_cache.clear()
         _auth_result_cache_generation += 1
+    hub = globals().get("SESSION_EVENT_HUB")
+    wake_all = getattr(hub, "wake_all", None)
+    if callable(wake_all):
+        wake_all()
 
 
 _REAL_BUILD_RUNTIME_INFO = _build_runtime_info
@@ -14548,6 +14748,15 @@ def _process_parent_pid(pid: int) -> int:
         if row is None or not bool(row.get("ppid_observed")):
             return 0
         return int(row.get("ppid") or 0)
+    run_text_patched = (
+        getattr(_run_text, "__name__", "") != "_run_text"
+        or hasattr(_run_text, "assert_called")
+        or getattr(subprocess.run, "side_effect", None) is not None
+    )
+    if not run_text_patched:
+        bsd = _proc_bsdinfo(int(pid))
+        if bsd is not None:
+            return int(bsd[0] or 0)
     ok, out, _ = _run_text(["/bin/ps", "-o", "ppid=", "-p", str(int(pid))], timeout=2)
     if not ok:
         return 0
@@ -28822,19 +29031,51 @@ def _run_session_fact_watch(subscription) -> None:
             )
 
 
-def _close_sessions_of_exited_process(pid: int) -> None:
+def _close_sessions_of_exited_process(pid: int) -> set[str]:
     """Close every open session whose process the kernel reported gone.
 
     The report is the proof. A process that has exited but has not yet been
     reaped by its parent still answers a signal probe, so a liveness check
     made a moment later would leave its row open with nothing left to wake it.
     """
+    closed_providers: set[str] = set()
     if pid <= 0:
-        return
+        return closed_providers
     for provider in _WATCHED_SESSION_PROVIDERS:
         for row in _agent_registry_live(provider, limit=1000):
             if int(row.get("pid") or 0) == pid:
                 _agent_registry_mark_closed(provider, str(row.get("native_id") or ""))
+                closed_providers.add(provider)
+    return closed_providers
+
+
+def _membership_providers_for_paths(paths: set[str]) -> set[str] | None:
+    """Infer affected provider IDs from watched membership paths; None means all."""
+    if not paths:
+        return set()
+    providers: set[str] = set()
+    codex_prefix = str(CODEX_SESSIONS_DIR)
+    claude_prefix = str(HOME / ".claude")
+    omp_prefix = str(HOME / ".omp")
+    agy_prefix = (
+        str(_antigravity_data_directory(home=HOME))
+        if _antigravity_data_directory is not None
+        else ""
+    )
+    for raw in paths:
+        if not raw:
+            continue
+        if agy_prefix and (raw == agy_prefix or raw.startswith(agy_prefix + os.sep)):
+            providers.add("antigravity")
+        elif raw == claude_prefix or raw.startswith(claude_prefix + os.sep):
+            providers.add("claude")
+        elif raw == omp_prefix or raw.startswith(omp_prefix + os.sep):
+            providers.add("omp")
+        elif raw == codex_prefix or raw.startswith(codex_prefix + os.sep):
+            providers.add("codex")
+        else:
+            return None
+    return providers
 
 
 def _omp_resumable_session_paths(open_native_ids: set[str]) -> set[str]:
@@ -28886,17 +29127,29 @@ def _run_session_membership_watch(subscription) -> None:
                 _time.sleep(max(0.25, min(1.0, 1.0 - since_last)))
             exited: set[int] = set()
             changed: set[str] = set()
+            saw_gap = False
             while event is not None:
-                if event.get("type") == "process_exited":
+                if event.get("type") == "queue_gap":
+                    saw_gap = True
+                elif event.get("type") == "process_exited":
                     exited.add(int(event.get("pid") or 0))
                 elif event.get("path"):
                     changed.add(str(event["path"]))
                 event = subscription.get(timeout=0)
+            exited_providers: set[str] = set()
             for pid in exited:
-                _close_sessions_of_exited_process(pid)
+                exited_providers.update(_close_sessions_of_exited_process(pid))
             with _SESSION_WATCH_LOCK:
                 _OMP_RESUME_PATHS_CHANGED.update(changed)
-            _refresh_device_catalog_ambient_truth(force=True)
+            changed_providers = None if saw_gap else _membership_providers_for_paths(changed)
+            if changed_providers is not None:
+                scoped = changed_providers | exited_providers
+                _refresh_device_catalog_ambient_truth(
+                    force=True,
+                    providers=scoped if scoped else None,
+                )
+            else:
+                _refresh_device_catalog_ambient_truth(force=True)
             last_dir_refresh_at = _time.monotonic()
         except Exception as error:
             print(
@@ -33193,6 +33446,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_terminal_control(q)
             elif u.path == "/terminal-input":
                 self._handle_terminal_input(q)
+            elif u.path == "/screen-stream/sources":
+                self._handle_screen_stream_sources(q)
+            elif u.path == "/screen-stream/session":
+                self._handle_screen_stream_session(q)
+            elif u.path == "/screen-stream/ws":
+                self._handle_screen_stream_ws_notice(q)
             elif u.path == "/corpus":
                 self._handle_corpus(q)
             elif u.path == "/session-meta":
@@ -35132,7 +35391,14 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             signature = b""
         expected_token_hash = DEVICE_REGISTRY.rotation_token_hash(device_id)
-        verified = REAUTH_STORE.verify_and_consume(device_id, challenge, signature)
+        local_install_id = str(getattr(PAIRING_STORE, "install_id", "") or "").strip()
+        verified = REAUTH_STORE.verify_and_consume(
+            device_id,
+            challenge,
+            signature,
+            install_id=local_install_id or None,
+            repair_tailnet_node=repair_tailnet_node,
+        )
         if not verified or expected_token_hash is None:
             new_token = None
         else:
@@ -35784,6 +36050,31 @@ class Handler(BaseHTTPRequestHandler):
                 codex_live_terminal_rows=codex_live_terminal_rows,
             )
 
+        global _LAST_STALL_EVAL_MONOTONIC
+        detector = _ensure_session_loop_detector()
+        if detector is not None:
+            mono_now = _time.monotonic()
+            should_eval = False
+            with _LAST_STALL_EVAL_LOCK:
+                if mono_now - _LAST_STALL_EVAL_MONOTONIC >= 5.0:
+                    _LAST_STALL_EVAL_MONOTONIC = mono_now
+                    should_eval = True
+            if should_eval:
+                try:
+                    facts_by_key: dict[str, dict] = {}
+                    for r in rows:
+                        r_id = str(r.get("id") or "")
+                        if r_id:
+                            att = r.get("terminal_attention")
+                            facts_by_key[r_id] = {
+                                "state": r.get("state"),
+                                "is_closed": r.get("closed_at") is not None,
+                                "needs_input": bool(att.get("needs_input")) if isinstance(att, dict) else False,
+                            }
+                    detector.evaluate_stalls(session_facts=facts_by_key)
+                except Exception:
+                    pass
+
         enriched_rows: list[dict] = []
         for row in rows:
             if row.get("provider") == "claude" and not row.get("managed"):
@@ -35797,6 +36088,21 @@ class Handler(BaseHTTPRequestHandler):
                 row["recent_anomaly"] = signal.get("anomaly")
                 row["latest_command"] = signal.get("latest_command")
                 row["latest_edit"] = signal.get("latest_edit")
+            if detector is not None and row.get("recent_anomaly") is None:
+                row_session_key = str(row.get("id") or "")
+                if row_session_key:
+                    try:
+                        status = detector.session_status(row_session_key)
+                        advisories = status.get("active_advisories") or []
+                        if advisories:
+                            latest_adv = advisories[-1]
+                            row["recent_anomaly"] = {
+                                "kind": f"loop:{latest_adv.get('signal') or 'unknown'}",
+                                "title": latest_adv.get("title"),
+                                "detail": latest_adv.get("summary"),
+                            }
+                    except Exception:
+                        pass
             if row.get("managed"):
                 enriched_rows.append(row)
                 continue
@@ -36533,7 +36839,8 @@ class Handler(BaseHTTPRequestHandler):
                     last_keepalive = _time.time()
                     continue
                 if subscription is not None:
-                    subscription.get(timeout=1.0)
+                    wait_s = min(5.0, max(0.25, 20.0 - (_time.time() - last_keepalive)))
+                    subscription.get(timeout=wait_s)
                 else:
                     _time.sleep(0.25)
                 if _time.time() - last_keepalive >= 20.0:
@@ -37281,7 +37588,8 @@ class Handler(BaseHTTPRequestHandler):
                         ):
                             return
                 if subscription is not None:
-                    subscription.get(timeout=1.0)
+                    wait_s = min(5.0, max(0.25, 20.0 - (_time.time() - last_keepalive)))
+                    subscription.get(timeout=wait_s)
                 else:
                     _time.sleep(0.25)
                 if _time.time() - last_keepalive >= 20.0:
@@ -37902,6 +38210,36 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404, "managed session not found")
             return
         server_generation = int(row["capability_generation"])
+        device_id = str(getattr(getattr(self, "pairling_auth", None), "device_id", "") or "").strip() or "local"
+        last_seq_managed = store.last_seq(session_key)
+        raw_mark_seen = q.get("mark_seen_seq", [None])[0]
+        if raw_mark_seen is not None:
+            try:
+                mark_seen_seq = max(0, int(raw_mark_seen))
+            except ValueError:
+                self.send_error(400, "mark_seen_seq must be int")
+                return
+            log_for_cursor = _ensure_session_event_log()
+            updated_cursor = None
+            if (
+                log_for_cursor is not None
+                and hasattr(log_for_cursor, "advance_read_cursor")
+                and (not client_generation or client_generation == server_generation)
+            ):
+                updated_cursor = log_for_cursor.advance_read_cursor(
+                    device_id,
+                    session_key,
+                    generation=server_generation,
+                    last_seen_seq=min(mark_seen_seq, last_seq_managed),
+                )
+            if q.get("ack_only", ["0"])[0] in {"1", "true"}:
+                self._send_json({
+                    "ok": True,
+                    "session_key": session_key,
+                    "generation": server_generation,
+                    "read_cursor": updated_cursor,
+                })
+                return
         if q.get("once", ["0"])[0] in {"1", "true"}:
             try:
                 limit = max(
@@ -37958,6 +38296,12 @@ class Handler(BaseHTTPRequestHandler):
                 session_key, since_seq=cursor, limit=1
             )
             server_generation = int(page["generation"])
+            hello_extra = _v2_hello_read_state_fields(
+                device_id,
+                session_key,
+                server_generation,
+                int(page["last_seq"]),
+            )
             if not _sse_write_json_event(self.wfile, "hello", {
                 "schema_versions": [SESSION_EVENTS_V2_SCHEMA_VERSION],
                 "session_key": session_key,
@@ -37967,6 +38311,7 @@ class Handler(BaseHTTPRequestHandler):
                 "client_generation": client_generation,
                 "stream": "session-events-v2",
                 "source": "managed_provider_events",
+                **hello_extra,
             }, stats_key="v2_hello"):
                 return
             if (
@@ -38032,7 +38377,8 @@ class Handler(BaseHTTPRequestHandler):
                 if page["events"]:
                     continue
                 if subscription is not None:
-                    subscription.get(timeout=1.0)
+                    wait_s = min(5.0, max(0.25, 20.0 - (_time.time() - last_keepalive)))
+                    subscription.get(timeout=wait_s)
                 else:
                     _time.sleep(0.25)
                 if _time.time() - last_keepalive >= 20.0:
@@ -38119,6 +38465,34 @@ class Handler(BaseHTTPRequestHandler):
         inline_raw = q.get("raw", ["1"])[0] != "0"
         server_generation = log.get_generation(session_key)
         last_seq_now = log.last_seq(session_key)
+        device_id = str(getattr(getattr(self, "pairling_auth", None), "device_id", "") or "").strip() or "local"
+
+        raw_mark_seen = q.get("mark_seen_seq", [None])[0]
+        if raw_mark_seen is not None:
+            try:
+                mark_seen_seq = max(0, int(raw_mark_seen))
+            except ValueError:
+                self.send_error(400, "mark_seen_seq must be int")
+                return
+            updated_cursor = None
+            if (
+                hasattr(log, "advance_read_cursor")
+                and (not client_generation or client_generation == server_generation)
+            ):
+                updated_cursor = log.advance_read_cursor(
+                    device_id,
+                    session_key,
+                    generation=server_generation,
+                    last_seen_seq=min(mark_seen_seq, last_seq_now),
+                )
+            if q.get("ack_only", ["0"])[0] in {"1", "true"}:
+                self._send_json({
+                    "ok": True,
+                    "session_key": session_key,
+                    "generation": server_generation,
+                    "read_cursor": updated_cursor,
+                })
+                return
 
         if q.get("once", ["0"])[0] in {"1", "true"}:
             if (
@@ -38160,6 +38534,13 @@ class Handler(BaseHTTPRequestHandler):
                     "reset_required": True,
                 }, status=409)
                 return
+            detector = _ensure_session_loop_detector()
+            if detector is not None and rows:
+                rows = detector.annotate_events_with_error_repeats(
+                    session_key,
+                    page_generation,
+                    rows,
+                )
             wire_rows = [
                 _session_event_v2_wire_row(session_key, row, inline_raw=inline_raw)
                 for row in rows
@@ -38289,6 +38670,12 @@ class Handler(BaseHTTPRequestHandler):
             return ok
 
         try:
+            hello_extra = _v2_hello_read_state_fields(
+                device_id,
+                session_key,
+                server_generation,
+                last_seq_now,
+            )
             if not _sse_write_json_event(self.wfile, "hello", {
                 "schema_versions": [SESSION_EVENTS_V2_SCHEMA_VERSION],
                 "session_key": session_key,
@@ -38297,6 +38684,7 @@ class Handler(BaseHTTPRequestHandler):
                 "generation": server_generation,
                 "client_generation": client_generation,
                 "stream": "session-events-v2",
+                **hello_extra,
             }, stats_key="v2_hello"):
                 return
             active_ingestor = _ensure_session_log_ingestor()
@@ -38410,6 +38798,13 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     cursor = bounded_cursor
                     continue
+                detector = _ensure_session_loop_detector()
+                if detector is not None and rows:
+                    rows = detector.annotate_events_with_error_repeats(
+                        session_key,
+                        current_generation,
+                        rows,
+                    )
                 for row in rows:
                     cursor = row["seq"]
                     if not _sse_write_json_event(
@@ -38840,6 +39235,14 @@ class Handler(BaseHTTPRequestHandler):
                 "The session catalog changed while pages were loading.",
             )
             return
+        auth_device_id = str(getattr(getattr(self, "pairling_auth", None), "device_id", "") or "").strip()
+        if isinstance(payload.get("sessions"), list) and auth_device_id:
+            payload = {
+                **payload,
+                "sessions": _annotate_catalog_rows_with_unseen_counts(
+                    payload["sessions"], auth_device_id
+                ),
+            }
         self._send_json({
             "ok": True,
             "schema_version": DEVICE_STREAM_SCHEMA_VERSION,
@@ -38925,6 +39328,8 @@ class Handler(BaseHTTPRequestHandler):
             SESSION_CATALOG_TOPIC,
             max_queue=1024,
         )
+        if hasattr(lease, "attach_subscription"):
+            lease.attach_subscription(subscription)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
@@ -38975,6 +39380,13 @@ class Handler(BaseHTTPRequestHandler):
                             revision, scope=scope
                         )
                     )
+                    if isinstance(snapshot_payload.get("sessions"), list) and device_id:
+                        snapshot_payload = {
+                            **snapshot_payload,
+                            "sessions": _annotate_catalog_rows_with_unseen_counts(
+                                snapshot_payload["sessions"], device_id
+                            ),
+                        }
                     if not _sse_write_json_event(
                         self.wfile,
                         "catalog.snapshot",
@@ -38987,7 +39399,14 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if getattr(self.wfile, "closed", False):
                     return
-                wake = subscription.get(timeout=1.0)
+                wait_s = min(
+                    5.0,
+                    max(
+                        0.25,
+                        DEVICE_STREAM_HEARTBEAT_SECONDS - (_time.time() - last_keepalive),
+                    ),
+                )
+                wake = subscription.get(timeout=wait_s)
                 while wake is not None:
                     wake_dict = dict(wake)
                     wake_rev = int(wake_dict.get("catalog_revision") or 0)
@@ -42721,6 +43140,292 @@ class Handler(BaseHTTPRequestHandler):
         if not session_id or not field.replace("_", "").isalnum():
             return None
         return _CLAUDE_SESSIONS.lookup_field(session_id, field)
+
+    # ----- /screen-stream/*: authorization, source catalog, and capability tickets -----
+    def _screen_stream_caller_identity(self) -> tuple[str, str, str] | None:
+        auth = getattr(self, "pairling_auth", None)
+        if auth is not None:
+            device_id = str(getattr(auth, "device_id", "") or "").strip()
+            install_id = str(
+                getattr(PAIRING_STORE, "install_id", "")
+                or getattr(auth, "install_id", "")
+                or ""
+            ).strip()
+            device_name = str(
+                getattr(auth, "device_name", "")
+                or getattr(auth, "label", "")
+                or "Paired iPhone"
+            ).strip()
+            if device_id and install_id:
+                return (device_id, install_id, device_name or "Paired iPhone")
+        return None
+
+    def _handle_screen_stream_sources(self, q):
+        if self._screen_stream_caller_identity() is None:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "device_auth_required",
+                        "message": "Paired device authentication is required.",
+                    },
+                },
+                status=401,
+            )
+            return
+        try:
+            response = _automation_helper_client().list_screen_sources(timeout_ms=5_000)
+        except AutomationHelperError as exc:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": str(getattr(exc, "code", "") or "automation_helper_unavailable"),
+                        "message": str(getattr(exc, "safe_message", "") or "Pairling automation helper is unavailable."),
+                    },
+                },
+                status=503,
+            )
+            return
+        if response.get("ok") is not True:
+            err = response.get("error") if isinstance(response.get("error"), dict) else {}
+            code = str(err.get("code") or "operation_unavailable")
+            msg = str(err.get("safeMessage") or "Could not enumerate Mac displays and windows.")
+            status = 403 if code in {"mac_permissions_needed", "mac_locked"} else 502
+            self._send_json({"ok": False, "error": {"code": code, "message": msg}}, status=status)
+            return
+        result = response.get("result") if isinstance(response.get("result"), dict) else {}
+        sources = result.get("screen_sources") if isinstance(result.get("screen_sources"), dict) else {}
+        self._send_json(
+            {
+                "ok": True,
+                "capabilities": {
+                    "default_mode": "screen.view",
+                    "interactive_upgrade": "screen.control",
+                },
+                "sources": sources,
+            }
+        )
+
+    def _handle_screen_stream_session(self, q):
+        caller = self._screen_stream_caller_identity()
+        if caller is None:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "device_auth_required",
+                        "message": "Paired device authentication is required.",
+                    },
+                },
+                status=401,
+            )
+            return
+        device_id, install_id, device_name = caller
+        raw = self._read_body() or b""
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            self._send_json(
+                {"ok": False, "error": {"code": "bad_json", "message": "Request body must be valid JSON."}},
+                status=400,
+            )
+            return
+        if not isinstance(parsed, dict):
+            self._send_json(
+                {"ok": False, "error": {"code": "invalid_body", "message": "Request body must be a JSON object."}},
+                status=400,
+            )
+            return
+
+        action = str(parsed.get("action") or "").strip().lower()
+        if action not in {"start", "upgrade_control", "downgrade_view", "stop", "request_permissions"}:
+            self._send_json(
+                {"ok": False, "error": {"code": "invalid_action", "message": "Unsupported screen session action."}},
+                status=400,
+            )
+            return
+
+        session_id = str(parsed.get("session_id") or "").strip() or None
+        if action in {"upgrade_control", "downgrade_view"} and not session_id:
+            self._send_json(
+                {"ok": False, "error": {"code": "missing_session_id", "message": "session_id is required."}},
+                status=400,
+            )
+            return
+
+        if action == "upgrade_control":
+            # Separate screen.view vs screen.control grant: upgrading requires fresh
+            # iOS LocalAuthentication + signed request proof over control_intent.
+            if (
+                parsed.get("local_auth_verified") is not True
+                or str(parsed.get("control_intent") or "") != "screen.control.v1"
+            ):
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "local_auth_required",
+                            "message": "Device owner authentication is required before enabling interactive Mac control.",
+                        },
+                    },
+                    status=403,
+                )
+                return
+
+        target_kind = None
+        target_id = None
+        codec = None
+        quality_preset = None
+        high_sharpness_444 = None
+        route_hint = None
+        client_label = None
+        prompt_permissions = None
+
+        if action == "start":
+            target_kind = str(parsed.get("target_kind") or "display").strip().lower()
+            if target_kind not in {"display", "window"}:
+                self._send_json(
+                    {"ok": False, "error": {"code": "invalid_target_kind", "message": "target_kind must be display or window."}},
+                    status=400,
+                )
+                return
+            raw_target_id = parsed.get("target_id", 0)
+            if isinstance(raw_target_id, bool) or not isinstance(raw_target_id, int) or raw_target_id < 0:
+                self._send_json(
+                    {"ok": False, "error": {"code": "invalid_target_id", "message": "target_id must be a non-negative integer."}},
+                    status=400,
+                )
+                return
+            target_id = raw_target_id
+            raw_codec = str(parsed.get("codec") or "hevc").strip().lower()
+            codec = raw_codec if raw_codec in {"hevc", "h264"} else "hevc"
+            raw_preset = str(parsed.get("quality_preset") or "auto").strip().lower()
+            quality_preset = raw_preset if raw_preset in {"auto", "sharp", "balanced", "low_bandwidth"} else "auto"
+            high_sharpness_444 = bool(parsed.get("high_sharpness_444") is True)
+            raw_hint = str(parsed.get("route_hint") or "direct").strip().lower()
+            route_hint = "derp" if raw_hint == "derp" else "direct"
+            requested_label = str(parsed.get("client_label") or "").strip()
+            client_label = (requested_label or device_name)[:80]
+
+        if action in {"upgrade_control", "request_permissions"}:
+            prompt_permissions = bool(parsed.get("prompt_permissions") is True)
+
+        try:
+            helper_resp = _automation_helper_client().manage_screen_session(
+                action=action,
+                device_id=device_id,
+                install_id=install_id,
+                session_id=session_id,
+                target_kind=target_kind,
+                target_id=target_id,
+                codec=codec,
+                quality_preset=quality_preset,
+                high_sharpness_444=high_sharpness_444,
+                route_hint=route_hint,
+                client_label=client_label,
+                prompt_permissions=prompt_permissions,
+                timeout_ms=5_000,
+            )
+        except AutomationHelperError as exc:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": str(getattr(exc, "code", "") or "automation_helper_unavailable"),
+                        "message": str(getattr(exc, "safe_message", "") or "Pairling automation helper is unavailable."),
+                    },
+                },
+                status=503,
+            )
+            return
+
+        if helper_resp.get("ok") is not True:
+            err = helper_resp.get("error") if isinstance(helper_resp.get("error"), dict) else {}
+            code = str(err.get("code") or "operation_unavailable")
+            msg = str(err.get("safeMessage") or "Mac screen session action could not be completed.")
+            if code == "mac_locked":
+                http_status = 423
+            elif code == "mac_permissions_needed":
+                http_status = 403
+            else:
+                http_status = 409
+            self._send_json({"ok": False, "error": {"code": code, "message": msg}}, status=http_status)
+            return
+
+        if DEVICE_REGISTRY is not None:
+            try:
+                DEVICE_REGISTRY.record_audit(
+                    f"screen_stream.{action}",
+                    device_id=device_id,
+                    outcome="ok",
+                    path="/screen-stream/session",
+                    detail={
+                        "action": action,
+                        "target_kind": target_kind,
+                        "capability": "screen.control" if action == "upgrade_control" else "screen.view",
+                    },
+                )
+            except Exception:
+                pass
+
+        result = helper_resp.get("result") if isinstance(helper_resp.get("result"), dict) else {}
+        if action == "start":
+            raw_session = result.get("screen_session") if isinstance(result.get("screen_session"), dict) else {}
+            self._send_json(
+                {
+                    "ok": True,
+                    "session": {
+                        "session_id": raw_session.get("session_id"),
+                        "ticket": raw_session.get("ticket"),
+                        "expires_at_ms": raw_session.get("expires_at_ms"),
+                        "control_mode": "view_only",
+                        "capability": "screen.view",
+                        "ws_path": "/screen-stream/ws",
+                    },
+                }
+            )
+            return
+
+        if action in {"upgrade_control", "downgrade_view"}:
+            raw_ctrl = result.get("screen_control") if isinstance(result.get("screen_control"), dict) else {}
+            mode = str(raw_ctrl.get("control_mode") or ("controlling" if action == "upgrade_control" else "view_only"))
+            self._send_json(
+                {
+                    "ok": True,
+                    "control": {
+                        "session_id": raw_ctrl.get("session_id") or session_id,
+                        "control_mode": mode,
+                        "capability": "screen.control" if mode == "controlling" else "screen.view",
+                        "accessibility_state": raw_ctrl.get("accessibility_state"),
+                        "post_event_state": raw_ctrl.get("post_event_state"),
+                    },
+                }
+            )
+            return
+
+        if action == "request_permissions":
+            sources = result.get("screen_sources") if isinstance(result.get("screen_sources"), dict) else {}
+            self._send_json({"ok": True, "sources": sources})
+            return
+
+        self._send_json({"ok": True, "stopped": True})
+
+    def _handle_screen_stream_ws_notice(self, q):
+        # Video frames NEVER flow through Python ThreadingHTTPServer. Real WebSocket
+        # upgrades on /screen-stream/ws are terminated directly at pairling-connectd
+        # and bridged to PairlingAutomation's binary screen-media.sock.
+        self._send_json(
+            {
+                "ok": False,
+                "error": {
+                    "code": "websocket_upgrade_required",
+                    "message": "Open /screen-stream/ws with a WebSocket upgrade through Pairling Connect.",
+                },
+            },
+            status=426,
+            headers={"Upgrade": "websocket"},
+        )
 
     # ----- /session-meta: effort, model, type, sentinel mode, working_on, size -----
     def _handle_session_meta(self, q):

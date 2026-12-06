@@ -6218,7 +6218,7 @@ stop_runtime() {
 }
 
 pair_runtime() {
-  local ttl="180"
+  local ttl="600"
   local show_qr="0"
   local json_requested="0"
   while [[ $# -gt 0 ]]; do
@@ -6804,13 +6804,15 @@ render_pair_qr() {
           dark[y].push(image.colorAtXY(x, y).colorUsingColorSpace(rgb).redComponent < 0.5);
         }
       }
-      const quietZone = 2;
+      const quietZone = 1;
       const isDark = (x, y) => x >= 0 && y >= 0 && x < width && y < height && dark[y][x];
       const lines = [];
       for (let y = -quietZone; y < height + quietZone; y += 2) {
-        let line = "";
+        let line = "\u001b[30;107m";
         for (let x = -quietZone; x < width + quietZone; x++) {
-          line += "\u001b[" + (isDark(x, y) ? "30" : "37") + ";" + (isDark(x, y + 1) ? "40" : "47") + "m\u2580";
+          const top = isDark(x, y);
+          const bottom = isDark(x, y + 1);
+          line += top && bottom ? "\u2588" : top ? "\u2580" : bottom ? "\u2584" : " ";
         }
         lines.push(line + "\u001b[0m");
       }

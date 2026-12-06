@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/netmap"
 )
 
 type fakeWhoIsClient struct {
@@ -338,5 +340,14 @@ func TestWhoIsCacheNeverCachesErrorsInvalidatesOnResetAndBoundsSize(t *testing.T
 	cache.mu.RUnlock()
 	if entryCount > 4 {
 		t.Fatalf("whoIsCache grew to %d entries, maxEntries = 4", entryCount)
+	}
+}
+
+func TestNetMapNotificationInvalidatesWhoIsPeerResolver(t *testing.T) {
+	if !shouldInvalidatePeerResolverOnNotify(ipn.Notify{NetMap: &netmap.NetworkMap{}}) {
+		t.Fatal("NetMap notification must invalidate cached WhoIs peer identity")
+	}
+	if shouldInvalidatePeerResolverOnNotify(ipn.Notify{}) {
+		t.Fatal("empty notification should not invalidate WhoIs cache")
 	}
 }

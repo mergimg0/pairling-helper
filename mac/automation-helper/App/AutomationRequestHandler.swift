@@ -8,6 +8,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
     private let permissions: any TerminalPermissionServicing
     private let terminal: any TerminalControlling
     private let probeEvidence: any TerminalProbeEvidenceStoring
+    private let screenSessions: (any ScreenStreamSessionManaging)?
     private let now: () -> Date
     private let terminalControlCacheTTL: TimeInterval
     private let controlCacheLock = NSLock()
@@ -19,6 +20,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
         permissions: any TerminalPermissionServicing = MacPermissionService(),
         terminal: any TerminalControlling = AppleTerminalAdapter(),
         probeEvidence: any TerminalProbeEvidenceStoring,
+        screenSessions: (any ScreenStreamSessionManaging)? = nil,
         now: @escaping () -> Date = Date.init,
         terminalControlCacheTTL: TimeInterval = AutomationRequestHandler.defaultTerminalControlCacheTTL
     ) {
@@ -27,6 +29,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
         self.permissions = permissions
         self.terminal = terminal
         self.probeEvidence = probeEvidence
+        self.screenSessions = screenSessions
         self.now = now
         self.terminalControlCacheTTL = terminalControlCacheTTL
     }
@@ -111,6 +114,13 @@ final class AutomationRequestHandler: @unchecked Sendable {
                 tty: arguments.tty,
                 ownershipMarker: arguments.ownershipMarker
             )
+        case .listScreenSources:
+            return listScreenSources(request)
+        case .manageScreenSession:
+            guard case let .screenManage(arguments) = request.arguments else {
+                return invalidRequest(request)
+            }
+            return manageScreenSession(request, arguments: arguments)
         }
     }
 
@@ -489,16 +499,137 @@ final class AutomationRequestHandler: @unchecked Sendable {
     private func invalidRequest(_ request: AutomationRequest) -> AutomationResponse {
         .failure(requestID: request.requestID, helper: identity, code: .invalidRequest)
     }
+
+    private func listScreenSources(_ request: AutomationRequest) -> AutomationResponse {
+        guard let screenSessions else {
+            return .failure(requestID: request.requestID, helper: identity, code: .helperUnavailable)
+        }
+        let catalog = screenSessions.listSources()
+        guard let encoded = try? JSONEncoder().encode(catalog),
+              let jsonVal = try? JSONDecoder().decode(JSONValue.self, from: encoded) else {
+            return .failure(requestID: request.requestID, helper: identity, code: .internalError)
+        }
+        return .success(
+            requestID: request.requestID,
+            helper: identity,
+            result: ["screen_sources": jsonVal]
+        )
+    }
+
+    private func manageScreenSession(
+        _ request: AutomationRequest,
+        arguments: ScreenSessionManageArguments
+    ) -> AutomationResponse {
+        guard let screenSessions else {
+            return .failure(requestID: request.requestID, helper: identity, code: .helperUnavailable)
+        }
+        do {
+            switch arguments.action {
+            case "start":
+                let receipt = try screenSessions.startSession(request: arguments)
+                guard let data = try? JSONEncoder().encode(receipt),
+                      let val = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+                    return .failure(requestID: request.requestID, helper: identity, code: .internalError)
+                }
+                return .success(
+                    requestID: request.requestID,
+                    helper: identity,
+                    result: ["screen_session": val],
+                    mutationOutcome: .confirmed
+                )
+            case "upgrade_control":
+                guard let sessionID = arguments.sessionID, !sessionID.isEmpty else {
+                    return invalidRequest(request)
+                }
+                let receipt = try screenSessions.upgradeControl(
+                    sessionID: sessionID,
+                    deviceID: arguments.deviceID,
+                    installID: arguments.installID,
+                    promptPermissions: arguments.promptPermissions ?? false
+                )
+                guard let data = try? JSONEncoder().encode(receipt),
+                      let val = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+                    return .failure(requestID: request.requestID, helper: identity, code: .internalError)
+                }
+                return .success(
+                    requestID: request.requestID,
+                    helper: identity,
+                    result: ["screen_control": val],
+                    mutationOutcome: .confirmed
+                )
+            case "downgrade_view":
+                guard let sessionID = arguments.sessionID, !sessionID.isEmpty else {
+                    return invalidRequest(request)
+                }
+                let receipt = try screenSessions.downgradeToViewOnly(
+                    sessionID: sessionID,
+                    deviceID: arguments.deviceID,
+                    installID: arguments.installID
+                )
+                guard let data = try? JSONEncoder().encode(receipt),
+                      let val = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+                    return .failure(requestID: request.requestID, helper: identity, code: .internalError)
+                }
+                return .success(
+                    requestID: request.requestID,
+                    helper: identity,
+                    result: ["screen_control": val],
+                    mutationOutcome: .confirmed
+                )
+            case "stop":
+                screenSessions.stopSession(
+                    sessionID: arguments.sessionID,
+                    deviceID: arguments.deviceID
+                )
+                return .success(
+                    requestID: request.requestID,
+                    helper: identity,
+                    result: ["stopped": .bool(true)],
+                    mutationOutcome: .confirmed
+                )
+            case "request_permissions":
+                let catalog = screenSessions.requestScreenPermissions(
+                    openSettings: arguments.promptPermissions ?? true
+                )
+                guard let data = try? JSONEncoder().encode(catalog),
+                      let val = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+                    return .failure(requestID: request.requestID, helper: identity, code: .internalError)
+                }
+                return .success(
+                    requestID: request.requestID,
+                    helper: identity,
+                    result: ["screen_sources": val],
+                    mutationOutcome: .confirmed
+                )
+            default:
+                return invalidRequest(request)
+            }
+        } catch let error as AutomationValidationError {
+            return .failure(
+                requestID: request.requestID,
+                helper: identity,
+                code: error.code,
+                mutationOutcome: .failedBeforeMutation
+            )
+        } catch {
+            return .failure(
+                requestID: request.requestID,
+                helper: identity,
+                code: .operationUnavailable,
+                mutationOutcome: .failedBeforeMutation
+            )
+        }
+    }
 }
 
 private extension AutomationOperation {
     var isMutation: Bool {
         switch self {
         case .sendTerminalText, .typeTerminalSegments, .sendSpecialKey,
-             .startPairlingSession, .closePairlingSession:
+             .startPairlingSession, .closePairlingSession, .manageScreenSession:
             true
         case .status, .requestPermissions, .probeTerminal, .readTerminalTab,
-             .inspectTerminalTab:
+             .inspectTerminalTab, .listScreenSources:
             false
         }
     }

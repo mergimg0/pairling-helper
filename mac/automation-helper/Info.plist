@@ -24,5 +24,7 @@
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Pairling needs access to Terminal to provide the terminal control you request from your paired iPhone.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Pairling streams the Mac display or window you select to your paired iPhone.</string>
 </dict>
 </plist>

@@ -986,6 +986,20 @@ class SessionEventLog:
             " session_key TEXT PRIMARY KEY,"
             " byte_count INTEGER NOT NULL)"
         )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_generation_floors ("
+            " session_key TEXT PRIMARY KEY,"
+            " min_generation INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_read_cursors ("
+            " device_id TEXT NOT NULL,"
+            " session_key TEXT NOT NULL,"
+            " generation INTEGER NOT NULL,"
+            " last_seen_seq INTEGER NOT NULL,"
+            " updated_at REAL NOT NULL,"
+            " PRIMARY KEY (device_id, session_key)) WITHOUT ROWID"
+        )
         if not usage_tracked:
             self._rebuild_storage_usage(conn)
         conn.commit()
@@ -997,11 +1011,15 @@ class SessionEventLog:
             ino = None
         if ino is not None and (self._resolved_db_path, ino) in _SESSION_LOG_BOOTSTRAPPED_INODES:
             with self._read_connect() as conn:
-                usage_exists = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' "
-                    "AND name='session_event_storage_usage'"
-                ).fetchone() is not None
-            if usage_exists:
+                ready_count = int(conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type='table' "
+                    "AND name IN ("
+                    "'session_event_storage_usage', "
+                    "'session_generation_floors', "
+                    "'session_read_cursors'"
+                    ")"
+                ).fetchone()["cnt"] or 0)
+            if ready_count == 3:
                 return
         with _SESSION_LOG_SCHEMA_LOCK:
             with self._connect() as conn:
@@ -1266,6 +1284,7 @@ class SessionEventLog:
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA journal_size_limit=33554432")
             conn.execute("PRAGMA busy_timeout=3000")
             conn.execute("PRAGMA synchronous=NORMAL")
             ino = int(os.stat(self._db_path).st_ino)
@@ -1305,15 +1324,20 @@ class SessionEventLog:
         self._local.in_use = True
         try:
             if conn.in_transaction:
-                conn.rollback()
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    self.close_thread_connection()
+                    raise
             yield conn
         finally:
             try:
-                if conn.in_transaction:
+                if getattr(self._local, "conn", None) is conn and conn.in_transaction:
                     conn.rollback()
             except sqlite3.Error:
-                pass
-            self._local.in_use = False
+                self.close_thread_connection()
+            finally:
+                self._local.in_use = False
 
     def close_thread_connection(self) -> None:
         cached: sqlite3.Connection | None = getattr(self._local, "conn", None)
@@ -1413,10 +1437,11 @@ class SessionEventLog:
                     " VALUES (?, ?, ?, ?, ?, ?)",
                     (session_key, seq, now, kind, payload_json, raw),
                 )
+            init_gen = self._initial_generation_for_cursor(conn, session_key)
             conn.execute(
-                "INSERT INTO ingest_cursors (session_key, byte_offset) VALUES (?, ?)"
+                "INSERT INTO ingest_cursors (session_key, byte_offset, generation) VALUES (?, ?, ?)"
                 " ON CONFLICT(session_key) DO UPDATE SET byte_offset=excluded.byte_offset",
-                (session_key, int(byte_offset)),
+                (session_key, int(byte_offset), init_gen),
             )
             self._increment_usage_locked(conn, session_key, added_bytes)
             conn.commit()
@@ -1634,11 +1659,7 @@ class SessionEventLog:
         byte_count = 0
         checksum = None
         with self._read_connect() as conn:
-            generation_row = conn.execute(
-                "SELECT generation FROM ingest_cursors WHERE session_key=?",
-                (session_key,),
-            ).fetchone()
-            current = max(1, int(generation_row["generation"])) if generation_row else 1
+            current = self._current_generation_locked(conn, session_key)
             if int(generation) == current:
                 row = conn.execute(
                     "SELECT raw FROM session_events WHERE session_key=? AND seq=?",
@@ -1682,11 +1703,7 @@ class SessionEventLog:
         """Check generation and read rows in one consistent WAL read snapshot.
         This prevents a rebuilt seq from being mistaken for the row a client saw."""
         with self._read_connect() as conn:
-            generation_row = conn.execute(
-                "SELECT generation FROM ingest_cursors WHERE session_key=?",
-                (session_key,),
-            ).fetchone()
-            current = max(1, int(generation_row["generation"])) if generation_row else 1
+            current = self._current_generation_locked(conn, session_key)
             if int(generation) != current:
                 return current, []
             rows = conn.execute(
@@ -1700,11 +1717,7 @@ class SessionEventLog:
                              limit: int = 500) -> tuple[int, list[dict], int]:
         """Read the generation, page, and last seq from one WAL read snapshot."""
         with self._read_connect() as conn:
-            generation_row = conn.execute(
-                "SELECT generation FROM ingest_cursors WHERE session_key=?",
-                (session_key,),
-            ).fetchone()
-            generation = max(1, int(generation_row["generation"])) if generation_row else 1
+            generation = self._current_generation_locked(conn, session_key)
             rows = conn.execute(
                 "SELECT seq, ingested_at, kind, payload, raw FROM session_events"
                 " WHERE session_key=? AND seq>? ORDER BY seq ASC LIMIT ?",
@@ -1745,11 +1758,7 @@ class SessionEventLog:
             "ORDER BY seq ASC LIMIT ?"
         )
         with self._read_connect() as conn:
-            generation_row = conn.execute(
-                "SELECT generation FROM ingest_cursors WHERE session_key=?",
-                (session_key,),
-            ).fetchone()
-            generation = max(1, int(generation_row["generation"])) if generation_row else 1
+            generation = self._current_generation_locked(conn, session_key)
             cursor = conn.execute(
                 select_sql,
                 (session_key, int(since_seq), row_limit + 1),
@@ -1815,11 +1824,7 @@ class SessionEventLog:
             "ORDER BY seq DESC LIMIT ?"
         )
         with self._read_connect() as conn:
-            generation_row = conn.execute(
-                "SELECT generation FROM ingest_cursors WHERE session_key=?",
-                (session_key,),
-            ).fetchone()
-            generation = max(1, int(generation_row["generation"])) if generation_row else 1
+            generation = self._current_generation_locked(conn, session_key)
             cursor = conn.execute(
                 select_sql,
                 (session_key, start, end, row_limit + 1),
@@ -1888,6 +1893,171 @@ class SessionEventLog:
             ).fetchone()
             return int(row["byte_offset"]) if row else 0
 
+    @staticmethod
+    def _initial_generation_for_cursor(conn: sqlite3.Connection, session_key: str) -> int:
+        floor_row = conn.execute(
+            "SELECT min_generation FROM session_generation_floors WHERE session_key=?",
+            (session_key,),
+        ).fetchone()
+        if floor_row is None:
+            return 1
+        return max(1, int(floor_row["min_generation"]) + 1)
+
+    @classmethod
+    def _current_generation_locked(cls, conn: sqlite3.Connection, session_key: str) -> int:
+        row = conn.execute(
+            "SELECT generation FROM ingest_cursors WHERE session_key=?",
+            (session_key,),
+        ).fetchone()
+        if row is not None:
+            return max(1, int(row["generation"]))
+        return cls._initial_generation_for_cursor(conn, session_key)
+
+    @classmethod
+    def _record_generation_floor_locked(
+        cls,
+        conn: sqlite3.Connection,
+        session_key: str,
+        *,
+        floor_generation: int | None = None,
+    ) -> int:
+        floor_val = (
+            cls._current_generation_locked(conn, session_key)
+            if floor_generation is None
+            else max(1, int(floor_generation))
+        )
+        conn.execute(
+            "INSERT INTO session_generation_floors (session_key, min_generation) VALUES (?, ?) "
+            "ON CONFLICT(session_key) DO UPDATE SET "
+            "min_generation=MAX(session_generation_floors.min_generation, excluded.min_generation)",
+            (session_key, floor_val),
+        )
+        return floor_val
+
+    @staticmethod
+    def _decode_read_cursor_row(row: sqlite3.Row) -> dict:
+        return {
+            "device_id": str(row["device_id"]),
+            "session_key": str(row["session_key"]),
+            "generation": int(row["generation"]),
+            "last_seen_seq": int(row["last_seen_seq"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def get_read_cursor(self, device_id: str, session_key: str) -> dict | None:
+        dev = str(device_id or "").strip()
+        skey = str(session_key or "").strip()
+        if not dev or not skey:
+            return None
+        with self._read_connect() as conn:
+            row = conn.execute(
+                "SELECT device_id, session_key, generation, last_seen_seq, updated_at "
+                "FROM session_read_cursors WHERE device_id=? AND session_key=?",
+                (dev, skey),
+            ).fetchone()
+        return self._decode_read_cursor_row(row) if row is not None else None
+
+    def advance_read_cursor(
+        self,
+        device_id: str,
+        session_key: str,
+        *,
+        generation: int,
+        last_seen_seq: int,
+        updated_at: float | None = None,
+    ) -> dict:
+        dev = str(device_id or "").strip()
+        skey = str(session_key or "").strip()
+        if not dev:
+            raise ValueError("device_id is required")
+        if not skey:
+            raise ValueError("session_key is required")
+        incoming_gen = int(generation)
+        clamped_seq = max(0, int(last_seen_seq))
+        ts = float(time.time() if updated_at is None else updated_at)
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT device_id, session_key, generation, last_seen_seq, updated_at "
+                "FROM session_read_cursors WHERE device_id=? AND session_key=?",
+                (dev, skey),
+            ).fetchone()
+            if existing is not None:
+                existing_gen = int(existing["generation"])
+                existing_seq = int(existing["last_seen_seq"])
+                if incoming_gen < existing_gen or (
+                    incoming_gen == existing_gen and clamped_seq <= existing_seq
+                ):
+                    return self._decode_read_cursor_row(existing)
+            target_gen = max(1, incoming_gen) if existing is None else incoming_gen
+            conn.execute(
+                "INSERT INTO session_read_cursors "
+                "(device_id, session_key, generation, last_seen_seq, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(device_id, session_key) DO UPDATE SET "
+                "generation = CASE "
+                "    WHEN excluded.generation > session_read_cursors.generation "
+                "    THEN excluded.generation "
+                "    ELSE session_read_cursors.generation "
+                "END, "
+                "last_seen_seq = CASE "
+                "    WHEN excluded.generation > session_read_cursors.generation "
+                "    THEN excluded.last_seen_seq "
+                "    WHEN excluded.generation = session_read_cursors.generation "
+                "         AND excluded.last_seen_seq > session_read_cursors.last_seen_seq "
+                "    THEN excluded.last_seen_seq "
+                "    ELSE session_read_cursors.last_seen_seq "
+                "END, "
+                "updated_at = excluded.updated_at "
+                "WHERE excluded.generation > session_read_cursors.generation "
+                "   OR (excluded.generation = session_read_cursors.generation "
+                "       AND excluded.last_seen_seq > session_read_cursors.last_seen_seq)",
+                (dev, skey, target_gen, clamped_seq, ts),
+            )
+            row = conn.execute(
+                "SELECT device_id, session_key, generation, last_seen_seq, updated_at "
+                "FROM session_read_cursors WHERE device_id=? AND session_key=?",
+                (dev, skey),
+            ).fetchone()
+            conn.commit()
+            assert row is not None
+            return self._decode_read_cursor_row(row)
+
+    def get_read_cursors_for_device(
+        self,
+        device_id: str,
+        session_keys: list[str] | None = None,
+    ) -> dict[str, dict]:
+        dev = str(device_id or "").strip()
+        if not dev:
+            return {}
+        if session_keys is None:
+            with self._read_connect() as conn:
+                rows = conn.execute(
+                    "SELECT device_id, session_key, generation, last_seen_seq, updated_at "
+                    "FROM session_read_cursors WHERE device_id=?",
+                    (dev,),
+                ).fetchall()
+            return {
+                str(row["session_key"]): self._decode_read_cursor_row(row)
+                for row in rows
+            }
+        keys = list(dict.fromkeys(str(k).strip() for k in session_keys if str(k or "").strip()))
+        if not keys:
+            return {}
+        out: dict[str, dict] = {}
+        with self._read_connect() as conn:
+            for start in range(0, len(keys), 500):
+                batch = keys[start : start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    "SELECT device_id, session_key, generation, last_seen_seq, updated_at "
+                    f"FROM session_read_cursors WHERE device_id=? AND session_key IN ({placeholders})",
+                    (dev, *batch),
+                ).fetchall()
+                for row in rows:
+                    out[str(row["session_key"])] = self._decode_read_cursor_row(row)
+        return out
+
     def reconcile_ingest_source(self, session_key: str, source_identity: tuple[int, int],
                                 *, observed_size: int, force_reset: bool = False) -> tuple[int, int | None]:
         """Bind a cursor to the opened source file and detect replacements.
@@ -1908,11 +2078,12 @@ class SessionEventLog:
                     (session_key,),
                 ).fetchone()
                 if row is None:
+                    initial_gen = self._initial_generation_for_cursor(conn, session_key)
                     conn.execute(
                         "INSERT INTO ingest_cursors "
                         "(session_key, byte_offset, parser_version, generation, source_dev, source_ino) "
-                        "VALUES (?, 0, 1, 1, ?, ?)",
-                        (session_key, source_dev, source_ino),
+                        "VALUES (?, 0, 1, ?, ?, ?)",
+                        (session_key, initial_gen, source_dev, source_ino),
                     )
                     conn.commit()
                     result = (0, None)
@@ -1927,7 +2098,10 @@ class SessionEventLog:
                         or (stored_identity is not None and stored_identity != (source_dev, source_ino))
                     )
                     if must_reset:
-                        generation = max(1, int(row["generation"])) + 1
+                        generation = max(
+                            self._initial_generation_for_cursor(conn, session_key),
+                            max(1, int(row["generation"])) + 1,
+                        )
                         blob_names = self._blob_names_for_session(conn, session_key)
                         conn.execute(
                             "DELETE FROM session_event_raw_blobs WHERE session_key=?",
@@ -1955,11 +2129,7 @@ class SessionEventLog:
 
     def get_generation(self, session_key: str) -> int:
         with self._read_connect() as conn:
-            row = conn.execute(
-                "SELECT generation FROM ingest_cursors WHERE session_key=?",
-                (session_key,),
-            ).fetchone()
-            return max(1, int(row["generation"])) if row else 1
+            return self._current_generation_locked(conn, session_key)
 
     def prepare_ingest(self, session_key: str, parser_version: int) -> int:
         """Return the cursor for this parser. A parser change rebuilds the
@@ -1975,15 +2145,20 @@ class SessionEventLog:
                     (session_key,),
                 ).fetchone()
                 if row is None:
+                    initial_gen = self._initial_generation_for_cursor(conn, session_key)
                     conn.execute(
                         "INSERT INTO ingest_cursors "
-                        "(session_key, byte_offset, parser_version, generation) VALUES (?, 0, ?, 1)",
-                        (session_key, version),
+                        "(session_key, byte_offset, parser_version, generation) VALUES (?, 0, ?, ?)",
+                        (session_key, version, initial_gen),
                     )
                     conn.commit()
                 elif int(row["parser_version"]) == version:
                     result = int(row["byte_offset"])
                 else:
+                    next_gen = max(
+                        self._initial_generation_for_cursor(conn, session_key),
+                        max(1, int(row["generation"])) + 1,
+                    )
                     blob_names = self._blob_names_for_session(conn, session_key)
                     conn.execute(
                         "DELETE FROM session_event_raw_blobs WHERE session_key=?",
@@ -1994,7 +2169,7 @@ class SessionEventLog:
                     conn.execute(
                         "UPDATE ingest_cursors SET byte_offset=0, parser_version=?, generation=? "
                         "WHERE session_key=?",
-                        (version, max(1, int(row["generation"])) + 1, session_key),
+                        (version, next_gen, session_key),
                     )
                     conn.commit()
             self._remove_blob_files(blob_names)
@@ -2009,7 +2184,12 @@ class SessionEventLog:
                     "SELECT generation FROM ingest_cursors WHERE session_key=?",
                     (session_key,),
                 ).fetchone()
-                generation = max(1, int(row["generation"])) + 1 if row else 2
+                floor_next = self._initial_generation_for_cursor(conn, session_key)
+                generation = (
+                    max(floor_next, max(1, int(row["generation"])) + 1)
+                    if row is not None
+                    else max(2, floor_next)
+                )
                 blob_names = self._blob_names_for_session(conn, session_key)
                 conn.execute(
                     "DELETE FROM session_event_raw_blobs WHERE session_key=?",
@@ -2035,10 +2215,11 @@ class SessionEventLog:
 
     def set_ingest_offset(self, session_key: str, byte_offset: int) -> None:
         with self._lock, self._connect() as conn:
+            init_gen = self._initial_generation_for_cursor(conn, session_key)
             conn.execute(
-                "INSERT INTO ingest_cursors (session_key, byte_offset) VALUES (?, ?)"
+                "INSERT INTO ingest_cursors (session_key, byte_offset, generation) VALUES (?, ?, ?)"
                 " ON CONFLICT(session_key) DO UPDATE SET byte_offset=excluded.byte_offset",
-                (session_key, int(byte_offset)),
+                (session_key, int(byte_offset), init_gen),
             )
             conn.commit()
 
@@ -2066,6 +2247,14 @@ class SessionEventLog:
                     conn.execute("DELETE FROM session_events WHERE session_key=?", (session_key,))
                     self._clear_usage_locked(conn, session_key)
                     conn.execute("DELETE FROM ingest_cursors WHERE session_key=?", (session_key,))
+                    conn.execute(
+                        "DELETE FROM session_generation_floors WHERE session_key=?",
+                        (session_key,),
+                    )
+                    conn.execute(
+                        "DELETE FROM session_read_cursors WHERE session_key=?",
+                        (session_key,),
+                    )
                     conn.commit()
                     try:
                         checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
@@ -2157,6 +2346,7 @@ class SessionEventLog:
                 def _evict_session(session_key: str, row_count: int) -> None:
                     nonlocal pruned_sessions, pruned_events
                     blob_names.extend(self._blob_names_for_session(conn, session_key))
+                    self._record_generation_floor_locked(conn, session_key)
                     conn.execute(
                         "DELETE FROM session_event_raw_blobs WHERE session_key=?",
                         (session_key,),

@@ -1,0 +1,907 @@
+import AppKit
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+
+struct ShareableDisplayDescriptor: Codable, Equatable, Sendable {
+    var displayID: UInt32
+    var title: String
+    var widthPt: Int
+    var heightPt: Int
+    var backingScale: Double
+    var isMain: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case displayID = "display_id"
+        case title
+        case widthPt = "width_pt"
+        case heightPt = "height_pt"
+        case backingScale = "backing_scale"
+        case isMain = "is_main"
+    }
+}
+
+struct ShareableWindowDescriptor: Codable, Equatable, Sendable {
+    var windowID: UInt32
+    var title: String
+    var appName: String
+    var bundleID: String
+    var widthPt: Int
+    var heightPt: Int
+    var ownerPID: Int32
+    var isOnScreen: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case windowID = "window_id"
+        case title
+        case appName = "app_name"
+        case bundleID = "bundle_id"
+        case widthPt = "width_pt"
+        case heightPt = "height_pt"
+        case ownerPID = "owner_pid"
+        case isOnScreen = "is_on_screen"
+    }
+}
+
+struct ScreenSourcesCatalog: Codable, Equatable, Sendable {
+    var screenRecordingState: String
+    var accessibilityState: String
+    var postEventState: String
+    var macLocked: Bool
+    var displays: [ShareableDisplayDescriptor]
+    var windows: [ShareableWindowDescriptor]
+
+    enum CodingKeys: String, CodingKey {
+        case screenRecordingState = "screen_recording_state"
+        case accessibilityState = "accessibility_state"
+        case postEventState = "post_event_state"
+        case macLocked = "mac_locked"
+        case displays
+        case windows
+    }
+}
+
+enum ScreenCaptureTargetSelection: Equatable, Sendable {
+    case display(UInt32)
+    case window(UInt32)
+}
+
+/// Zero-copy `ScreenCaptureKit` capture coordinator with:
+/// - `showsCursor = false` + 60 Hz out-of-band cursor position/shape streaming
+/// - Physical Mac mouse movement detection (`eventSourceUserData` check)
+/// - Every-frame `SCStreamFrameInfo` attachment inspection (`dirtyRects`, `contentRect`, `contentScale`, `scaleFactor`)
+/// - Graceful `SCFrameStatus` pause/resume (`idle`, `blank`, `suspended`) + immediate `didStopWithError` TCC revocation signal
+/// - Thermal / Low Power Mode / viewport / DERP adaptive reconfiguration without resetting `SCStream` on bitrate-only steps
+final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    struct Callbacks: Sendable {
+        var onVideoFrame: @Sendable (Data) -> Void
+        var onCursorFrame: @Sendable (Data) -> Void
+        var onStatusChanged: @Sendable (ScreenStreamStatusMessage) -> Void
+        var onGeometryUpdated: @Sendable (ShareTargetContext) -> Void
+        var onPhysicalMacMouseMove: @Sendable () -> Void
+        var isLocalOverrideActive: @Sendable () -> Bool
+    }
+
+    private let captureQueue = DispatchQueue(label: "dev.pairling.automation.sc-capture", qos: .userInteractive)
+    private let cursorQueue = DispatchQueue(label: "dev.pairling.automation.cursor", qos: .userInteractive)
+    private let stateLock = NSLock()
+
+    private let target: ScreenCaptureTargetSelection
+    private let encoder: HardwareScreenEncoder
+    private let callbacks: Callbacks
+
+    private var scStream: SCStream?
+    private var cursorTimer: DispatchSourceTimer?
+    private var globalMouseMonitor: Any?
+    private var thermalObserver: NSObjectProtocol?
+    private var powerObserver: NSObjectProtocol?
+
+    private var isStopped = false
+    private var isClientPaused = false
+    private var currentStreamState = "starting"
+    private var controlMode = "view_only"
+    private var frameRevision: UInt64 = 1
+
+    private var resolvedTargetContext: ShareTargetContext?
+    private var baseWidthPx: Int = 1920
+    private var baseHeightPx: Int = 1080
+    private var appliedCaptureWidthPx: Int = 0
+    private var appliedCaptureHeightPx: Int = 0
+    private var appliedCaptureFPS: Int = 0
+    private var appliedCapture444: Bool = false
+
+    private var adaptiveInputs: AdaptiveStreamInputs
+    private var currentAdaptiveTarget: AdaptiveStreamTarget
+    private var lastWindowBoundsQueryUptime: TimeInterval = 0
+    private var cachedWindowOriginPt: CGPoint = .zero
+
+    private var lastSentCursorNormX: Float = -1
+    private var lastSentCursorNormY: Float = -1
+    private var lastSentCursorKind: ScreenCursorKind = .arrow
+    private var lastSentCursorVisible = true
+    private var lastSentLocalOverride = false
+
+    init(
+        target: ScreenCaptureTargetSelection,
+        preferredCodec: ScreenVideoCodecKind,
+        qualityPreset: String,
+        highSharpness444: Bool,
+        routeMode: String,
+        callbacks: Callbacks
+    ) {
+        self.target = target
+        self.callbacks = callbacks
+        let initialInputs = AdaptiveStreamInputs(
+            baseWidthPx: 1920,
+            baseHeightPx: 1080,
+            qualityPreset: qualityPreset,
+            highSharpness444: highSharpness444,
+            routeMode: routeMode,
+            macThermalLevel: Self.currentMacThermalLevel(),
+            macLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            clientThermalLevel: 0,
+            clientLowPowerMode: false,
+            viewportWidthPx: nil,
+            viewportHeightPx: nil,
+            zoomScale: 1.0,
+            clientMaxFPS: nil,
+            clientMaxBitrateBps: nil
+        )
+        self.adaptiveInputs = initialInputs
+        self.currentAdaptiveTarget = AdaptiveStreamPolicy.computeTarget(for: initialInputs)
+        self.encoder = HardwareScreenEncoder(preferredCodec: preferredCodec) { wireFrame in
+            callbacks.onVideoFrame(wireFrame)
+        }
+        super.init()
+    }
+
+    deinit {
+        stop()
+    }
+
+    // MARK: - Source Enumeration
+
+    static func enumerateSources(macLocked: Bool) async -> ScreenSourcesCatalog {
+        let screenGranted = CGPreflightScreenCaptureAccess()
+        let controlPerms = InteractiveInputInjector.hasMacControlPermissions(prompt: false)
+        let axState = controlPerms.accessibilityGranted ? "granted" : "not_granted"
+        let postState = controlPerms.postEventGranted ? "granted" : "not_granted"
+
+        guard screenGranted, !macLocked else {
+            return ScreenSourcesCatalog(
+                screenRecordingState: screenGranted ? "granted" : "not_granted",
+                accessibilityState: axState,
+                postEventState: postState,
+                macLocked: macLocked,
+                displays: [],
+                windows: []
+            )
+        }
+
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                true,
+                onScreenWindowsOnly: true
+            )
+            let mainDisplayID = CGMainDisplayID()
+            var displays: [ShareableDisplayDescriptor] = []
+            for display in content.displays {
+                let scale = Self.backingScale(for: display.displayID)
+                let isMain = (display.displayID == mainDisplayID)
+                let title = Self.displayTitle(for: display.displayID, isMain: isMain, index: displays.count + 1)
+                displays.append(ShareableDisplayDescriptor(
+                    displayID: display.displayID,
+                    title: title,
+                    widthPt: display.width,
+                    heightPt: display.height,
+                    backingScale: scale,
+                    isMain: isMain
+                ))
+            }
+
+            let ownPID = getpid()
+            var windows: [ShareableWindowDescriptor] = []
+            for window in content.windows {
+                guard window.isOnScreen,
+                      window.windowLayer == 0,
+                      window.frame.width >= 120,
+                      window.frame.height >= 90 else {
+                    continue
+                }
+                let pid = window.owningApplication?.processID ?? 0
+                if pid == ownPID { continue }
+                let appName = window.owningApplication?.applicationName ?? "App"
+                let bundleID = window.owningApplication?.bundleIdentifier ?? ""
+                let rawTitle = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayTitle = rawTitle.isEmpty ? appName : "\(appName) — \(rawTitle)"
+                windows.append(ShareableWindowDescriptor(
+                    windowID: window.windowID,
+                    title: displayTitle,
+                    appName: appName,
+                    bundleID: bundleID,
+                    widthPt: Int(window.frame.width.rounded()),
+                    heightPt: Int(window.frame.height.rounded()),
+                    ownerPID: pid,
+                    isOnScreen: window.isOnScreen
+                ))
+            }
+
+            return ScreenSourcesCatalog(
+                screenRecordingState: "granted",
+                accessibilityState: axState,
+                postEventState: postState,
+                macLocked: false,
+                displays: displays,
+                windows: windows
+            )
+        } catch {
+            return ScreenSourcesCatalog(
+                screenRecordingState: "not_granted",
+                accessibilityState: axState,
+                postEventState: postState,
+                macLocked: macLocked,
+                displays: [],
+                windows: []
+            )
+        }
+    }
+
+    // MARK: - Start / Reconfigure / Stop
+
+    func start() async throws {
+        guard CGPreflightScreenCaptureAccess() else {
+            _ = CGRequestScreenCaptureAccess()
+            throw AutomationValidationError(code: .macPermissionsNeeded)
+        }
+
+        let content = try await SCShareableContent.excludingDesktopWindows(
+            true,
+            onScreenWindowsOnly: false
+        )
+
+        let filter: SCContentFilter
+        let initialGeometry: CapturedFrameGeometry
+        let targetKind: ShareTargetContext.Kind
+
+        switch target {
+        case .display(let requestedID):
+            let chosen = content.displays.first(where: { $0.displayID == requestedID })
+                ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                ?? content.displays.first
+            guard let display = chosen else {
+                throw AutomationValidationError(code: .operationUnavailable)
+            }
+            let bounds = CGDisplayBounds(display.displayID)
+            let scale = Float(Self.backingScale(for: display.displayID))
+            filter = SCContentFilter(display: display, excludingWindows: [])
+            initialGeometry = CapturedFrameGeometry(
+                frameRevision: 1,
+                sourceOriginXPt: Float(bounds.origin.x),
+                sourceOriginYPt: Float(bounds.origin.y),
+                sourceWidthPt: Float(bounds.width),
+                sourceHeightPt: Float(bounds.height),
+                backingScale: scale,
+                contentRectNorm: .full,
+                ptsNanoseconds: 0
+            )
+            targetKind = .display(display.displayID)
+            baseWidthPx = max(320, Int((bounds.width * CGFloat(scale)).rounded()) & ~1)
+            baseHeightPx = max(240, Int((bounds.height * CGFloat(scale)).rounded()) & ~1)
+
+        case .window(let windowID):
+            guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
+                throw AutomationValidationError(code: .operationUnavailable)
+            }
+            let frame = window.frame
+            let scale = Float(NSScreen.main?.backingScaleFactor ?? 2.0)
+            let ownerPID = window.owningApplication?.processID ?? 0
+            filter = SCContentFilter(desktopIndependentWindow: window)
+            cachedWindowOriginPt = frame.origin
+            initialGeometry = CapturedFrameGeometry(
+                frameRevision: 1,
+                sourceOriginXPt: Float(frame.origin.x),
+                sourceOriginYPt: Float(frame.origin.y),
+                sourceWidthPt: Float(frame.width),
+                sourceHeightPt: Float(frame.height),
+                backingScale: scale,
+                contentRectNorm: .full,
+                ptsNanoseconds: 0
+            )
+            targetKind = .window(windowID: window.windowID, ownerPID: ownerPID)
+            baseWidthPx = max(320, Int((frame.width * CGFloat(scale)).rounded()) & ~1)
+            baseHeightPx = max(240, Int((frame.height * CGFloat(scale)).rounded()) & ~1)
+        }
+
+        let targetSpec = prepareInitialCaptureState(
+            targetKind: targetKind,
+            initialGeometry: initialGeometry,
+            baseWidthPx: baseWidthPx,
+            baseHeightPx: baseHeightPx
+        )
+
+        encoder.configureOrUpdate(target: targetSpec)
+
+        let config = Self.makeStreamConfiguration(for: targetSpec)
+        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+        try await stream.startCapture()
+
+        guard commitStartedStream(stream) else {
+            try? await stream.stopCapture()
+            return
+        }
+
+        installEnvironmentAndMouseObservers()
+        startCursorSampler()
+        emitStatusMessage()
+    }
+
+    private func prepareInitialCaptureState(
+        targetKind: ShareTargetContext.Kind,
+        initialGeometry: CapturedFrameGeometry,
+        baseWidthPx: Int,
+        baseHeightPx: Int
+    ) -> AdaptiveStreamTarget {
+        stateLock.lock()
+        adaptiveInputs.baseWidthPx = baseWidthPx
+        adaptiveInputs.baseHeightPx = baseHeightPx
+        let targetSpec = AdaptiveStreamPolicy.computeTarget(for: adaptiveInputs)
+        currentAdaptiveTarget = targetSpec
+        let context = ShareTargetContext(kind: targetKind, geometry: initialGeometry)
+        resolvedTargetContext = context
+        appliedCaptureWidthPx = targetSpec.widthPx
+        appliedCaptureHeightPx = targetSpec.heightPx
+        appliedCaptureFPS = targetSpec.fps
+        appliedCapture444 = targetSpec.use444
+        stateLock.unlock()
+        callbacks.onGeometryUpdated(context)
+        return targetSpec
+    }
+
+    private func commitStartedStream(_ stream: SCStream) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if isStopped {
+            return false
+        }
+        scStream = stream
+        currentStreamState = "streaming"
+        return true
+    }
+
+    func requestKeyframe() {
+        encoder.requestKeyframe()
+    }
+
+    func setControlMode(_ controlling: Bool) {
+        stateLock.lock()
+        controlMode = controlling ? "controlling" : "view_only"
+        stateLock.unlock()
+        emitStatusMessage()
+    }
+
+    func applyClientControl(_ control: ScreenClientControlMessage) {
+        switch control.type {
+        case "pli":
+            encoder.requestKeyframe()
+        case "pause":
+            stateLock.lock()
+            isClientPaused = true
+            stateLock.unlock()
+        case "resume":
+            stateLock.lock()
+            isClientPaused = false
+            stateLock.unlock()
+            encoder.requestKeyframe()
+        case "viewport", "quality", "device_state":
+            stateLock.lock()
+            if let vw = control.viewportWidthPx, vw > 0 { adaptiveInputs.viewportWidthPx = vw }
+            if let vh = control.viewportHeightPx, vh > 0 { adaptiveInputs.viewportHeightPx = vh }
+            if let z = control.zoomScale, z > 0 { adaptiveInputs.zoomScale = z }
+            if let preset = control.preset, !preset.isEmpty { adaptiveInputs.qualityPreset = preset }
+            if let fps = control.maxFPS, fps > 0 { adaptiveInputs.clientMaxFPS = fps }
+            if let bps = control.maxBitrateBps, bps > 0 { adaptiveInputs.clientMaxBitrateBps = bps }
+            if let use444 = control.highSharpness444 { adaptiveInputs.highSharpness444 = use444 }
+            if let th = control.thermalState { adaptiveInputs.clientThermalLevel = max(0, min(3, th)) }
+            if let lpm = control.lowPowerMode { adaptiveInputs.clientLowPowerMode = lpm }
+            if let route = control.routeHint, !route.isEmpty { adaptiveInputs.routeMode = route }
+            stateLock.unlock()
+            recomputeAndApplyAdaptiveTarget()
+        default:
+            break
+        }
+    }
+
+    func setRouteMode(_ routeMode: String) {
+        stateLock.lock()
+        guard adaptiveInputs.routeMode != routeMode else {
+            stateLock.unlock()
+            return
+        }
+        adaptiveInputs.routeMode = routeMode
+        stateLock.unlock()
+        recomputeAndApplyAdaptiveTarget()
+    }
+
+    func emitNoticeStatus(code: String, message: String, clipboardText: String? = nil) {
+        emitStatusMessage(noticeCode: code, noticeMessage: message, clipboardText: clipboardText)
+    }
+
+    func stop() {
+        stateLock.lock()
+        if isStopped {
+            stateLock.unlock()
+            return
+        }
+        isStopped = true
+        let activeStream = scStream
+        scStream = nil
+        let activeCursorTimer = cursorTimer
+        cursorTimer = nil
+        let mouseMonitor = globalMouseMonitor
+        globalMouseMonitor = nil
+        let thermObs = thermalObserver
+        thermalObserver = nil
+        let pwrObs = powerObserver
+        powerObserver = nil
+        stateLock.unlock()
+
+        activeCursorTimer?.cancel()
+        if let mouseMonitor {
+            DispatchQueue.main.async {
+                NSEvent.removeMonitor(mouseMonitor)
+            }
+        }
+        if let thermObs {
+            NotificationCenter.default.removeObserver(thermObs)
+        }
+        if let pwrObs {
+            NotificationCenter.default.removeObserver(pwrObs)
+        }
+        if let activeStream {
+            try? activeStream.removeStreamOutput(self, type: .screen)
+            activeStream.stopCapture { _ in }
+        }
+        encoder.stop()
+    }
+
+    // MARK: - SCStreamOutput & SCStreamDelegate
+
+    func stream(
+        _ stream: SCStream,
+        didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+        of outputType: SCStreamOutputType
+    ) {
+        guard outputType == .screen else { return }
+
+        stateLock.lock()
+        let stopped = isStopped
+        let paused = isClientPaused
+        stateLock.unlock()
+        if stopped || paused { return }
+
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer,
+            createIfNecessary: false
+        ) as? [[SCStreamFrameInfo: Any]],
+              let info = attachments.first,
+              let rawStatus = info[.status] as? Int,
+              let status = SCFrameStatus(rawValue: rawStatus) else {
+            return
+        }
+
+        switch status {
+        case .idle, .started:
+            return
+        case .blank:
+            transitionStreamStateIfNeeded("paused_blank")
+            return
+        case .suspended:
+            transitionStreamStateIfNeeded("paused_suspended")
+            return
+        case .stopped:
+            transitionStreamStateIfNeeded("window_closed")
+            return
+        case .complete:
+            if transitionStreamStateIfNeeded("streaming") {
+                encoder.requestKeyframe()
+            }
+        @unknown default:
+            return
+        }
+
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isNumeric else { return }
+        let ptsNs = CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .default).value
+
+        let geometryResult = extractAndUpdateGeometry(info: info, pixelBuffer: pixelBuffer, ptsNanoseconds: ptsNs)
+        if !geometryResult.geometryChanged,
+           let dirtyRects = info[.dirtyRects] as? [NSDictionary],
+           dirtyRects.isEmpty {
+            return
+        }
+
+        encoder.submitCapturedFrame(pixelBuffer: pixelBuffer, geometry: geometryResult.geometry)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        stateLock.lock()
+        let alreadyStopped = isStopped
+        if !alreadyStopped {
+            currentStreamState = "tcc_revoked"
+        }
+        stateLock.unlock()
+        if !alreadyStopped {
+            emitStatusMessage(
+                noticeCode: "tcc_revoked",
+                noticeMessage: "Screen capture stopped on the Mac (\(error.localizedDescription))."
+            )
+            stop()
+        }
+    }
+
+    // MARK: - Private Helpers
+
+    private func extractAndUpdateGeometry(
+        info: [SCStreamFrameInfo: Any],
+        pixelBuffer: CVPixelBuffer,
+        ptsNanoseconds: Int64
+    ) -> (geometry: CapturedFrameGeometry, geometryChanged: Bool) {
+        let bufW = Float(max(1, CVPixelBufferGetWidth(pixelBuffer)))
+        let bufH = Float(max(1, CVPixelBufferGetHeight(pixelBuffer)))
+        let scaleFactor = (info[.scaleFactor] as? NSNumber)?.floatValue
+        let contentScale = (info[.contentScale] as? NSNumber)?.floatValue
+
+        var parsedContentRectPt: CGRect?
+        if let rectDict = info[.contentRect] as? NSDictionary {
+            var rect = CGRect.zero
+            if CGRectMakeWithDictionaryRepresentation(rectDict, &rect), rect.width > 0, rect.height > 0 {
+                parsedContentRectPt = rect
+            }
+        }
+
+        stateLock.lock()
+        guard var currentCtx = resolvedTargetContext else {
+            stateLock.unlock()
+            return (
+                CapturedFrameGeometry(
+                    frameRevision: 1,
+                    sourceOriginXPt: 0,
+                    sourceOriginYPt: 0,
+                    sourceWidthPt: bufW,
+                    sourceHeightPt: bufH,
+                    backingScale: scaleFactor ?? 2.0,
+                    contentRectNorm: .full,
+                    ptsNanoseconds: ptsNanoseconds
+                ),
+                false
+            )
+        }
+
+        var g = currentCtx.geometry
+        let nextScale = scaleFactor ?? g.backingScale
+        var nextOriginX = g.sourceOriginXPt
+        var nextOriginY = g.sourceOriginYPt
+        var nextWidthPt = g.sourceWidthPt
+        var nextHeightPt = g.sourceHeightPt
+        var normRect = NormalizedRect.full
+
+        if let contentRect = parsedContentRectPt {
+            let effScale = contentScale ?? nextScale
+            let pxX = Float(contentRect.origin.x) * effScale
+            let pxY = Float(contentRect.origin.y) * effScale
+            let pxW = Float(contentRect.width) * effScale
+            let pxH = Float(contentRect.height) * effScale
+            normRect = NormalizedRect(
+                x: max(0, min(1, pxX / bufW)),
+                y: max(0, min(1, pxY / bufH)),
+                width: max(0.01, min(1, pxW / bufW)),
+                height: max(0.01, min(1, pxH / bufH))
+            )
+            if case .window = currentCtx.kind {
+                nextWidthPt = Float(contentRect.width)
+                nextHeightPt = Float(contentRect.height)
+            }
+        }
+
+        if case let .window(windowID, _) = currentCtx.kind {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let sizeChanged = abs(nextWidthPt - g.sourceWidthPt) > 0.5 || abs(nextHeightPt - g.sourceHeightPt) > 0.5
+            if sizeChanged || (nowUptime - lastWindowBoundsQueryUptime) >= 0.25 {
+                lastWindowBoundsQueryUptime = nowUptime
+                if let bounds = Self.queryWindowBounds(windowID: windowID) {
+                    cachedWindowOriginPt = bounds.origin
+                    nextOriginX = Float(bounds.origin.x)
+                    nextOriginY = Float(bounds.origin.y)
+                    nextWidthPt = Float(bounds.width)
+                    nextHeightPt = Float(bounds.height)
+                }
+            } else {
+                nextOriginX = Float(cachedWindowOriginPt.x)
+                nextOriginY = Float(cachedWindowOriginPt.y)
+            }
+        }
+
+        let changed = abs(nextOriginX - g.sourceOriginXPt) > 0.5
+            || abs(nextOriginY - g.sourceOriginYPt) > 0.5
+            || abs(nextWidthPt - g.sourceWidthPt) > 0.5
+            || abs(nextHeightPt - g.sourceHeightPt) > 0.5
+            || abs(nextScale - g.backingScale) > 0.05
+
+        if changed {
+            frameRevision &+= 1
+            let newBaseW = max(320, Int((nextWidthPt * nextScale).rounded()) & ~1)
+            let newBaseH = max(240, Int((nextHeightPt * nextScale).rounded()) & ~1)
+            adaptiveInputs.baseWidthPx = newBaseW
+            adaptiveInputs.baseHeightPx = newBaseH
+        }
+
+        g.frameRevision = frameRevision
+        g.sourceOriginXPt = nextOriginX
+        g.sourceOriginYPt = nextOriginY
+        g.sourceWidthPt = nextWidthPt
+        g.sourceHeightPt = nextHeightPt
+        g.backingScale = nextScale
+        g.contentRectNorm = normRect
+        g.ptsNanoseconds = ptsNanoseconds
+        currentCtx.geometry = g
+        resolvedTargetContext = currentCtx
+        stateLock.unlock()
+
+        if changed {
+            callbacks.onGeometryUpdated(currentCtx)
+            recomputeAndApplyAdaptiveTarget()
+        }
+        return (g, changed)
+    }
+
+    @discardableResult
+    private func transitionStreamStateIfNeeded(_ nextState: String) -> Bool {
+        stateLock.lock()
+        let changed = (currentStreamState != nextState)
+        currentStreamState = nextState
+        stateLock.unlock()
+        if changed {
+            emitStatusMessage()
+        }
+        return changed
+    }
+
+    private func recomputeAndApplyAdaptiveTarget() {
+        stateLock.lock()
+        let nextTarget = AdaptiveStreamPolicy.computeTarget(for: adaptiveInputs)
+        let prevTarget = currentAdaptiveTarget
+        currentAdaptiveTarget = nextTarget
+        let stream = scStream
+        let needsSCStreamUpdate = (nextTarget.widthPx != appliedCaptureWidthPx)
+            || (nextTarget.heightPx != appliedCaptureHeightPx)
+            || (nextTarget.fps != appliedCaptureFPS)
+            || (nextTarget.use444 != appliedCapture444)
+        if needsSCStreamUpdate {
+            appliedCaptureWidthPx = nextTarget.widthPx
+            appliedCaptureHeightPx = nextTarget.heightPx
+            appliedCaptureFPS = nextTarget.fps
+            appliedCapture444 = nextTarget.use444
+        }
+        stateLock.unlock()
+
+        // Always update VTCompressionSession live via VTSessionSetProperty (never torn down on bitrate-only steps!).
+        if nextTarget != prevTarget {
+            encoder.configureOrUpdate(target: nextTarget)
+            emitStatusMessage()
+        }
+
+        // Only update SCStreamConfiguration when capture dimensions, FPS ceiling, or pixel format changed.
+        if needsSCStreamUpdate, let stream {
+            let newConfig = Self.makeStreamConfiguration(for: nextTarget)
+            stream.updateConfiguration(newConfig) { _ in }
+        }
+    }
+
+    private func emitStatusMessage(
+        noticeCode: String? = nil,
+        noticeMessage: String? = nil,
+        clipboardText: String? = nil
+    ) {
+        stateLock.lock()
+        let msg = ScreenStreamStatusMessage(
+            state: currentStreamState,
+            controlMode: controlMode,
+            localPointerOverride: callbacks.isLocalOverrideActive(),
+            noticeCode: noticeCode,
+            noticeMessage: noticeMessage,
+            frameRevision: frameRevision,
+            targetFPS: currentAdaptiveTarget.fps,
+            targetBitrateBps: currentAdaptiveTarget.bitrateBps,
+            encodedWidth: currentAdaptiveTarget.widthPx,
+            encodedHeight: currentAdaptiveTarget.heightPx,
+            routeMode: adaptiveInputs.routeMode,
+            clipboardText: clipboardText
+        )
+        stateLock.unlock()
+        callbacks.onStatusChanged(msg)
+    }
+
+    private func installEnvironmentAndMouseObservers() {
+        let thermObs = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.adaptiveInputs.macThermalLevel = Self.currentMacThermalLevel()
+            self.stateLock.unlock()
+            self.recomputeAndApplyAdaptiveTarget()
+        }
+
+        let pwrObs = NotificationCenter.default.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.adaptiveInputs.macLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+            self.stateLock.unlock()
+            self.recomputeAndApplyAdaptiveTarget()
+        }
+
+        stateLock.lock()
+        thermalObserver = thermObs
+        powerObserver = pwrObs
+        stateLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let monitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+            ) { [weak self] event in
+                guard let self else { return }
+                let userData = event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
+                if userData != InteractiveInputInjector.pairlingEventUserData {
+                    self.callbacks.onPhysicalMacMouseMove()
+                }
+            }
+            self.stateLock.lock()
+            if self.isStopped {
+                self.stateLock.unlock()
+                if let monitor { NSEvent.removeMonitor(monitor) }
+            } else {
+                self.globalMouseMonitor = monitor
+                self.stateLock.unlock()
+            }
+        }
+    }
+
+    private func startCursorSampler() {
+        let timer = DispatchSource.makeTimerSource(queue: cursorQueue)
+        timer.schedule(deadline: .now() + .milliseconds(16), repeating: .milliseconds(16), leeway: .milliseconds(4))
+        timer.setEventHandler { [weak self] in
+            self?.sampleAndEmitCursor()
+        }
+        stateLock.lock()
+        cursorTimer = timer
+        stateLock.unlock()
+        timer.resume()
+    }
+
+    private func sampleAndEmitCursor() {
+        stateLock.lock()
+        if isStopped || isClientPaused || currentStreamState != "streaming" {
+            stateLock.unlock()
+            return
+        }
+        guard let ctx = resolvedTargetContext else {
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
+
+        guard let globalPt = CGEvent(source: nil)?.location else { return }
+        let g = ctx.geometry
+        let w = max(1.0, g.sourceWidthPt)
+        let h = max(1.0, g.sourceHeightPt)
+        let relX = (Float(globalPt.x) - g.sourceOriginXPt) / w
+        let relY = (Float(globalPt.y) - g.sourceOriginYPt) / h
+        let inside = (relX >= 0.0 && relX <= 1.0 && relY >= 0.0 && relY <= 1.0)
+        let clampedX = max(0.0, min(1.0, relX))
+        let clampedY = max(0.0, min(1.0, relY))
+        let localOverride = callbacks.isLocalOverrideActive()
+        let kind: ScreenCursorKind = .arrow
+
+        let moved = abs(clampedX - lastSentCursorNormX) > 0.0004 || abs(clampedY - lastSentCursorNormY) > 0.0004
+        let metaChanged = (inside != lastSentCursorVisible)
+            || (kind != lastSentCursorKind)
+            || (localOverride != lastSentLocalOverride)
+
+        guard moved || metaChanged else { return }
+        lastSentCursorNormX = clampedX
+        lastSentCursorNormY = clampedY
+        lastSentCursorVisible = inside
+        lastSentCursorKind = kind
+        lastSentLocalOverride = localOverride
+
+        let update = ScreenCursorUpdate(
+            visible: inside,
+            localOverrideActive: localOverride,
+            kind: kind,
+            normX: clampedX,
+            normY: clampedY,
+            hotspotX: 0,
+            hotspotY: 0,
+            pixelWidth: 0,
+            pixelHeight: 0,
+            rgbaPixels: nil
+        )
+        callbacks.onCursorFrame(update.encode())
+    }
+
+    private static func makeStreamConfiguration(for target: AdaptiveStreamTarget) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = target.widthPx
+        config.height = target.heightPx
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, target.fps)))
+        config.pixelFormat = target.use444
+            ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.queueDepth = 5
+        config.showsCursor = false
+        config.capturesAudio = false
+        config.scalesToFit = true
+        config.preservesAspectRatio = true
+        config.colorSpaceName = CGColorSpace.itur_709
+        config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+        return config
+    }
+
+    private static func queryWindowBounds(windowID: CGWindowID) -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let entry = list.first,
+              let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary else {
+            return nil
+        }
+        var rect = CGRect.zero
+        guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) else { return nil }
+        return rect
+    }
+
+    private static func backingScale(for displayID: CGDirectDisplayID) -> Double {
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               num.uint32Value == displayID {
+                return Double(screen.backingScaleFactor)
+            }
+        }
+        return Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+    }
+
+    private static func displayTitle(for displayID: CGDirectDisplayID, isMain: Bool, index: Int) -> String {
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               num.uint32Value == displayID {
+                let localized = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !localized.isEmpty {
+                    return isMain ? "\(localized) (Main)" : localized
+                }
+            }
+        }
+        return isMain ? "Main Display" : "Display \(index)"
+    }
+
+    private static func currentMacThermalLevel() -> Int {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: 0
+        case .fair: 1
+        case .serious: 2
+        case .critical: 3
+        @unknown default: 0
+        }
+    }
+}

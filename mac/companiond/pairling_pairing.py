@@ -80,13 +80,64 @@ if _psk is None:
     )
 
 
-DEFAULT_PAIR_TTL_SECONDS = 180
+DEFAULT_PAIR_TTL_SECONDS = 600
 MIN_PAIR_TTL_SECONDS = 60
-MAX_PAIR_TTL_SECONDS = 300
+MAX_PAIR_TTL_SECONDS = 1800
 PAIR_RECORD_PRUNE_SCAN_LIMIT = 256
 PAIR_RECORD_PRUNE_DELETE_LIMIT = 128
 PAIR_RECORD_MAX_BYTES = 64 * 1024
-PENDING_CLAIM_TTL_SECONDS = 180
+PENDING_CLAIM_TTL_SECONDS = 600
+SE_REAUTH_DOMAIN_V1 = "pairling.se-reauth.v1"
+
+
+def build_se_reauth_signing_message(
+    *,
+    install_id: str,
+    device_id: str,
+    repair_tailnet_node: bool,
+    challenge: str,
+) -> bytes:
+    """Domain-separated SE reauth payload binding Mac install, device, and repair intent."""
+    repair_flag = "1" if repair_tailnet_node else "0"
+    return (
+        f"{SE_REAUTH_DOMAIN_V1}\n{install_id}\n{device_id}\n{repair_flag}\n{challenge}"
+    ).encode("utf-8")
+
+
+def render_qr_halfblocks(
+    dark_rows: list[list[bool]] | tuple[tuple[bool, ...], ...],
+    *,
+    quiet_zone: int = 1,
+    ansi: bool = True,
+) -> str:
+    """Pack two QR rows per terminal line using Unicode half-blocks (█, ▀, ▄, space)."""
+    height = len(dark_rows)
+    width = len(dark_rows[0]) if height > 0 else 0
+    qz = max(0, int(quiet_zone))
+
+    def is_dark(x: int, y: int) -> bool:
+        return 0 <= y < height and 0 <= x < width and bool(dark_rows[y][x])
+
+    lines: list[str] = []
+    for y in range(-qz, height + qz, 2):
+        chars: list[str] = []
+        for x in range(-qz, width + qz):
+            top = is_dark(x, y)
+            bottom = is_dark(x, y + 1)
+            if top and bottom:
+                chars.append("\u2588")
+            elif top:
+                chars.append("\u2580")
+            elif bottom:
+                chars.append("\u2584")
+            else:
+                chars.append(" ")
+        body = "".join(chars)
+        if ansi:
+            lines.append(f"\x1b[30;107m{body}\x1b[0m")
+        else:
+            lines.append(body)
+    return "\n".join(lines)
 PAIR_CLAIM_REQUEST_CONTRACT = "pairling.psk.claim.request.v2"
 PAIR_CLAIM_PHONE_CONFIRM_V2_DOMAIN = b"pairling.psk.confirm.phone.v2"
 PAIR_CLAIM_RESULT_CONTRACT = "pairling.psk.claim.result.v2"
@@ -482,7 +533,15 @@ class ReauthStore:
             )
         return challenge
 
-    def verify_and_consume(self, device_id: str, challenge: str, signature_der: bytes) -> bool:
+    def verify_and_consume(
+        self,
+        device_id: str,
+        challenge: str,
+        signature_der: bytes,
+        *,
+        install_id: str | None = None,
+        repair_tailnet_node: bool = False,
+    ) -> bool:
         challenge = str(challenge or "")
         if len(challenge) != 64:
             return False
@@ -491,6 +550,8 @@ class ReauthStore:
         except ValueError:
             return False
         if not signature_der or len(signature_der) > 256:
+            return False
+        if "\n" in str(device_id or "") or "\r" in str(device_id or ""):
             return False
         # Single-use: pop regardless of outcome so a captured challenge cannot
         # be replayed even if the first signature was wrong.
@@ -507,6 +568,20 @@ class ReauthStore:
             return False
         point_b64 = self.registry.get_se_pubkey(device_id)
         if not point_b64:
+            return False
+        if install_id is not None:
+            clean_install = str(install_id).strip()
+            if not clean_install or "\n" in clean_install or "\r" in clean_install:
+                return False
+            expected_msg = build_se_reauth_signing_message(
+                install_id=clean_install,
+                device_id=device_id,
+                repair_tailnet_node=bool(repair_tailnet_node),
+                challenge=challenge,
+            )
+            return verify_p256_signature(point_b64, expected_msg, signature_der)
+        if repair_tailnet_node:
+            # Repairing a Tailscale node binding strictly requires an install_id-bound v1 signature.
             return False
         return verify_p256_signature(point_b64, challenge.encode("ascii"), signature_der)
 

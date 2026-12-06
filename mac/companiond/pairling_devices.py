@@ -952,6 +952,7 @@ class DeviceRegistry:
             conn.execute(f"PRAGMA busy_timeout={busy_ms}")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA journal_size_limit=8388608")
             st = os.stat(self.db_path)
             inode = int(st.st_ino)
             inode_key = (resolved_path, inode)
@@ -963,6 +964,17 @@ class DeviceRegistry:
                         try:
                             os.chmod(self.db_path, 0o600)
                         except OSError:
+                            pass
+                        try:
+                            from safe_filesystem import exclude_from_time_machine
+
+                            exclude_from_time_machine(self.db_path.parent)
+                            exclude_from_time_machine(self.db_path)
+                            exclude_from_time_machine(f"{self.db_path}-wal")
+                            exclude_from_time_machine(f"{self.db_path}-shm")
+                            if getattr(self, "audit_path", None) is not None:
+                                exclude_from_time_machine(self.audit_path)
+                        except Exception:
                             pass
                         if len(_DEVICE_SCHEMA_BOOTSTRAPPED) >= 256:
                             _DEVICE_SCHEMA_BOOTSTRAPPED.clear()

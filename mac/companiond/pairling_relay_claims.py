@@ -86,7 +86,7 @@ class RelayClaimVerifier:
         self.hs256_secret = hs256_secret
         self.audience = audience
         self.now_fn = now_fn
-        self._used_nonces: set[str] = set()
+        self._used_nonces: dict[str, float] = {}
         self._nonce_lock = threading.Lock()
         self._public_keys = self._load_public_keys(public_key_paths or [])
 
@@ -118,6 +118,11 @@ class RelayClaimVerifier:
         payload = _b64url_json(parts[1])
         alg = str(header.get("alg") or "")
         if alg == "HS256":
+            if self._public_keys:
+                raise RelayClaimError(
+                    "attested_claim_invalid",
+                    "HS256 relay claims are disabled when ES256 public keys are configured",
+                )
             self._verify_hs256(parts)
         elif alg == "ES256":
             self._verify_es256(parts, kid=str(header.get("kid") or ""))
@@ -160,9 +165,12 @@ class RelayClaimVerifier:
             relay_pair_secret_ref = str(relay_pair_secret_ref or computed_ref)
 
         with self._nonce_lock:
+            expired = [k for k, expiry in self._used_nonces.items() if expiry <= now]
+            for k in expired:
+                self._used_nonces.pop(k, None)
             if nonce in self._used_nonces:
                 raise RelayClaimError("attested_claim_replayed", "relay claim nonce already used")
-            self._used_nonces.add(nonce)
+            self._used_nonces[nonce] = exp
         return RelayClaimVerification(
             payload=payload,
             relay_device_id=relay_device_id or subject,
@@ -177,7 +185,7 @@ class RelayClaimVerifier:
         if not nonce:
             return
         with self._nonce_lock:
-            self._used_nonces.discard(nonce)
+            self._used_nonces.pop(nonce, None)
 
     def _verify_hs256(self, parts: list[str]) -> None:
         if not self.hs256_secret:

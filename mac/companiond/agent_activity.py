@@ -12,7 +12,9 @@ import base64
 import hashlib
 import json
 import os
+import posixpath
 import re
+import shlex
 import sqlite3
 import threading
 import time
@@ -43,7 +45,30 @@ QUESTION_TOOLS = frozenset({
 EDIT_TOOLS = frozenset({
     "apply_patch", "edit", "multiedit", "multi_edit", "write", "write_file",
     "create_file", "delete_file", "str_replace_editor", "notebookedit",
+    "edit_file", "replace_string_in_file",
 })
+EXEC_TOOLS = frozenset({
+    "bash", "exec", "exec_command", "run_command", "shell", "terminal",
+})
+TURN_COMPLETE_SUBTYPES = frozenset({
+    "turn_end", "turn_complete", "turn_completed", "turn_idle",
+    "idle", "completed", "complete", "done", "end_turn", "result",
+})
+MID_TURN_PHASES = frozenset({
+    "commentary", "thinking", "progress", "narration", "interim",
+})
+MID_TURN_STOP_REASONS = frozenset({
+    "tool_use", "tool_calls", "function_call",
+})
+AWAY_COMMENTARY_LIMIT = 220
+CHECK_DIRECT_TOOLS = frozenset({
+    "pytest", "unittest", "xcodebuild", "jest", "vitest", "mocha", "rspec",
+    "ctest", "mypy", "pyright", "ruff", "flake8", "eslint", "tsc", "gradle", "mvn",
+})
+CHECK_SUBCOMMANDS = frozenset({
+    "test", "tests", "build", "check", "clippy", "lint", "typecheck", "verify", "compile",
+})
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 SENSITIVE_KEY = re.compile(
     r"(?:^|_)(?:api_?key|authorization|cookie|credential|passwd|password|private_?key|secret|token)(?:$|_)",
@@ -210,37 +235,197 @@ def _output_summary(content: Any, failed: bool) -> str:
     return "Failed without output." if failed else "Completed."
 
 
-def _extract_edit_files(input_value: Any) -> list[str]:
-    names: list[str] = []
-    seen: set[str] = set()
+def _is_virtual_out_path(raw: Any) -> bool:
+    return isinstance(raw, str) and raw.strip().lower().startswith("out://")
 
-    def add_path(raw: Any) -> None:
+
+def _extract_raw_edit_paths(input_value: Any) -> tuple[bool, list[str]]:
+    raw_paths: list[str] = []
+    saw_virtual = False
+
+    def collect(raw: Any) -> None:
+        nonlocal saw_virtual
         if not isinstance(raw, str) or not raw.strip():
             return
-        cleaned = _redact_text(raw.strip())
-        base = Path(cleaned).name or cleaned
-        if base and base not in seen:
-            seen.add(base)
-            names.append(_bounded(base, 80))
+        stripped = raw.strip().strip("'\"")
+        if _is_virtual_out_path(stripped):
+            saw_virtual = True
+            return
+        raw_paths.append(stripped)
 
     if isinstance(input_value, dict):
-        for key in ("file_path", "path", "target", "TargetFile", "Path"):
-            add_path(input_value.get(key))
-        edits = input_value.get("edits")
+        for key in ("file_path", "path", "target", "target_file", "TargetFile", "Path", "notebook_path", "uri"):
+            collect(input_value.get(key))
+        edits = input_value.get("edits") or input_value.get("Edits")
         if isinstance(edits, list):
             for entry in edits[:16]:
                 if isinstance(entry, dict):
-                    for key in ("file_path", "path", "target"):
-                        add_path(entry.get(key))
+                    for key in ("file_path", "path", "target", "TargetFile", "Path", "uri"):
+                        collect(entry.get(key))
         for patch_key in ("patch", "diff", "input"):
             patch_text = input_value.get(patch_key)
             if isinstance(patch_text, str):
                 for match in PATCH_FILE_RE.findall(patch_text):
-                    add_path(match)
+                    collect(match)
     elif isinstance(input_value, str):
-        for match in PATCH_FILE_RE.findall(input_value):
-            add_path(match)
+        matches = PATCH_FILE_RE.findall(input_value)
+        if matches:
+            for match in matches:
+                collect(match)
+        elif _is_virtual_out_path(input_value):
+            saw_virtual = True
+    return (saw_virtual and not raw_paths), raw_paths
+
+
+def _extract_edit_files(input_value: Any) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    _only_virtual, raw_paths = _extract_raw_edit_paths(input_value)
+    for raw in raw_paths:
+        cleaned = _redact_text(raw)
+        base = Path(cleaned).name or cleaned
+        if base and base not in seen:
+            seen.add(base)
+            names.append(_bounded(base, 80))
     return names
+
+
+def _extract_away_edit_files(input_value: Any, project_path: str | None = None) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    _only_virtual, raw_paths = _extract_raw_edit_paths(input_value)
+    norm_project = ""
+    if project_path:
+        try:
+            norm_project = posixpath.normpath(str(Path(project_path).expanduser())).rstrip("/")
+        except Exception:
+            norm_project = ""
+
+    for raw in raw_paths:
+        candidate = raw[7:] if raw.lower().startswith("file://") else raw
+        candidate = candidate.replace("\\", "/")
+        display = ""
+        if norm_project and candidate.startswith("/"):
+            norm_cand = posixpath.normpath(candidate)
+            if norm_cand.startswith(norm_project + "/"):
+                display = norm_cand[len(norm_project) + 1:]
+        if not display:
+            if not candidate.startswith(("/", "~")):
+                norm_rel = posixpath.normpath(candidate)
+                if norm_rel not in {".", ""} and not norm_rel.startswith(".."):
+                    display = norm_rel
+        if not display:
+            cleaned = _redact_text(candidate)
+            display = Path(cleaned).name or cleaned
+        display = _bounded(_redact_text(display), 120)
+        if display and display not in seen:
+            seen.add(display)
+            names.append(display)
+    return names
+
+
+def _extract_command_string(input_value: Any) -> str:
+    if isinstance(input_value, dict):
+        for key in ("command", "cmd", "CommandLine", "script"):
+            val = input_value.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, list) and val:
+                if len(val) >= 3 and Path(str(val[0])).name in {"bash", "zsh", "sh"} and str(val[1]) in {"-c", "-lc", "-cl"}:
+                    return str(val[2]).strip()
+                return " ".join(str(x) for x in val if x is not None).strip()
+        if isinstance(input_value.get("args"), list):
+            return " ".join(str(x) for x in input_value["args"] if x is not None).strip()
+    elif isinstance(input_value, str):
+        return input_value.strip()
+    return ""
+
+
+def _is_check_tool_call(normalized_tool_name: str, input_value: Any) -> bool:
+    if normalized_tool_name not in EXEC_TOOLS:
+        return False
+    cmd = _extract_command_string(input_value)
+    if not cmd:
+        return False
+    segment = cmd
+    while segment.startswith("cd ") and "&&" in segment:
+        segment = segment.split("&&", 1)[1].strip()
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
+    while tokens and (ENV_ASSIGN_RE.match(tokens[0]) or tokens[0] in {"env", "sudo", "nohup", "nice", "time", "timeout", "gtimeout"}):
+        tok = tokens.pop(0)
+        if tok in {"timeout", "gtimeout"}:
+            while tokens and (tokens[0].startswith("-") or re.match(r"^\d+(?:\.\d+)?[smhd]?$", tokens[0])):
+                flag = tokens.pop(0)
+                if flag in {"-k", "-s"} and tokens:
+                    tokens.pop(0)
+                    continue
+                if re.match(r"^\d+(?:\.\d+)?[smhd]?$", flag):
+                    break
+    if not tokens:
+        return False
+    prog = Path(tokens[0]).name.lower()
+    if prog.startswith("python"):
+        prog = "python"
+    if prog == "uv" and len(tokens) >= 3 and tokens[1] == "run":
+        tokens = tokens[2:]
+        prog = Path(tokens[0]).name.lower()
+        if prog.startswith("python"):
+            prog = "python"
+    elif prog in {"npx", "bunx"} and len(tokens) >= 2:
+        tokens = tokens[1:]
+        prog = Path(tokens[0]).name.lower()
+
+    if prog in CHECK_DIRECT_TOOLS:
+        return True
+    if prog == "python":
+        for idx, tok in enumerate(tokens[1:], start=1):
+            if tok == "-m" and idx + 1 < len(tokens):
+                mod = tokens[idx + 1].split(".")[0].lower()
+                if mod in CHECK_DIRECT_TOOLS:
+                    return True
+            elif not tok.startswith("-"):
+                script_name = Path(tok).name.lower()
+                if any(k in script_name for k in ("test", "check", "verify", "lint", "smoke")):
+                    return True
+    if prog in {"cargo", "swift", "go", "npm", "pnpm", "yarn", "make"}:
+        sub_tokens = [t.lower() for t in tokens[1:] if not t.startswith("-")]
+        if sub_tokens:
+            sub = sub_tokens[1] if (prog in {"npm", "pnpm", "yarn"} and sub_tokens[0] == "run" and len(sub_tokens) >= 2) else sub_tokens[0]
+            if sub in CHECK_SUBCOMMANDS or any(k in sub for k in ("test", "check", "lint", "build", "verify")):
+                return True
+    if any(k in prog for k in ("test", "check", "lint", "smoke", "verify")):
+        return True
+    return False
+
+
+def _is_failed_tool_payload(payload: dict[str, Any]) -> bool:
+    if bool(payload.get("is_error")):
+        return True
+    status = str(payload.get("status") or "").strip().lower()
+    if status in {"error", "failed", "failure"}:
+        return True
+    for key in ("exit_code", "returncode", "exitCode"):
+        val = payload.get(key)
+        if val is not None and val != "":
+            try:
+                if int(val) != 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    meta = payload.get("metadata")
+    if isinstance(meta, dict):
+        for key in ("exit_code", "returncode", "exitCode"):
+            val = meta.get(key)
+            if val is not None and val != "":
+                try:
+                    if int(val) != 0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+    return False
 
 
 def _format_edit_title(file_names: list[str], fallback_tool: str) -> str:
@@ -349,7 +534,9 @@ class AgentActivityStore:
         self._last_prune_monotonic = 0.0
         self._latest_outcomes: dict[str, dict[str, Any]] = {}
         self._pending_calls: dict[tuple[str, int], OrderedDict[str, dict[str, Any]]] = {}
+        self._open_projected_calls: dict[tuple[str, int], set[str]] = {}
         self._edit_call_targets: dict[tuple[str, int, str], str] = {}
+        self._obs_call_targets: dict[tuple[str, int, str], str] = {}
         self._ensure_schema()
 
     def _get_thread_conn(self) -> sqlite3.Connection:
@@ -480,6 +667,8 @@ class AgentActivityStore:
                 conn.execute("ALTER TABLE agent_activity_sessions ADD COLUMN active_turn_seq INTEGER")
             if "active_turn_at" not in session_cols:
                 conn.execute("ALTER TABLE agent_activity_sessions ADD COLUMN active_turn_at REAL")
+            if "project_path" not in session_cols:
+                conn.execute("ALTER TABLE agent_activity_sessions ADD COLUMN project_path TEXT")
 
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS agent_activity_items ("
@@ -557,10 +746,31 @@ class AgentActivityStore:
                 "CREATE INDEX IF NOT EXISTS idx_agent_activity_turn_outcomes "
                 "ON agent_activity_items(category, status, occurred_at ASC)"
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS agent_activity_observations ("
+                " id TEXT PRIMARY KEY, session_key TEXT NOT NULL, generation INTEGER NOT NULL,"
+                " seq INTEGER NOT NULL, call_seq INTEGER, result_seq INTEGER, call_id TEXT,"
+                " kind TEXT NOT NULL, status TEXT NOT NULL, occurred_at REAL NOT NULL,"
+                " files_json TEXT, summary TEXT,"
+                " FOREIGN KEY(session_key) REFERENCES agent_activity_sessions(session_key) ON DELETE CASCADE)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_agent_activity_obs_range "
+                "ON agent_activity_observations(session_key, generation, seq ASC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_agent_activity_obs_call "
+                "ON agent_activity_observations(session_key, generation, call_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_agent_activity_obs_time "
+                "ON agent_activity_observations(occurred_at ASC)"
+            )
 
             prior_schema = self._meta(conn, "storage_schema", "")
             if prior_schema != STORAGE_SCHEMA_VERSION:
                 # Purge legacy raw tool/thinking rows once when upgrading to milestone schema v2.
+                conn.execute("DELETE FROM agent_activity_observations")
                 conn.execute("DELETE FROM agent_activity_items")
                 conn.execute("DELETE FROM agent_activity_sessions")
                 if self._fts:
@@ -630,6 +840,10 @@ class AgentActivityStore:
             "DELETE FROM agent_activity_items WHERE occurred_at < ?",
             (cutoff,),
         )
+        conn.execute(
+            "DELETE FROM agent_activity_observations WHERE occurred_at < ?",
+            (cutoff,),
+        )
         return max(0, int(cursor.rowcount or 0))
 
     def prune_expired(self, *, now_epoch: float | None = None) -> int:
@@ -685,6 +899,7 @@ class AgentActivityStore:
         provider = (provider_id or _provider_from_session(session_key)).strip().lower() or "unknown"
         native = native_id or session_key.partition(":")[2] or session_key
         project_id, project_name = _project_identity(project)
+        norm_project_path = str(Path(project).expanduser()) if project else None
         clean_title = _bounded(_redact_text(session_title.strip()), 160) if isinstance(session_title, str) and session_title.strip() else None
         generation = max(1, int(generation))
         now = time.time()
@@ -693,17 +908,21 @@ class AgentActivityStore:
             (session_key,),
         ).fetchone()
         if prior is not None and int(prior["generation"]) != generation:
+            prior_gen = int(prior["generation"])
+            conn.execute("DELETE FROM agent_activity_observations WHERE session_key=?", (session_key,))
             conn.execute("DELETE FROM agent_activity_items WHERE session_key=?", (session_key,))
-            self._pending_calls.pop((session_key, int(prior["generation"])), None)
+            self._pending_calls.pop((session_key, prior_gen), None)
+            self._open_projected_calls.pop((session_key, prior_gen), None)
         conn.execute(
             "INSERT INTO agent_activity_sessions("
-            " session_key, provider_id, native_id, project_id, project_name, session_title,"
+            " session_key, provider_id, native_id, project_id, project_name, project_path, session_title,"
             " generation, indexed_seq, active_turn_seq, active_turn_at, updated_at)"
-            " VALUES(?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?) ON CONFLICT(session_key) DO UPDATE SET"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?) ON CONFLICT(session_key) DO UPDATE SET"
             " provider_id=excluded.provider_id, native_id=excluded.native_id,"
             " project_id=COALESCE(excluded.project_id, agent_activity_sessions.project_id),"
             " project_name=CASE WHEN excluded.project_id IS NULL THEN agent_activity_sessions.project_name"
             " ELSE excluded.project_name END,"
+            " project_path=COALESCE(excluded.project_path, agent_activity_sessions.project_path),"
             " session_title=COALESCE(excluded.session_title, agent_activity_sessions.session_title),"
             " indexed_seq=CASE WHEN agent_activity_sessions.generation<>excluded.generation"
             " THEN 0 ELSE agent_activity_sessions.indexed_seq END,"
@@ -718,6 +937,7 @@ class AgentActivityStore:
                 native,
                 project_id,
                 project_name,
+                norm_project_path,
                 clean_title,
                 generation,
                 now,
@@ -761,6 +981,7 @@ class AgentActivityStore:
             if exists is None:
                 return
             self._pending_calls.pop((session_key, int(exists["generation"])), None)
+            self._open_projected_calls.pop((session_key, int(exists["generation"])), None)
             self._latest_outcomes.pop(session_key, None)
             conn.execute(
                 "DELETE FROM agent_activity_sessions WHERE session_key=?",
@@ -846,8 +1067,43 @@ class AgentActivityStore:
                 oldest_pending_key = next(iter(self._pending_calls))
                 if oldest_pending_key != (session_key, generation):
                     self._pending_calls.pop(oldest_pending_key, None)
+            open_projected = self._open_projected_calls.setdefault((session_key, generation), set())
+            if len(self._open_projected_calls) > 2048:
+                oldest_proj_key = next(iter(self._open_projected_calls))
+                if oldest_proj_key != (session_key, generation):
+                    self._open_projected_calls.pop(oldest_proj_key, None)
 
-            for event in event_list:
+            later_work_in_turn = False
+            following_work_indices: set[int] = set()
+            for idx in range(len(event_list) - 1, -1, -1):
+                ev = event_list[idx]
+                ev_seq = max(0, int(ev.get("seq") or 0))
+                if ev_seq <= last_seq:
+                    continue
+                ev_kind = str(ev.get("kind") or "")
+                ev_payload = ev.get("payload")
+                if not isinstance(ev_payload, dict):
+                    ev_payload = {
+                        k: v for k, v in ev.items()
+                        if k not in {"seq", "kind", "ingested_at", "raw"}
+                    }
+                if ev_kind == "block_text":
+                    ev_role = str(ev_payload.get("role") or "").strip().lower()
+                    if ev_role == "user":
+                        later_work_in_turn = False
+                    elif ev_role == "assistant":
+                        if later_work_in_turn:
+                            following_work_indices.add(idx)
+                        if _clean_message_text(ev_payload.get("text")):
+                            later_work_in_turn = True
+                elif ev_kind in {"tool_call", "tool_result", "thinking", "block_thinking"}:
+                    later_work_in_turn = True
+                elif ev_kind == "lifecycle":
+                    ev_sub = str(ev_payload.get("subtype") or ev_payload.get("status") or "").strip().lower()
+                    if ev_sub in TURN_COMPLETE_SUBTYPES:
+                        later_work_in_turn = False
+
+            for idx, event in enumerate(event_list):
                 seq = max(0, int(event.get("seq") or 0))
                 if seq <= last_seq:
                     continue
@@ -870,6 +1126,8 @@ class AgentActivityStore:
                             int(payload.get("text_bytes") or len(clean_text.encode("utf-8", errors="replace"))),
                         )
                         if role == "user":
+                            pending_map.clear()
+                            open_projected.clear()
                             active_turn_seq = seq
                             active_turn_at = observed
                             if not resolved_session_title:
@@ -894,17 +1152,40 @@ class AgentActivityStore:
                                 else None
                             )
                             summary = _compact_summary(clean_text, SUMMARY_LIMIT)
-                            if summary:
-                                self._latest_outcomes[session_key] = {
-                                    "last_reply_preview": summary,
-                                    "last_turn_duration_ms": duration_ms,
-                                    "last_turn_at": observed,
-                                }
-                                if len(self._latest_outcomes) > 2048:
-                                    oldest_outcome_key = next(iter(self._latest_outcomes))
-                                    if oldest_outcome_key != session_key:
-                                        self._latest_outcomes.pop(oldest_outcome_key, None)
+                            phase = str(payload.get("phase") or "").strip().lower()
+                            stop_reason = str(payload.get("stop_reason") or payload.get("finish_reason") or "").strip().lower()
+                            explicitly_mid_turn = (
+                                phase in MID_TURN_PHASES
+                                or stop_reason in MID_TURN_STOP_REASONS
+                                or payload.get("final") is False
+                                or payload.get("is_final") is False
+                                or payload.get("partial") is True
+                                or payload.get("streaming") is True
+                            )
+                            turn_completed = (
+                                idx not in following_work_indices
+                                and not explicitly_mid_turn
+                                and not pending_map
+                                and not open_projected
+                            )
+                            if turn_completed and summary:
+                                self._record_latest_outcome(session_key, summary, duration_ms, observed)
                             if within_retention:
+                                self._record_observation(
+                                    conn,
+                                    obs_id=_activity_id(session_key, generation, f"obs:said:{seq}"),
+                                    session_key=session_key,
+                                    generation=generation,
+                                    seq=seq,
+                                    call_seq=active_turn_seq,
+                                    result_seq=seq,
+                                    call_id=None,
+                                    kind="assistant_said",
+                                    status="succeeded",
+                                    occurred_at=observed,
+                                    files_json=None,
+                                    summary=_compact_summary(clean_text, AWAY_COMMENTARY_LIMIT),
+                                )
                                 self._upsert_turn_reply(
                                     conn,
                                     session,
@@ -919,14 +1200,34 @@ class AgentActivityStore:
                                     summary,
                                     duration_ms,
                                     ensure_batch_version(),
+                                    turn_completed=turn_completed,
                                 )
                                 projected += 1
 
+                elif kind in {"thinking", "block_thinking"}:
+                    if within_retention and active_turn_seq is not None:
+                        self._reopen_turn_if_needed(
+                            conn,
+                            session_key,
+                            generation,
+                            active_turn_seq,
+                            ensure_batch_version,
+                        )
+
                 elif kind == "tool_call":
+                    if within_retention and active_turn_seq is not None:
+                        self._reopen_turn_if_needed(
+                            conn,
+                            session_key,
+                            generation,
+                            active_turn_seq,
+                            ensure_batch_version,
+                        )
                     name = _bounded(payload.get("name") or "Tool", 160)
-                    normalized_name = name.lower().replace(" ", "_")
+                    normalized_name = name.lower().replace("-", "_").replace(" ", "_")
                     call_id = _bounded(payload.get("call_id") or f"seq-{seq}", 256)
                     if normalized_name in QUESTION_TOOLS:
+                        open_projected.add(call_id)
                         if within_retention:
                             self._project_question_call(
                                 conn,
@@ -942,6 +1243,11 @@ class AgentActivityStore:
                             )
                             projected += 1
                     elif normalized_name in EDIT_TOOLS:
+                        only_virtual_out, _ = _extract_raw_edit_paths(payload.get("input"))
+                        if only_virtual_out:
+                            last_seq = max(last_seq, seq)
+                            continue
+                        open_projected.add(call_id)
                         if within_retention:
                             self._project_edit_call(
                                 conn,
@@ -969,12 +1275,16 @@ class AgentActivityStore:
                             "input_preview": _safe_json(input_val),
                             "input_bytes": max(0, int(input_bytes)),
                             "summary": _tool_summary(name, _redact(input_val)),
+                            "is_check": _is_check_tool_call(normalized_name, input_val),
                         }
                         pending_map.move_to_end(call_id)
                         while len(pending_map) > PENDING_CALL_LIMIT_PER_SESSION:
                             pending_map.popitem(last=False)
 
                 elif kind == "tool_result":
+                    res_call_id = _bounded(payload.get("call_id") or "", 256)
+                    if res_call_id:
+                        open_projected.discard(res_call_id)
                     if within_retention:
                         wrote = self._project_tool_result(
                             conn,
@@ -990,25 +1300,42 @@ class AgentActivityStore:
                         if wrote:
                             projected += 1
                     else:
-                        call_id = _bounded(payload.get("call_id") or "", 256)
-                        if call_id:
-                            pending_map.pop(call_id, None)
+                        if res_call_id:
+                            pending_map.pop(res_call_id, None)
+                            self._obs_call_targets.pop((session_key, generation, res_call_id), None)
 
-                elif kind == "lifecycle" and str(payload.get("subtype") or "").lower() in {
-                    "error", "failed", "failure", "unparsed", "oversized_line",
-                }:
-                    if within_retention:
-                        self._project_lifecycle_error(
-                            conn,
-                            session,
-                            generation,
-                            resolved_session_title,
-                            seq,
-                            observed,
-                            payload,
-                            ensure_batch_version(),
-                        )
-                        projected += 1
+                elif kind == "lifecycle":
+                    subtype = str(payload.get("subtype") or payload.get("status") or "").strip().lower()
+                    if subtype in {"error", "failed", "failure", "unparsed", "oversized_line"}:
+                        if within_retention:
+                            self._project_lifecycle_error(
+                                conn,
+                                session,
+                                generation,
+                                resolved_session_title,
+                                seq,
+                                observed,
+                                payload,
+                                ensure_batch_version(),
+                            )
+                            projected += 1
+                    elif subtype in TURN_COMPLETE_SUBTYPES:
+                        pending_map.clear()
+                        if active_turn_seq is not None and within_retention and not open_projected:
+                            self._complete_active_turn(
+                                conn,
+                                session,
+                                generation,
+                                resolved_session_title,
+                                active_turn_seq,
+                                active_turn_at,
+                                seq,
+                                observed,
+                                ensure_batch_version,
+                            )
+                        if not open_projected:
+                            active_turn_seq = None
+                            active_turn_at = None
 
                 last_seq = max(last_seq, seq)
 
@@ -1111,6 +1438,140 @@ class AgentActivityStore:
         }
         self._upsert(conn, values, version)
 
+    def _record_latest_outcome(
+        self,
+        session_key: str,
+        summary: str,
+        duration_ms: int | None,
+        observed: float,
+    ) -> None:
+        self._latest_outcomes[session_key] = {
+            "last_reply_preview": summary,
+            "last_turn_duration_ms": duration_ms,
+            "last_turn_at": observed,
+        }
+        if len(self._latest_outcomes) > 2048:
+            oldest_outcome_key = next(iter(self._latest_outcomes))
+            if oldest_outcome_key != session_key:
+                self._latest_outcomes.pop(oldest_outcome_key, None)
+
+    @staticmethod
+    def _record_observation(
+        conn: sqlite3.Connection,
+        *,
+        obs_id: str,
+        session_key: str,
+        generation: int,
+        seq: int,
+        call_seq: int | None,
+        result_seq: int | None,
+        call_id: str | None,
+        kind: str,
+        status: str,
+        occurred_at: float,
+        files_json: str | None,
+        summary: str | None,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO agent_activity_observations("
+            " id, session_key, generation, seq, call_seq, result_seq, call_id,"
+            " kind, status, occurred_at, files_json, summary)"
+            " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(id) DO UPDATE SET"
+            " seq=excluded.seq, call_seq=COALESCE(excluded.call_seq, agent_activity_observations.call_seq),"
+            " result_seq=COALESCE(excluded.result_seq, agent_activity_observations.result_seq),"
+            " status=excluded.status, occurred_at=excluded.occurred_at,"
+            " files_json=COALESCE(excluded.files_json, agent_activity_observations.files_json),"
+            " summary=COALESCE(excluded.summary, agent_activity_observations.summary)",
+            (
+                obs_id,
+                session_key,
+                generation,
+                seq,
+                call_seq,
+                result_seq,
+                call_id,
+                kind,
+                status,
+                occurred_at,
+                files_json,
+                summary,
+            ),
+        )
+
+    def _reopen_turn_if_needed(
+        self,
+        conn: sqlite3.Connection,
+        session_key: str,
+        generation: int,
+        active_turn_seq: int,
+        ensure_version,
+    ) -> None:
+        item_id = _activity_id(session_key, generation, f"turn:{active_turn_seq}")
+        existing = conn.execute(
+            "SELECT * FROM agent_activity_items WHERE id=?",
+            (item_id,),
+        ).fetchone()
+        if existing is None or str(existing["status"]) != "succeeded":
+            return
+        prior_completed = existing["completed_at"]
+        outcome = self._latest_outcomes.get(session_key)
+        if outcome is not None and prior_completed is not None and outcome.get("last_turn_at") == float(prior_completed):
+            self._latest_outcomes.pop(session_key, None)
+        values = {col: existing[col] for col in existing.keys()}
+        values.update({
+            "status": "running",
+            "completed_at": None,
+            "duration_ms": None,
+        })
+        self._upsert(conn, values, ensure_version())
+
+    def _complete_active_turn(
+        self,
+        conn: sqlite3.Connection,
+        session: sqlite3.Row,
+        generation: int,
+        session_title: str | None,
+        active_turn_seq: int,
+        active_turn_at: float | None,
+        seq: int,
+        observed: float,
+        ensure_version,
+    ) -> None:
+        session_key = str(session["session_key"])
+        item_id = _activity_id(session_key, generation, f"turn:{active_turn_seq}")
+        existing = conn.execute(
+            "SELECT * FROM agent_activity_items WHERE id=?",
+            (item_id,),
+        ).fetchone()
+        if existing is None or str(existing["status"]) == "succeeded":
+            return
+        started = float(active_turn_at if active_turn_at is not None else existing["occurred_at"])
+        duration_ms = max(0, int((observed - started) * 1000)) if observed >= started else None
+        out_preview = str(existing["output_preview"] or "")
+        summary = (
+            _compact_summary(out_preview, SUMMARY_LIMIT)
+            if out_preview
+            else (
+                str(existing["summary"])
+                if existing["summary"] and str(existing["summary"]) != "Turn in progress"
+                else "Turn completed"
+            )
+        )
+        if out_preview and summary:
+            self._record_latest_outcome(session_key, summary, duration_ms, observed)
+        values = {col: existing[col] for col in existing.keys()}
+        values.update({
+            "session_title": session_title or existing["session_title"],
+            "status": "succeeded",
+            "result_seq": int(existing["result_seq"] or seq),
+            "target_seq": int(existing["result_seq"] or existing["target_seq"] or seq),
+            "completed_at": observed,
+            "duration_ms": duration_ms,
+            "summary": summary,
+        })
+        self._upsert(conn, values, ensure_version())
+
     def _upsert_turn_reply(
         self,
         conn: sqlite3.Connection,
@@ -1126,10 +1587,16 @@ class AgentActivityStore:
         summary: str,
         duration_ms: int | None,
         version: int,
+        *,
+        turn_completed: bool = True,
     ) -> None:
         session_key = str(session["session_key"])
         output_preview = _bounded(clean_text, PREVIEW_LIMIT)
         base = self._base_values(session, generation, session_title)
+        next_status = "succeeded" if turn_completed else "running"
+        completed_at = observed if turn_completed else None
+        effective_duration = duration_ms if turn_completed else None
+        fallback_summary = "Turn completed" if turn_completed else "Turn in progress"
         if active_turn_seq is not None:
             item_id = _activity_id(session_key, generation, f"turn:{active_turn_seq}")
             existing = conn.execute(
@@ -1140,13 +1607,13 @@ class AgentActivityStore:
                 values = {col: existing[col] for col in existing.keys()}
                 values.update({
                     "session_title": base["session_title"] or existing["session_title"],
-                    "status": "succeeded",
+                    "status": next_status,
                     "result_seq": seq,
                     "target_seq": seq,
                     "occurred_at": observed,
-                    "completed_at": observed,
-                    "duration_ms": duration_ms,
-                    "summary": summary or _first_meaningful_line(clean_text, SUMMARY_LIMIT) or "Turn completed",
+                    "completed_at": completed_at,
+                    "duration_ms": effective_duration,
+                    "summary": summary or _first_meaningful_line(clean_text, SUMMARY_LIMIT) or fallback_summary,
                     "output_preview": output_preview,
                     "output_bytes": text_bytes,
                 })
@@ -1167,23 +1634,23 @@ class AgentActivityStore:
         headline = (
             base["session_title"]
             or _first_meaningful_line(clean_text, 200)
-            or "Turn completed"
+            or fallback_summary
         )
         values = {
             **base,
             "id": _activity_id(session_key, generation, f"turn:reply:{seq}"),
             "category": "turn",
-            "status": "succeeded",
+            "status": next_status,
             "call_id": None,
             "tool_name": None,
             "call_seq": active_turn_seq,
             "result_seq": seq,
             "target_seq": seq,
             "occurred_at": observed,
-            "completed_at": observed,
-            "duration_ms": duration_ms,
+            "completed_at": completed_at,
+            "duration_ms": effective_duration,
             "title": _bounded(headline, 200),
-            "summary": summary or "Turn completed",
+            "summary": summary or fallback_summary,
             "input_preview": None,
             "input_bytes": None,
             "output_preview": output_preview,
@@ -1239,6 +1706,26 @@ class AgentActivityStore:
                 SEARCH_LIMIT,
             ),
         }
+        session_key = str(session["session_key"])
+        obs_id = _activity_id(session_key, generation, f"obs:question:{call_id}:{seq}")
+        self._obs_call_targets[(session_key, generation, call_id)] = obs_id
+        if len(self._obs_call_targets) > 4096:
+            self._obs_call_targets.pop(next(iter(self._obs_call_targets)), None)
+        self._record_observation(
+            conn,
+            obs_id=obs_id,
+            session_key=session_key,
+            generation=generation,
+            seq=seq,
+            call_seq=seq,
+            result_seq=None,
+            call_id=call_id,
+            kind="question",
+            status="running",
+            occurred_at=observed,
+            files_json=None,
+            summary=headline,
+        )
         self._upsert(conn, values, version)
 
     def _project_edit_call(
@@ -1258,6 +1745,26 @@ class AgentActivityStore:
         session_key = str(session["session_key"])
         input_value = payload.get("input")
         file_names = _extract_edit_files(input_value)
+        away_files = _extract_away_edit_files(input_value, project_path=session["project_path"])
+        obs_id = _activity_id(session_key, generation, f"obs:edit:{call_id}:{seq}")
+        self._obs_call_targets[(session_key, generation, call_id)] = obs_id
+        if len(self._obs_call_targets) > 4096:
+            self._obs_call_targets.pop(next(iter(self._obs_call_targets)), None)
+        self._record_observation(
+            conn,
+            obs_id=obs_id,
+            session_key=session_key,
+            generation=generation,
+            seq=seq,
+            call_seq=seq,
+            result_seq=None,
+            call_id=call_id,
+            kind="edit",
+            status="running",
+            occurred_at=observed,
+            files_json=json.dumps(away_files, ensure_ascii=False),
+            summary=_format_edit_title(file_names, name),
+        )
         input_preview = _safe_json(input_value)
         input_bytes = payload.get("input_bytes")
         if not isinstance(input_bytes, int):
@@ -1354,7 +1861,7 @@ class AgentActivityStore:
     ) -> bool:
         session_key = str(session["session_key"])
         call_id = _bounded(payload.get("call_id") or "", 256)
-        failed = bool(payload.get("is_error"))
+        failed = _is_failed_tool_payload(payload)
         content = payload.get("content")
         diff_text = payload.get("diff") if isinstance(payload.get("diff"), str) else None
         effective_output = diff_text if diff_text else str(content or "")
@@ -1362,6 +1869,17 @@ class AgentActivityStore:
         output_bytes = payload.get("content_bytes")
         if not isinstance(output_bytes, int):
             output_bytes = len(effective_output.encode("utf-8", errors="replace"))
+
+        obs_id = self._obs_call_targets.pop((session_key, generation, call_id), None) if call_id else None
+        if obs_id is None and call_id:
+            obs_row = conn.execute(
+                "SELECT id, kind, seq FROM agent_activity_observations "
+                "WHERE session_key=? AND generation=? AND call_id=? "
+                "ORDER BY seq DESC LIMIT 1",
+                (session_key, generation, call_id),
+            ).fetchone()
+            if obs_row is not None:
+                obs_id = str(obs_row["id"])
 
         call = None
         if call_id:
@@ -1383,6 +1901,20 @@ class AgentActivityStore:
             occurred = float(call["occurred_at"])
             duration = max(0, int((observed - occurred) * 1000))
             category = str(call["category"])
+            if obs_id is not None:
+                obs_status = "failed" if failed else "succeeded"
+                if category == "edit":
+                    conn.execute(
+                        "UPDATE agent_activity_observations "
+                        "SET seq=?, result_seq=?, status=?, occurred_at=? WHERE id=?",
+                        (seq, seq, obs_status, observed, obs_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE agent_activity_observations "
+                        "SET result_seq=?, status=? WHERE id=?",
+                        (seq, obs_status, obs_id),
+                    )
             if category == "question":
                 summary = _question_answer_summary(payload, failed)
             elif category == "edit":
@@ -1428,9 +1960,47 @@ class AgentActivityStore:
             return True
 
         stashed = pending_map.pop(call_id, None) if call_id else None
+        is_check = bool(stashed and stashed.get("is_check"))
+        if not is_check and stashed is None:
+            raw_tool = str(payload.get("name") or payload.get("tool_name") or "").lower().replace("-", "_").replace(" ", "_")
+            if raw_tool:
+                is_check = _is_check_tool_call(raw_tool, payload.get("input"))
+
         if not failed:
-            # Succeeded read/exec/shell tool calls are deliberately not indexed.
+            if is_check:
+                self._record_observation(
+                    conn,
+                    obs_id=_activity_id(session_key, generation, f"obs:check:{call_id or seq}:{seq}"),
+                    session_key=session_key,
+                    generation=generation,
+                    seq=seq,
+                    call_seq=int(stashed["seq"]) if stashed else None,
+                    result_seq=seq,
+                    call_id=call_id or None,
+                    kind="check_passed",
+                    status="succeeded",
+                    occurred_at=observed,
+                    files_json=None,
+                    summary=stashed["summary"] if stashed else "Check exited 0",
+                )
+            # Succeeded read/exec/shell tool calls are deliberately not indexed in agent_activity_items.
             return False
+
+        self._record_observation(
+            conn,
+            obs_id=_activity_id(session_key, generation, f"obs:{'check' if is_check else 'error'}:{call_id or seq}:{seq}"),
+            session_key=session_key,
+            generation=generation,
+            seq=seq,
+            call_seq=int(stashed["seq"]) if stashed else None,
+            result_seq=seq,
+            call_id=call_id or None,
+            kind="check_failed" if is_check else "error",
+            status="failed",
+            occurred_at=observed,
+            files_json=None,
+            summary=_output_summary(content, True),
+        )
 
         base = self._base_values(session, generation, session_title)
         tool_name = stashed["name"] if stashed else None
@@ -1514,7 +2084,170 @@ class AgentActivityStore:
                 SEARCH_LIMIT,
             ),
         }
+        session_key = str(session["session_key"])
+        self._record_observation(
+            conn,
+            obs_id=_activity_id(session_key, generation, f"obs:life-error:{seq}"),
+            session_key=session_key,
+            generation=generation,
+            seq=seq,
+            call_seq=None,
+            result_seq=seq,
+            call_id=None,
+            kind="error",
+            status="failed",
+            occurred_at=observed,
+            files_json=None,
+            summary=summary,
+        )
         self._upsert(conn, values, version)
+
+    def compile_away_summary(
+        self,
+        session_key: str,
+        *,
+        generation: int,
+        since_seq: int,
+        up_to_seq: int | None = None,
+    ) -> dict[str, Any]:
+        """Compile strictly separated observed facts vs assistant commentary for ``(since_seq, up_to_seq]``."""
+        gen = max(1, int(generation))
+        lower_seq = max(0, int(since_seq))
+        upper_seq = int(up_to_seq) if up_to_seq is not None else None
+
+        empty_observed = {
+            "files_edited": [],
+            "files_edited_count": 0,
+            "checks_passed": 0,
+            "checks_failed": 0,
+            "errors_count": 0,
+            "questions_waiting": 0,
+            "milestones_count": 0,
+        }
+
+        with self._lock, self._read_connection() as conn:
+            session_row = conn.execute(
+                "SELECT generation, indexed_seq FROM agent_activity_sessions WHERE session_key=?",
+                (session_key,),
+            ).fetchone()
+            if session_row is None or int(session_row["generation"]) != gen:
+                return {
+                    "session_key": session_key,
+                    "generation": gen,
+                    "since_seq": lower_seq,
+                    "up_to_seq": upper_seq if upper_seq is not None else 0,
+                    "observed": empty_observed,
+                    "observed_summary": "No observed milestones while away",
+                    "agent_said": None,
+                }
+
+            effective_upper = upper_seq if upper_seq is not None else max(0, int(session_row["indexed_seq"] or 0))
+            if effective_upper <= lower_seq:
+                return {
+                    "session_key": session_key,
+                    "generation": gen,
+                    "since_seq": lower_seq,
+                    "up_to_seq": effective_upper,
+                    "observed": empty_observed,
+                    "observed_summary": "No observed milestones while away",
+                    "agent_said": None,
+                }
+
+            obs_rows = conn.execute(
+                "SELECT * FROM agent_activity_observations "
+                "WHERE session_key=? AND generation=? AND seq>? AND seq<=? "
+                "ORDER BY seq ASC, occurred_at ASC",
+                (session_key, gen, lower_seq, effective_upper),
+            ).fetchall()
+
+        files_edited: list[str] = []
+        seen_files: set[str] = set()
+        checks_passed = 0
+        checks_failed = 0
+        errors_count = 0
+        questions_waiting = 0
+        milestones_count = 0
+        agent_said: str | None = None
+
+        for row in obs_rows:
+            obs_kind = str(row["kind"])
+            obs_status = str(row["status"])
+            if obs_kind == "assistant_said":
+                snippet = str(row["summary"] or "").strip()
+                if snippet:
+                    agent_said = _bounded(snippet, AWAY_COMMENTARY_LIMIT)
+                continue
+
+            milestones_count += 1
+            if obs_kind == "edit":
+                if obs_status == "failed":
+                    errors_count += 1
+                else:
+                    raw_files = row["files_json"]
+                    if isinstance(raw_files, str) and raw_files:
+                        try:
+                            parsed_files = json.loads(raw_files)
+                        except (ValueError, TypeError):
+                            parsed_files = []
+                        if isinstance(parsed_files, list):
+                            for fname in parsed_files:
+                                if isinstance(fname, str) and fname and fname not in seen_files:
+                                    seen_files.add(fname)
+                                    files_edited.append(fname)
+            elif obs_kind == "check_passed":
+                checks_passed += 1
+            elif obs_kind == "check_failed":
+                checks_failed += 1
+                errors_count += 1
+            elif obs_kind == "error":
+                errors_count += 1
+            elif obs_kind == "question":
+                res_seq = int(row["result_seq"]) if row["result_seq"] is not None else None
+                answered_in_range = res_seq is not None and res_seq <= effective_upper
+                if not answered_in_range:
+                    questions_waiting += 1
+                elif obs_status == "failed":
+                    errors_count += 1
+
+        summary_parts: list[str] = []
+        if files_edited:
+            preview_files = ", ".join(files_edited[:3])
+            if len(files_edited) > 3:
+                preview_files += f" (+{len(files_edited) - 3} more)"
+            noun = "file" if len(files_edited) == 1 else "files"
+            summary_parts.append(f"Edited {len(files_edited)} {noun} ({preview_files})")
+        if checks_passed:
+            noun = "check" if checks_passed == 1 else "checks"
+            summary_parts.append(f"{checks_passed} {noun} exited 0")
+        if checks_failed:
+            noun = "check" if checks_failed == 1 else "checks"
+            summary_parts.append(f"{checks_failed} {noun} failed")
+        non_check_errors = max(0, errors_count - checks_failed)
+        if non_check_errors:
+            noun = "error" if non_check_errors == 1 else "errors"
+            summary_parts.append(f"{non_check_errors} {noun}")
+        if questions_waiting:
+            noun = "question" if questions_waiting == 1 else "questions"
+            summary_parts.append(f"{questions_waiting} {noun} waiting")
+        observed_summary = " · ".join(summary_parts) if summary_parts else "No observed milestones while away"
+
+        return {
+            "session_key": session_key,
+            "generation": gen,
+            "since_seq": lower_seq,
+            "up_to_seq": effective_upper,
+            "observed": {
+                "files_edited": files_edited,
+                "files_edited_count": len(files_edited),
+                "checks_passed": checks_passed,
+                "checks_failed": checks_failed,
+                "errors_count": errors_count,
+                "questions_waiting": questions_waiting,
+                "milestones_count": milestones_count,
+            },
+            "observed_summary": observed_summary,
+            "agent_said": agent_said,
+        }
 
     @staticmethod
     def _encode_cursor(occurred_at: float, item_id: str) -> str:

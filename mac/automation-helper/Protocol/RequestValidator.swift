@@ -111,6 +111,25 @@ final class RequestValidator {
             else {
                 throw AutomationValidationError(code: .invalidRequest)
             }
+        case .screenManage(let arguments):
+            let allowedActions: Set<String> = [
+                "start",
+                "upgrade_control",
+                "downgrade_view",
+                "stop",
+                "request_permissions",
+            ]
+            guard allowedActions.contains(arguments.action),
+                  !arguments.deviceID.isEmpty,
+                  arguments.deviceID.utf8.count <= 128,
+                  !arguments.installID.isEmpty,
+                  arguments.installID.utf8.count <= 256
+            else {
+                throw AutomationValidationError(code: .invalidRequest)
+            }
+            if let label = arguments.clientLabel, label.utf8.count > 128 {
+                throw AutomationValidationError(code: .invalidRequest)
+            }
         }
     }
 

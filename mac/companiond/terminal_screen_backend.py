@@ -267,6 +267,7 @@ class VTScreenBackend:
         self._dirty_row_indexes: tuple[int, ...] = tuple(range(int(getattr(screen, "rows", 0) or 0)))
         self._dirty_history: deque[tuple[int, tuple[int, ...]]] = deque(maxlen=self.DIRTY_HISTORY_GENERATIONS)
         self._row_cache: list[tuple[Any, tuple[TerminalCell, ...], str, bool] | None] = []
+        self._row_lookup: dict[tuple[Any, int, int, bool], tuple[Any, Any, tuple[TerminalCell, ...], str]] = {}
         self._pending_input_cache: tuple[tuple[str, ...], dict[str, Any] | None] | None = None
 
     def note_input_epoch(self, input_epoch: int | None = None) -> int:
@@ -306,6 +307,7 @@ class VTScreenBackend:
             self.screen.resize(rows, columns)
         self.generation += 1
         self._row_cache = []
+        self._row_lookup = {}
         self._dirty_row_indexes = self._consume_screen_dirty()
         self._dirty_history.append((self.generation, self._dirty_row_indexes))
         return self._build_state(dirty_row_indexes=self._dirty_row_indexes)
@@ -331,27 +333,35 @@ class VTScreenBackend:
         ):
             row_count = len(grid)
             wrapped_list = getattr(self.screen, "wrapped", None)
-            if len(self._row_cache) != row_count:
-                self._row_cache = [None] * row_count
+            prev_lookup = self._row_lookup
+            next_lookup: dict[tuple[Any, int, int, bool], tuple[Any, Any, tuple[TerminalCell, ...], str]] = {}
+            next_row_cache: list[tuple[Any, tuple[TerminalCell, ...], str, bool] | None] = [None] * row_count
             text_rows: list[str] = []
             visible_list: list[TerminalRow] = []
             gen = self.generation
             for index in range(row_count):
+                grid_row = grid[index]
+                attr_row = attrs[index]
                 wrapped = (
                     bool(wrapped_list[index])
                     if isinstance(wrapped_list, list) and index < len(wrapped_list)
                     else False
                 )
                 rev = revisions[index] if index < len(revisions) else None
-                row_key = (rev, id(grid[index]), id(attrs[index]), wrapped)
-                cached = self._row_cache[index]
-                if cached is not None and cached[0] == row_key:
-                    _, cells_tuple, text_str, wrapped = cached
+                row_key = (rev, id(grid_row), id(attr_row), wrapped)
+                cached_hit = prev_lookup.get(row_key)
+                if cached_hit is not None and cached_hit[0] is grid_row and cached_hit[1] is attr_row:
+                    _, _, cells_tuple, text_str = cached_hit
                 else:
-                    raw_cells = cell_row_fn(index)
-                    cells_tuple = tuple(TerminalCell(**cell) for cell in raw_cells)
-                    text_str = text_row_fn(index)
-                    self._row_cache[index] = (row_key, cells_tuple, text_str, wrapped)
+                    same_frame_hit = next_lookup.get(row_key)
+                    if same_frame_hit is not None and same_frame_hit[0] is grid_row and same_frame_hit[1] is attr_row:
+                        _, _, cells_tuple, text_str = same_frame_hit
+                    else:
+                        raw_cells = cell_row_fn(index)
+                        cells_tuple = tuple(TerminalCell(**cell) for cell in raw_cells)
+                        text_str = text_row_fn(index)
+                next_lookup[row_key] = (grid_row, attr_row, cells_tuple, text_str)
+                next_row_cache[index] = (row_key, cells_tuple, text_str, wrapped)
                 text_rows.append(text_str)
                 visible_list.append(
                     TerminalRow(
@@ -361,6 +371,8 @@ class VTScreenBackend:
                         dirty_generation=gen,
                     )
                 )
+            self._row_lookup = next_lookup
+            self._row_cache = next_row_cache
             reported_rows = int(getattr(self.screen, "rows", row_count) or row_count)
             return tuple(visible_list), text_rows, reported_rows
 

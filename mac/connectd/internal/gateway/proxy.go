@@ -99,6 +99,9 @@ type Options struct {
 	// GatewayToken resolves the secret that authenticates the private loopback
 	// hop to pairlingd. The handler strips client copies before each injection.
 	GatewayToken func() string
+	// ScreenStreamSocketPath is the owner-only Unix domain socket exposed by
+	// PairlingAutomation for binary WebSocket screen media & input bridging.
+	ScreenStreamSocketPath string
 }
 
 // processFunnelBodyAdmission is shared by every Funnel handler so a second
@@ -115,8 +118,9 @@ type Handler struct {
 	rateLimiter      RateLimiter
 	peerNodeResolver PeerNodeResolver
 	funnelMacIDHash  string
-	gatewayToken     func() string
-	funnelLimiter    *FunnelLimiter
+	gatewayToken           func() string
+	screenStreamSocketPath string
+	funnelLimiter          *FunnelLimiter
 	funnelAdmission  chan struct{}
 	proxy            *httputil.ReverseProxy
 }
@@ -174,10 +178,11 @@ func NewHandler(opts Options) (*Handler, error) {
 	}
 	upstream := *opts.Upstream
 	h := &Handler{
-		upstream:         &upstream,
-		maxBodyBytes:     maxBody,
-		gatewayToken:     opts.GatewayToken,
-		mode:             mode,
+		upstream:               &upstream,
+		maxBodyBytes:           maxBody,
+		gatewayToken:           opts.GatewayToken,
+		screenStreamSocketPath: strings.TrimSpace(opts.ScreenStreamSocketPath),
+		mode:                   mode,
 		logger:           opts.Logger,
 		rateLimiter:      opts.RateLimiter,
 		peerNodeResolver: opts.PeerNodeResolver,
@@ -307,6 +312,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.reject(w, r, http.StatusTooManyRequests, "rate_limited")
 		return
 	}
+	if r.Method == http.MethodGet && path == screenStreamWSPath && isWebSocketUpgrade(r) {
+		h.serveScreenStreamWS(w, r)
+		return
+	}
+
 	bodyLimit := h.requestBodyLimit(r.Method, path)
 	if bodyLimit > 0 {
 		if r.ContentLength > bodyLimit {

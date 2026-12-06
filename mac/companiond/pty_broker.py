@@ -3,7 +3,7 @@ from __future__ import annotations
 import fcntl
 import base64
 import codecs
-from collections import deque
+from collections import OrderedDict, deque
 import hashlib
 import json
 import os
@@ -56,6 +56,7 @@ _ABSOLUTE_PATH_ROOT_TOKENS = {
     "var",
 }
 _ANSI_COLOR_NAMES = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+_PRINTABLE_ASCII_RE = re.compile(r"[\x20-\x7e]+")
 # A fully styled 200x500 TerminalSurfaceV2 frame is larger than 8 MiB. Keep
 # the local-socket contract bounded, but large enough for the maximum grid the
 # broker itself permits.
@@ -472,8 +473,8 @@ def _terminal_surface_link_payload(
 
 
 _ROW_PAYLOAD_CACHE_LOCK = threading.Lock()
-_ROW_PAYLOAD_CACHE_MAX = 4096
-_ROW_PAYLOAD_CACHE: dict[int, tuple[tuple, list[dict], int, bool, str]] = {}
+_ROW_PAYLOAD_CACHE_MAX = 512
+_ROW_PAYLOAD_CACHE: OrderedDict[int, tuple[tuple, list[dict], bool, str]] = OrderedDict()
 
 
 def _cached_live_row_payload(row, live_window_start: int) -> dict:
@@ -485,18 +486,24 @@ def _cached_live_row_payload(row, live_window_start: int) -> dict:
         key = id(cells_obj)
         with _ROW_PAYLOAD_CACHE_LOCK:
             cached = _ROW_PAYLOAD_CACHE.get(key)
-        if cached is not None and cached[0] is cells_obj:
+            if cached is not None and cached[0] is cells_obj:
+                _ROW_PAYLOAD_CACHE.move_to_end(key)
+            else:
+                cached = None
+        if cached is not None:
             cells = cached[1]
-            if cached[2] == abs_index and cached[3] == wrapped:
-                cells_hash = cached[4]
+            if cached[2] == wrapped:
+                cells_hash = cached[3]
             else:
                 cells_hash = _sha256_prefixed({
-                    "index": abs_index,
                     "wrapped": wrapped,
                     "cells": cells,
                 })
                 with _ROW_PAYLOAD_CACHE_LOCK:
-                    _ROW_PAYLOAD_CACHE[key] = (cells_obj, cells, abs_index, wrapped, cells_hash)
+                    _ROW_PAYLOAD_CACHE[key] = (cells_obj, cells, wrapped, cells_hash)
+                    _ROW_PAYLOAD_CACHE.move_to_end(key)
+                    while len(_ROW_PAYLOAD_CACHE) > _ROW_PAYLOAD_CACHE_MAX:
+                        _ROW_PAYLOAD_CACHE.popitem(last=False)
             return {
                 "index": abs_index,
                 "wrapped": wrapped,
@@ -506,14 +513,14 @@ def _cached_live_row_payload(row, live_window_start: int) -> dict:
             }
         cells = [_terminal_surface_v2_cell_payload(cell) for cell in cells_obj]
         cells_hash = _sha256_prefixed({
-            "index": abs_index,
             "wrapped": wrapped,
             "cells": cells,
         })
         with _ROW_PAYLOAD_CACHE_LOCK:
-            if len(_ROW_PAYLOAD_CACHE) >= _ROW_PAYLOAD_CACHE_MAX:
-                _ROW_PAYLOAD_CACHE.pop(next(iter(_ROW_PAYLOAD_CACHE)), None)
-            _ROW_PAYLOAD_CACHE[key] = (cells_obj, cells, abs_index, wrapped, cells_hash)
+            _ROW_PAYLOAD_CACHE[key] = (cells_obj, cells, wrapped, cells_hash)
+            _ROW_PAYLOAD_CACHE.move_to_end(key)
+            while len(_ROW_PAYLOAD_CACHE) > _ROW_PAYLOAD_CACHE_MAX:
+                _ROW_PAYLOAD_CACHE.popitem(last=False)
         return {
             "index": abs_index,
             "wrapped": wrapped,
@@ -524,7 +531,6 @@ def _cached_live_row_payload(row, live_window_start: int) -> dict:
 
     cells = [_terminal_surface_v2_cell_payload(cell) for cell in cells_obj]
     row_material = {
-        "index": abs_index,
         "wrapped": wrapped,
         "cells": cells,
     }
@@ -535,6 +541,9 @@ def _cached_live_row_payload(row, live_window_start: int) -> dict:
         "cells_hash": _sha256_prefixed(row_material),
         "cells": cells,
     }
+
+
+_terminal_surface_v2_row_payload = _cached_live_row_payload
 
 
 def terminal_surface_v2_payload_from_state(
@@ -752,6 +761,7 @@ def _pending_input(rows: list[str]) -> dict | None:
 class VTScreen:
     SCROLLBACK_MEMORY_ROWS = 5000
     SCROLLBACK_DISK_BACKED_MEMORY_ROWS = 1000
+    SCROLLBACK_WRITE_BUFFER_BYTES = 64 * 1024
     MAX_CSI_CHARS = 256
     MAX_OSC_CHARS = 8192
     MAX_TITLE_CHARS = TERMINAL_TITLE_MAX_CHARS
@@ -779,6 +789,8 @@ class VTScreen:
         self.cursor_row = 0
         self.cursor_col = 0
         self.cursor_visible = True
+        self.application_cursor_keys: bool = False
+        self.bracketed_paste_mode: bool = False
         self._state = "normal"
         self._csi: list[str] = []
         self._osc: list[str] = []
@@ -814,6 +826,7 @@ class VTScreen:
         )
         self._scrollback_disk_start = 0
         self._scrollback_file_size = 0
+        self._scrollback_write_buf = bytearray()
         self._scrollback_sparse_offsets: list[tuple[int, int]] = []
         self._scrollback_fd: int | None = None
         self._scrollback_disk_complete = False
@@ -886,8 +899,31 @@ class VTScreen:
         # per-chunk decode turns the split character into replacement glyphs.
         # The incremental decoder buffers the partial tail until it completes.
         text = self._utf8_decoder.decode(data)
-        for ch in text:
-            self._feed_char(ch)
+        try:
+            pos = 0
+            length = len(text)
+            while pos < length:
+                if self._state == "normal" and self.cursor_col < self.columns:
+                    match = _PRINTABLE_ASCII_RE.match(text, pos)
+                    if match is not None:
+                        avail = self.columns - self.cursor_col
+                        run_len = min(match.end() - pos, avail)
+                        row = self.cursor_row
+                        col = self.cursor_col
+                        end = col + run_len
+                        self._sanitize_wide_boundary(row, col, end)
+                        attr = self._interned_active_attr()
+                        self.grid[row][col:end] = list(text[pos : pos + run_len])
+                        self.attrs[row][col:end] = [attr] * run_len
+                        self._touch(row)
+                        self.cursor_col = end
+                        pos += run_len
+                        continue
+                self._feed_char(text[pos])
+                pos += 1
+        finally:
+            if self._scrollback_write_buf:
+                self._flush_scrollback_buffer()
 
     def text_row(self, index: int) -> str:
         return "".join(self.grid[index]).rstrip()
@@ -977,6 +1013,24 @@ class VTScreen:
         return dirty
 
     def _feed_char(self, ch: str) -> None:
+        if self._state == "normal":
+            if "\x20" <= ch <= "\x7e":
+                self._put_ascii(ch)
+            elif ch == "\x1b":
+                self._state = "esc"
+            elif ch == "\r":
+                self.cursor_col = 0
+            elif ch == "\n":
+                self._linefeed()
+            elif ch == "\b":
+                self.cursor_col = max(0, self.cursor_col - 1)
+            elif ch == "\t":
+                next_tab = min(self.columns - 1, ((self.cursor_col // 8) + 1) * 8)
+                while self.cursor_col < next_tab:
+                    self._put_ascii(" ")
+            elif ch >= " ":
+                self._put(ch)
+            return
         if self._state == "osc":
             if ch == "\x07":
                 self._handle_osc("".join(self._osc))
@@ -1064,38 +1118,78 @@ class VTScreen:
                 self._state = "normal"
             return
 
-        if ch == "\x1b":
-            self._state = "esc"
-        elif ch == "\r":
+    def _sanitize_wide_boundary(self, row_idx: int, start_col: int, end_col: int) -> None:
+        if not (0 <= row_idx < self.rows) or start_col >= end_col:
+            return
+        row = self.grid[row_idx]
+        attr_row = self.attrs[row_idx]
+        cols = self.columns
+        if 0 <= start_col < cols and row[start_col] == "":
+            row[start_col] = " "
+            attr_row[start_col] = self._default_cell_attr
+            if start_col > 0:
+                row[start_col - 1] = " "
+                attr_row[start_col - 1] = self._default_cell_attr
+        if 0 < end_col < cols and row[end_col] == "":
+            row[end_col] = " "
+            attr_row[end_col] = self._default_cell_attr
+
+    def _put_ascii(self, ch: str) -> None:
+        if self.cursor_col >= self.columns:
+            self.wrapped[self.cursor_row] = True
+            self._touch(self.cursor_row)
             self.cursor_col = 0
-        elif ch == "\n":
             self._linefeed()
-        elif ch == "\b":
-            self.cursor_col = max(0, self.cursor_col - 1)
-        elif ch == "\t":
-            next_tab = min(self.columns - 1, ((self.cursor_col // 8) + 1) * 8)
-            while self.cursor_col < next_tab:
-                self._put(" ")
-        elif ch >= " ":
-            self._put(ch)
+        row = self.cursor_row
+        col = self.cursor_col
+        self._sanitize_wide_boundary(row, col, col + 1)
+        attr = self._interned_active_attr()
+        self.grid[row][col] = ch
+        self.attrs[row][col] = attr
+        self._touch(row)
+        self.cursor_col = col + 1
 
     def _put(self, ch: str) -> None:
         width = self._char_width(ch)
         if width == 0:
             self._append_combining(ch)
             return
+        if ord(ch[0]) > 0x7F and (self.cursor_col > 0 or self.cursor_row > 0):
+            prev = self._prev_cell_pos()
+            if prev is not None:
+                prow, pcol = prev
+                prev_text = self.grid[prow][pcol]
+                if prev_text.endswith("\u200d"):
+                    self.grid[prow][pcol] = prev_text + ch
+                    if (
+                        width == 2
+                        and prow == self.cursor_row
+                        and pcol == self.cursor_col - 1
+                        and pcol + 1 < self.columns
+                    ):
+                        self._sanitize_wide_boundary(prow, pcol + 1, pcol + 2)
+                        self.grid[prow][pcol + 1] = ""
+                        self.attrs[prow][pcol + 1] = self.attrs[prow][pcol]
+                        self.cursor_col = pcol + 2
+                    self._touch(prow)
+                    return
         if self.cursor_col >= self.columns or self.cursor_col + width > self.columns:
             self.wrapped[self.cursor_row] = True
+            self._touch(self.cursor_row)
             self.cursor_col = 0
             self._linefeed()
+        row = self.cursor_row
+        col = self.cursor_col
+        end_col = min(self.columns, col + width)
+        self._sanitize_wide_boundary(row, col, end_col)
         attr = self._interned_active_attr()
-        self.grid[self.cursor_row][self.cursor_col] = ch
-        self.attrs[self.cursor_row][self.cursor_col] = attr
-        if width == 2 and self.cursor_col + 1 < self.columns:
-            self.grid[self.cursor_row][self.cursor_col + 1] = ""
-            self.attrs[self.cursor_row][self.cursor_col + 1] = attr
-        self._touch(self.cursor_row)
-        self.cursor_col += width
+        self.grid[row][col] = ch
+        self.attrs[row][col] = attr
+        if width == 2 and col + 1 < self.columns:
+            self.grid[row][col + 1] = ""
+            self.attrs[row][col + 1] = attr
+        self._touch(row)
+        self.cursor_col = col + width
 
     def _linefeed(self) -> None:
         if self.cursor_row >= self.scroll_bottom:
@@ -1146,6 +1240,7 @@ class VTScreen:
                 self.cursor_col = 0
                 self._touch_all()
             elif mode == 0:
+                self._sanitize_wide_boundary(self.cursor_row, self.cursor_col, self.columns)
                 for c in range(self.cursor_col, self.columns):
                     self.grid[self.cursor_row][c] = " "
                     self.attrs[self.cursor_row][c] = self._default_cell_attr
@@ -1162,11 +1257,14 @@ class VTScreen:
                 self.wrapped[self.cursor_row] = False
                 self._touch(self.cursor_row)
             elif mode == 1:
-                for c in range(0, self.cursor_col + 1):
+                end_col = min(self.columns, self.cursor_col + 1)
+                self._sanitize_wide_boundary(self.cursor_row, 0, end_col)
+                for c in range(0, end_col):
                     self.grid[self.cursor_row][c] = " "
                     self.attrs[self.cursor_row][c] = self._default_cell_attr
                 self._touch(self.cursor_row)
             else:
+                self._sanitize_wide_boundary(self.cursor_row, self.cursor_col, self.columns)
                 for c in range(self.cursor_col, self.columns):
                     self.grid[self.cursor_row][c] = " "
                     self.attrs[self.cursor_row][c] = self._default_cell_attr
@@ -1197,8 +1295,12 @@ class VTScreen:
         elif final in {"h", "l"} and private:
             modes = [value(i, 0) for i in range(len(parts) or 1)]
             enabled = final == "h"
+            if 1 in modes:
+                self.application_cursor_keys = enabled
             if 25 in modes:
                 self.cursor_visible = enabled
+            if 2004 in modes:
+                self.bracketed_paste_mode = enabled
             if any(mode in {47, 1047, 1049} for mode in modes):
                 if enabled:
                     self._enter_alternate_screen()
@@ -1213,21 +1315,53 @@ class VTScreen:
     def _char_width(ch: str) -> int:
         if not ch:
             return 0
-        if unicodedata.combining(ch):
-            return 0
-        if unicodedata.east_asian_width(ch) in {"W", "F"}:
+        if len(ch) == 1:
+            if "\x20" <= ch <= "\x7e":
+                return 1
+            if ch in {"\u200d", "\ufe0e", "\ufe0f"} or unicodedata.combining(ch):
+                return 0
+            if unicodedata.east_asian_width(ch) in {"W", "F"}:
+                return 2
+            return 1
+        if "\u200d" in ch or "\ufe0f" in ch:
+            for c in ch:
+                if unicodedata.east_asian_width(c) in {"W", "F"} or ord(c) >= 0x2600:
+                    return 2
+        lead = ch[0]
+        if "\x20" <= lead <= "\x7e":
+            return 1
+        if unicodedata.east_asian_width(lead) in {"W", "F"}:
             return 2
         return 1
 
+    def _prev_cell_pos(self) -> tuple[int, int] | None:
+        if self.cursor_col > 0:
+            col = self.cursor_col - 1
+            if self.grid[self.cursor_row][col] == "" and col > 0:
+                col -= 1
+            if self.grid[self.cursor_row][col] not in {"", " "}:
+                return (self.cursor_row, col)
+            return None
+        if self.cursor_row > 0:
+            prev_row = self.cursor_row - 1
+            col = self.columns - 1
+            if self.grid[prev_row][col] == "" and col > 0:
+                col -= 1
+            if self.grid[prev_row][col] not in {"", " "}:
+                return (prev_row, col)
+        return None
+
     def _append_combining(self, ch: str) -> None:
-        positions = [(self.cursor_row, self.cursor_col - 1)]
-        if self.cursor_col == 0 and self.cursor_row > 0:
-            positions.append((self.cursor_row - 1, self.columns - 1))
-        for row, col in positions:
-            if 0 <= row < self.rows and 0 <= col < self.columns and self.grid[row][col] not in {"", " "}:
-                self.grid[row][col] = unicodedata.normalize("NFC", self.grid[row][col] + ch)
-                self._touch(row)
-                return
+        pos = self._prev_cell_pos()
+        if pos is None:
+            return
+        row, col = pos
+        base = self.grid[row][col]
+        combined = base + ch
+        if ch not in {"\u200d", "\ufe0e", "\ufe0f"} and "\u200d" not in base:
+            combined = unicodedata.normalize("NFC", combined)
+        self.grid[row][col] = combined
+        self._touch(row)
 
     def _handle_sgr(self, params: list[int]) -> None:
         i = 0
@@ -1279,15 +1413,25 @@ class VTScreen:
         count = max(1, min(count, self.columns - self.cursor_col))
         row = self.grid[self.cursor_row]
         attrs = self.attrs[self.cursor_row]
+        if 0 <= self.cursor_col < self.columns and row[self.cursor_col] == "":
+            row[self.cursor_col] = " "
+            attrs[self.cursor_col] = self._default_cell_attr
+            if self.cursor_col > 0:
+                row[self.cursor_col - 1] = " "
+                attrs[self.cursor_col - 1] = self._default_cell_attr
         for _ in range(count):
             row.insert(self.cursor_col, " ")
             attrs.insert(self.cursor_col, self._default_cell_attr)
             row.pop()
             attrs.pop()
+        if self.columns > 0 and row[-1] not in {"", " "} and self._char_width(row[-1]) == 2:
+            row[-1] = " "
+            attrs[-1] = self._default_cell_attr
         self._touch(self.cursor_row)
 
     def _delete_characters(self, count: int) -> None:
         count = max(1, min(count, self.columns - self.cursor_col))
+        self._sanitize_wide_boundary(self.cursor_row, self.cursor_col, self.cursor_col + count)
         row = self.grid[self.cursor_row]
         attrs = self.attrs[self.cursor_row]
         for _ in range(count):
@@ -1299,6 +1443,7 @@ class VTScreen:
 
     def _erase_characters(self, count: int) -> None:
         count = max(1, min(count, self.columns - self.cursor_col))
+        self._sanitize_wide_boundary(self.cursor_row, self.cursor_col, self.cursor_col + count)
         for col in range(self.cursor_col, self.cursor_col + count):
             self.grid[self.cursor_row][col] = " "
             self.attrs[self.cursor_row][col] = self._default_cell_attr
@@ -1333,13 +1478,16 @@ class VTScreen:
             return
         count = max(1, min(count, self.scroll_bottom - self.cursor_row + 1))
         for _ in range(count):
+            self._row_revision += 1
             self.grid.insert(self.cursor_row, self._blank_text_row())
             self.attrs.insert(self.cursor_row, self._blank_attr_row())
             self.wrapped.insert(self.cursor_row, False)
+            self._row_revisions.insert(self.cursor_row, self._row_revision)
             del self.grid[self.scroll_bottom + 1]
             del self.attrs[self.scroll_bottom + 1]
             del self.wrapped[self.scroll_bottom + 1]
-        self._touch_span(self.cursor_row, self.scroll_bottom)
+            del self._row_revisions[self.scroll_bottom + 1]
+        self._dirty.update(range(max(0, self.cursor_row), min(self.rows - 1, self.scroll_bottom) + 1))
 
     def _delete_lines(self, count: int) -> None:
         if not (self.scroll_top <= self.cursor_row <= self.scroll_bottom):
@@ -1349,26 +1497,103 @@ class VTScreen:
             del self.grid[self.cursor_row]
             del self.attrs[self.cursor_row]
             del self.wrapped[self.cursor_row]
+            del self._row_revisions[self.cursor_row]
+            self._row_revision += 1
             self.grid.insert(self.scroll_bottom, self._blank_text_row())
             self.attrs.insert(self.scroll_bottom, self._blank_attr_row())
             self.wrapped.insert(self.scroll_bottom, False)
-        self._touch_span(self.cursor_row, self.scroll_bottom)
+            self._row_revisions.insert(self.scroll_bottom, self._row_revision)
+        self._dirty.update(range(max(0, self.cursor_row), min(self.rows - 1, self.scroll_bottom) + 1))
 
     def _scroll_up(self, top: int, bottom: int, count: int) -> None:
+        top = max(0, min(self.rows - 1, top))
+        bottom = max(top, min(self.rows - 1, bottom))
         for _ in range(max(1, count)):
             if top == 0 and not self.alternate_screen:
-                self._append_scrollback(self._capture_cell_row(0))
+                self._append_scrollback(
+                    self._capture_cell_row(0, strip_defaults=True),
+                    _already_compact=True,
+                )
             del self.grid[top]
             del self.attrs[top]
             del self.wrapped[top]
+            del self._row_revisions[top]
+            self._row_revision += 1
             self.grid.insert(bottom, self._blank_text_row())
             self.attrs.insert(bottom, self._blank_attr_row())
             self.wrapped.insert(bottom, False)
-        self._touch_span(top, bottom)
+            self._row_revisions.insert(bottom, self._row_revision)
+        self._dirty.update(range(top, bottom + 1))
 
-    def _capture_cell_row(self, index: int) -> list[dict]:
+    @staticmethod
+    def _compact_scrollback_cell(cell: dict) -> dict:
+        compact: dict[str, Any] = {"text": str(cell.get("text", ""))}
+        width = cell.get("width", 1)
+        if width not in (None, 1):
+            compact["width"] = int(width)
+        fg = cell.get("fg", "default")
+        if fg not in (None, "default"):
+            compact["fg"] = fg
+        bg = cell.get("bg", "default")
+        if bg not in (None, "default"):
+            compact["bg"] = bg
+        for bool_key in ("bold", "italic", "underline", "inverse"):
+            if cell.get(bool_key) is True:
+                compact[bool_key] = True
+        underline_style = cell.get("underline_style")
+        if underline_style not in (None, "none"):
+            compact["underline_style"] = underline_style
+        link = cell.get("link")
+        if link is not None:
+            compact["link"] = link
+        link_id = cell.get("link_id")
+        if link_id is not None:
+            compact["link_id"] = link_id
+        for extra_k, extra_v in cell.items():
+            if (
+                extra_k not in {
+                    "text", "width", "fg", "bg", "bold", "italic",
+                    "underline", "inverse", "underline_style", "link", "link_id",
+                }
+                and extra_v is not None
+                and extra_v is not False
+            ):
+                compact[extra_k] = extra_v
+        return compact
+
+    @classmethod
+    def _hydrate_scrollback_cell(cls, compact: dict) -> dict:
+        text = str(compact.get("text", ""))
+        raw_width = compact.get("width")
+        if raw_width is None:
+            width = 1 if (len(text) == 1 and "\x20" <= text <= "\x7e") else max(1, cls._char_width(text))
+        else:
+            width = max(1, int(raw_width))
+        cell: dict[str, Any] = {
+            "text": text,
+            "width": width,
+            "fg": compact.get("fg", "default"),
+            "bg": compact.get("bg", "default"),
+            "bold": bool(compact.get("bold", False)),
+            "italic": bool(compact.get("italic", False)),
+            "underline": bool(compact.get("underline", False)),
+            "inverse": bool(compact.get("inverse", False)),
+            "link_id": compact.get("link_id", None),
+        }
+        if "underline_style" in compact:
+            cell["underline_style"] = compact["underline_style"]
+        if "link" in compact:
+            cell["link"] = compact["link"]
+        for extra_k, extra_v in compact.items():
+            if extra_k not in cell:
+                cell[extra_k] = extra_v
+        return cell
+
+    def _capture_cell_row(self, index: int, *, strip_defaults: bool = False) -> list[dict]:
         row = self.grid[index]
         attr_row = self.attrs[index]
+        default_attr = self._default_cell_attr
+        cols = len(row)
         last = -1
         for idx, ch in enumerate(row):
             if ch not in {" ", ""}:
@@ -1378,47 +1603,119 @@ class VTScreen:
             ch = row[idx]
             if ch == "":
                 continue
-            cells.append({
-                "text": ch,
-                "width": max(1, self._char_width(ch)),
-                **attr_row[idx],
-            })
+            if idx + 1 < cols and row[idx + 1] == "":
+                width = 2
+            elif len(ch) == 1 and "\x20" <= ch <= "\x7e":
+                width = 1
+            else:
+                width = max(1, self._char_width(ch))
+            attr = attr_row[idx]
+            if not strip_defaults:
+                cells.append({
+                    "text": ch,
+                    "width": width,
+                    **attr,
+                })
+            elif attr is default_attr:
+                if width == 1:
+                    cells.append({"text": ch})
+                else:
+                    cells.append({"text": ch, "width": width})
+            else:
+                cell: dict[str, Any] = {"text": ch}
+                if width != 1:
+                    cell["width"] = width
+                fg = attr.get("fg", "default")
+                if fg not in (None, "default"):
+                    cell["fg"] = fg
+                bg = attr.get("bg", "default")
+                if bg not in (None, "default"):
+                    cell["bg"] = bg
+                if attr.get("bold") is True:
+                    cell["bold"] = True
+                if attr.get("italic") is True:
+                    cell["italic"] = True
+                if attr.get("underline") is True:
+                    cell["underline"] = True
+                if attr.get("inverse") is True:
+                    cell["inverse"] = True
+                underline_style = attr.get("underline_style")
+                if underline_style not in (None, "none"):
+                    cell["underline_style"] = underline_style
+                link = attr.get("link")
+                if link is not None:
+                    cell["link"] = link
+                link_id = attr.get("link_id")
+                if link_id is not None:
+                    cell["link_id"] = link_id
+                cells.append(cell)
         return cells
 
-    def _append_scrollback(self, row: list[dict]) -> None:
+    def _flush_scrollback_buffer(self) -> None:
+        if not self._scrollback_write_buf:
+            return
+        if self._scrollback_fd is None or not self._scrollback_disk_complete:
+            self._scrollback_write_buf = bytearray()
+            return
+        chunk = bytes(self._scrollback_write_buf)
+        self._scrollback_write_buf.clear()
+        try:
+            view = memoryview(chunk)
+            written = 0
+            total = len(view)
+            while written < total:
+                count = os.write(self._scrollback_fd, view[written:])
+                if count <= 0:
+                    raise OSError("scrollback write made no progress")
+                written += count
+            self._scrollback_file_size += written
+        except OSError:
+            self._scrollback_write_buf = bytearray()
+            self._scrollback_disk_complete = False
+            self._scrollback_sparse_offsets.clear()
+            self.close_scrollback()
+
+    def _append_scrollback(self, row: list[dict], *, _already_compact: bool = False) -> None:
+        compact_row = row if _already_compact else [self._compact_scrollback_cell(c) for c in row]
         row_index = self._scrollback_count
-        self._scrollback.append(row)
+        self._scrollback.append(compact_row)
         self._scrollback_count += 1
         if self._scrollback_fd is None or not self._scrollback_disk_complete:
             return
         try:
             payload = json.dumps(
-                row,
+                compact_row,
                 ensure_ascii=False,
                 separators=(",", ":"),
             ).encode("utf-8") + b"\n"
-            offset = self._scrollback_file_size
+            offset = self._scrollback_file_size + len(self._scrollback_write_buf)
             if (
                 not self._scrollback_sparse_offsets
                 or offset - self._scrollback_sparse_offsets[-1][1]
                 >= self._scrollback_index_stride_bytes
             ):
                 self._scrollback_sparse_offsets.append((row_index, offset))
-            written = 0
-            while written < len(payload):
-                count = os.write(self._scrollback_fd, payload[written:])
-                if count <= 0:
-                    raise OSError("scrollback write made no progress")
-                written += count
-            self._scrollback_file_size = offset + written
-            if self._scrollback_file_size > self._scrollback_budget_bytes:
-                self._compact_scrollback_spool(self._scrollback_file_size)
+            self._scrollback_write_buf.extend(payload)
+            if len(self._scrollback_write_buf) >= self.SCROLLBACK_WRITE_BUFFER_BYTES:
+                self._flush_scrollback_buffer()
+            if (
+                self._scrollback_disk_complete
+                and self._scrollback_file_size + len(self._scrollback_write_buf)
+                > self._scrollback_budget_bytes
+            ):
+                self._flush_scrollback_buffer()
+                if self._scrollback_disk_complete and self._scrollback_file_size > self._scrollback_budget_bytes:
+                    self._compact_scrollback_spool(self._scrollback_file_size)
         except OSError:
+            self._scrollback_write_buf.clear()
             self._scrollback_disk_complete = False
             self._scrollback_sparse_offsets.clear()
             self.close_scrollback()
 
     def _compact_scrollback_spool(self, file_size: int) -> None:
+        if self._scrollback_write_buf:
+            self._flush_scrollback_buffer()
+            file_size = self._scrollback_file_size
         if (
             self._scrollback_fd is None
             or self._scrollback_path is None
@@ -1480,6 +1777,8 @@ class VTScreen:
             tmp.unlink(missing_ok=True)
 
     def _rebuild_scrollback_sparse_index(self) -> None:
+        if self._scrollback_write_buf:
+            self._flush_scrollback_buffer()
         if self._scrollback_path is None:
             self._scrollback_sparse_offsets = []
             return
@@ -1530,9 +1829,11 @@ class VTScreen:
         if mem_len > 0 and start >= mem_start:
             offset = start - mem_start
             return [
-                list(self._scrollback[index])
+                [self._hydrate_scrollback_cell(c) for c in self._scrollback[index]]
                 for index in range(offset, offset + size)
             ]
+        if self._scrollback_write_buf:
+            self._flush_scrollback_buffer()
         if (
             self._scrollback_disk_complete
             and self._scrollback_path is not None
@@ -1560,15 +1861,32 @@ class VTScreen:
                     decoded = json.loads(line)
                     if not isinstance(decoded, list):
                         raise ValueError("scrollback row is not a list")
-                    rows.append(decoded)
+                    rows.append([self._hydrate_scrollback_cell(c) for c in decoded])
             return rows
         relative_start = start - self.scrollback_retained_start
         return [
-            list(self._scrollback[index])
+            [self._hydrate_scrollback_cell(c) for c in self._scrollback[index]]
             for index in range(relative_start, relative_start + size)
         ]
 
     def close_scrollback(self, *, remove: bool = False) -> None:
+        if remove:
+            self._scrollback_write_buf = bytearray()
+        elif self._scrollback_write_buf and self._scrollback_fd is not None and self._scrollback_disk_complete:
+            chunk = bytes(self._scrollback_write_buf)
+            self._scrollback_write_buf.clear()
+            try:
+                view = memoryview(chunk)
+                written = 0
+                total = len(view)
+                while written < total:
+                    count = os.write(self._scrollback_fd, view[written:])
+                    if count <= 0:
+                        break
+                    written += count
+                self._scrollback_file_size += written
+            except OSError:
+                pass
         descriptor = self._scrollback_fd
         self._scrollback_fd = None
         if descriptor is not None:
@@ -1587,14 +1905,19 @@ class VTScreen:
                 pass
 
     def _scroll_down(self, top: int, bottom: int, count: int) -> None:
+        top = max(0, min(self.rows - 1, top))
+        bottom = max(top, min(self.rows - 1, bottom))
         for _ in range(max(1, count)):
             del self.grid[bottom]
             del self.attrs[bottom]
             del self.wrapped[bottom]
+            del self._row_revisions[bottom]
+            self._row_revision += 1
             self.grid.insert(top, self._blank_text_row())
             self.attrs.insert(top, self._blank_attr_row())
             self.wrapped.insert(top, False)
-        self._touch_span(top, bottom)
+            self._row_revisions.insert(top, self._row_revision)
+        self._dirty.update(range(top, bottom + 1))
 
     def _handle_osc(self, payload: str) -> None:
         if payload.startswith(("0;", "2;")):
@@ -1614,13 +1937,16 @@ class VTScreen:
                 self.current_link_id = None
             self._active_attr_dict = None
 
-    def _reset(self) -> None:
+    def _reset(self, *, preserve_modes: bool = False) -> None:
         self.grid = [self._blank_text_row() for _ in range(self.rows)]
         self.attrs = [self._blank_attr_row() for _ in range(self.rows)]
         self.wrapped = [False for _ in range(self.rows)]
         self.cursor_row = 0
         self.cursor_col = 0
         self.cursor_visible = True
+        if not preserve_modes:
+            self.application_cursor_keys = False
+            self.bracketed_paste_mode = False
         self.scroll_top = 0
         self.scroll_bottom = self.rows - 1
         self.current_attr = self._default_attr()
@@ -1639,7 +1965,7 @@ class VTScreen:
             "cursor_col": self.cursor_col,
             "cursor_visible": self.cursor_visible,
         }
-        self._reset()
+        self._reset(preserve_modes=True)
         self.alternate_screen = True
 
     def _exit_alternate_screen(self) -> None:

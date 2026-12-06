@@ -1,0 +1,455 @@
+package gateway
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+const (
+	screenStreamWSPath         = "/screen-stream/ws"
+	screenTicketHeader         = "X-Pairling-Screen-Ticket"
+	screenRouteHintHeader      = "X-Pairling-Route-Hint"
+	screenMaxHelperFrameBytes  = 16 * 1024 * 1024
+	screenMaxClientFrameBytes  = 512 * 1024
+	screenSocketWriteTimeout   = 2500 * time.Millisecond
+	screenHandshakeTag         = byte(0x00)
+	screenVideoFrameTag        = byte(0x01)
+	screenCursorUpdateTag      = byte(0x02)
+	screenStreamStatusTag      = byte(0x03)
+	screenClientControlTag     = byte(0x10)
+)
+
+var screenTicketPattern = regexp.MustCompile(`^scr_[A-Za-z0-9_-]{20,128}$`)
+
+type screenMediaHandshake struct {
+	Ticket         string `json:"ticket"`
+	PeerNodeID     string `json:"peer_node_id,omitempty"`
+	PeerProvenance string `json:"peer_provenance,omitempty"`
+	RouteHint      string `json:"route_hint,omitempty"`
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if !headerContainsToken(r.Header, "Connection", "upgrade") {
+		return false
+	}
+	return headerContainsToken(r.Header, "Upgrade", "websocket")
+}
+
+func headerContainsToken(h http.Header, key, token string) bool {
+	for _, raw := range h.Values(key) {
+		for _, part := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractScreenTicket(r *http.Request) string {
+	if h := strings.TrimSpace(r.Header.Get(screenTicketHeader)); h != "" {
+		return h
+	}
+	return strings.TrimSpace(r.URL.Query().Get("ticket"))
+}
+
+func normalizeRouteHint(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "derp") {
+		return "derp"
+	}
+	return "direct"
+}
+
+func (h *Handler) authorizeScreenStreamUpgrade(r *http.Request) (nodeID string, provenance string, status int, code string, ok bool) {
+	if !hasBearer(r.Header) {
+		return "", "", http.StatusUnauthorized, "unauthorized", false
+	}
+	if h.mode == ExposureModeSSH {
+		provenance = "ssh_gateway"
+	}
+	if h.peerNodeResolver != nil {
+		if resolvedNode, resolvedProv, resolvedOK := h.peerNodeResolver.PeerNodeID(r.Context(), r.RemoteAddr); resolvedOK {
+			if trimmed := strings.TrimSpace(resolvedNode); trimmed != "" {
+				nodeID = trimmed
+				provenance = resolvedProv
+			}
+		}
+	}
+
+	probeURL := *h.upstream
+	probeURL.Path = joinPath(h.upstream.Path, "/routez")
+	probeURL.RawQuery = ""
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL.String(), nil)
+	if err != nil {
+		return "", "", http.StatusBadGateway, "upstream_error", false
+	}
+	req.Header.Set("Authorization", r.Header.Get("Authorization"))
+	if nodeID != "" {
+		req.Header.Set(peerNodeHeader, nodeID)
+	}
+	if provenance != "" {
+		req.Header.Set(peerProvenanceHeader, provenance)
+	}
+	if h.gatewayToken != nil {
+		if token := strings.TrimSpace(h.gatewayToken()); token != "" {
+			req.Header.Set("X-Pairling-Connect-Gateway", "pairling-connectd")
+			req.Header.Set(internalTokenHeader, token)
+		}
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", http.StatusBadGateway, "upstream_error", false
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return "", "", http.StatusBadGateway, "upstream_error", false
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !routeResponseIsValid(body) {
+		rejStatus := resp.StatusCode
+		if rejStatus < 400 {
+			rejStatus = http.StatusForbidden
+		}
+		return "", "", rejStatus, "screen_auth_rejected", false
+	}
+	return nodeID, provenance, http.StatusOK, "", true
+}
+
+func validateOwnedMediaSocket(socketPath string) error {
+	if strings.TrimSpace(socketPath) == "" {
+		return errors.New("screen media socket not configured")
+	}
+	info, err := os.Lstat(socketPath)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("screen media path is not a unix socket")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return errors.New("screen media socket has unsafe permissions")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return errors.New("screen media socket uid mismatch")
+	}
+	return nil
+}
+
+func (h *Handler) serveScreenStreamWS(w http.ResponseWriter, r *http.Request) {
+	ticket := extractScreenTicket(r)
+	if !screenTicketPattern.MatchString(ticket) {
+		h.reject(w, r, http.StatusBadRequest, "invalid_screen_ticket")
+		return
+	}
+	if err := validateOwnedMediaSocket(h.screenStreamSocketPath); err != nil {
+		h.reject(w, r, http.StatusServiceUnavailable, "screen_helper_unavailable")
+		return
+	}
+
+	nodeID, provenance, rejStatus, rejCode, authorized := h.authorizeScreenStreamUpgrade(r)
+	if !authorized {
+		h.reject(w, r, rejStatus, rejCode)
+		return
+	}
+
+	routeHint := normalizeRouteHint(r.Header.Get(screenRouteHintHeader))
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	unixConn, err := dialer.DialContext(r.Context(), "unix", h.screenStreamSocketPath)
+	if err != nil {
+		h.reject(w, r, http.StatusServiceUnavailable, "screen_helper_unreachable")
+		return
+	}
+	defer unixConn.Close()
+
+	handshakeJSON, err := json.Marshal(screenMediaHandshake{
+		Ticket:         ticket,
+		PeerNodeID:     nodeID,
+		PeerProvenance: provenance,
+		RouteHint:      routeHint,
+	})
+	if err != nil {
+		h.reject(w, r, http.StatusInternalServerError, "handshake_encode_failed")
+		return
+	}
+	handshakePayload := make([]byte, 1+len(handshakeJSON))
+	handshakePayload[0] = screenHandshakeTag
+	copy(handshakePayload[1:], handshakeJSON)
+
+	if err := writeLengthPrefixedFrame(unixConn, handshakePayload, screenSocketWriteTimeout); err != nil {
+		h.reject(w, r, http.StatusServiceUnavailable, "screen_handshake_failed")
+		return
+	}
+
+	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		CompressionMode:    websocket.CompressionDisabled,
+		InsecureSkipVerify: true, // Authenticated by Bearer + Tailscale peer node + single-use ticket.
+	})
+	if err != nil {
+		h.log(r, http.StatusBadRequest, "ws_accept_failed")
+		return
+	}
+	wsConn.SetReadLimit(screenMaxClientFrameBytes)
+	defer wsConn.CloseNow()
+
+	h.log(r, http.StatusSwitchingProtocols, "screen_stream_upgraded")
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	var unixWriteMu sync.Mutex
+	sendToHelper := func(payload []byte) error {
+		unixWriteMu.Lock()
+		defer unixWriteMu.Unlock()
+		return writeLengthPrefixedFrame(unixConn, payload, screenSocketWriteTimeout)
+	}
+
+	requestPLI := func() {
+		pli := append([]byte{screenClientControlTag}, []byte(`{"type":"pli"}`)...)
+		_ = sendToHelper(pli)
+	}
+
+	outSlot := newLatestOnlyWSSender(ctx, wsConn, requestPLI)
+	defer outSlot.Close()
+
+	errCh := make(chan error, 2)
+
+	// Helper -> WebSocket reader
+	go func() {
+		for {
+			frame, rerr := readLengthPrefixedFrame(unixConn, screenMaxHelperFrameBytes)
+			if rerr != nil {
+				errCh <- rerr
+				return
+			}
+			if len(frame) == 0 {
+				continue
+			}
+			switch frame[0] {
+			case screenVideoFrameTag:
+				outSlot.EnqueueVideo(frame)
+			case screenCursorUpdateTag:
+				outSlot.EnqueueCursor(frame)
+			default:
+				outSlot.EnqueueControl(frame)
+			}
+		}
+	}()
+
+	// WebSocket -> Helper reader
+	go func() {
+		for {
+			msgType, payload, rerr := wsConn.Read(ctx)
+			if rerr != nil {
+				errCh <- rerr
+				return
+			}
+			if msgType != websocket.MessageBinary || len(payload) == 0 {
+				continue
+			}
+			if werr := sendToHelper(payload); werr != nil {
+				errCh <- werr
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+	case <-errCh:
+	case <-outSlot.Done():
+	}
+	cancel()
+	_ = unixConn.Close()
+	_ = wsConn.Close(websocket.StatusNormalClosure, "")
+}
+
+// latestOnlyWSSender maintains a 1-frame latest-only video send slot before
+// WebSocket writes so TCP/DERP head-of-line queue buildup never accumulates
+// stale P-frames.
+type latestOnlyWSSender struct {
+	mu           sync.Mutex
+	wake         chan struct{}
+	done         chan struct{}
+	closed       bool
+	controlQueue [][]byte
+	latestCursor []byte
+	latestVideo  []byte
+	onVideoDrop  func()
+}
+
+func newLatestOnlyWSSender(ctx context.Context, ws *websocket.Conn, onVideoDrop func()) *latestOnlyWSSender {
+	s := &latestOnlyWSSender{
+		wake:        make(chan struct{}, 1),
+		done:        make(chan struct{}),
+		onVideoDrop: onVideoDrop,
+	}
+	go s.loop(ctx, ws)
+	return s
+}
+
+func (s *latestOnlyWSSender) Done() <-chan struct{} {
+	return s.done
+}
+
+func (s *latestOnlyWSSender) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.controlQueue = nil
+	s.latestCursor = nil
+	s.latestVideo = nil
+	s.mu.Unlock()
+	s.signal()
+}
+
+func (s *latestOnlyWSSender) EnqueueControl(frame []byte) {
+	cp := append([]byte(nil), frame...)
+	s.mu.Lock()
+	if !s.closed {
+		if len(s.controlQueue) >= 32 {
+			s.controlQueue = s.controlQueue[1:]
+		}
+		s.controlQueue = append(s.controlQueue, cp)
+	}
+	s.mu.Unlock()
+	s.signal()
+}
+
+func (s *latestOnlyWSSender) EnqueueCursor(frame []byte) {
+	cp := append([]byte(nil), frame...)
+	s.mu.Lock()
+	if !s.closed {
+		s.latestCursor = cp
+	}
+	s.mu.Unlock()
+	s.signal()
+}
+
+func (s *latestOnlyWSSender) EnqueueVideo(frame []byte) {
+	cp := append([]byte(nil), frame...)
+	dropped := false
+	s.mu.Lock()
+	if !s.closed {
+		if s.latestVideo != nil {
+			dropped = true
+		}
+		s.latestVideo = cp
+	}
+	s.mu.Unlock()
+	if dropped && s.onVideoDrop != nil {
+		go s.onVideoDrop()
+	}
+	s.signal()
+}
+
+func (s *latestOnlyWSSender) signal() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *latestOnlyWSSender) loop(ctx context.Context, ws *websocket.Conn) {
+	defer close(s.done)
+	for {
+		var next []byte
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		if len(s.controlQueue) > 0 {
+			next = s.controlQueue[0]
+			s.controlQueue = s.controlQueue[1:]
+		} else if s.latestCursor != nil {
+			next = s.latestCursor
+			s.latestCursor = nil
+		} else if s.latestVideo != nil {
+			next = s.latestVideo
+			s.latestVideo = nil
+		}
+		s.mu.Unlock()
+
+		if next == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.wake:
+				continue
+			}
+		}
+
+		writeCtx, cancel := context.WithTimeout(ctx, screenSocketWriteTimeout)
+		err := ws.Write(writeCtx, websocket.MessageBinary, next)
+		cancel()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func writeLengthPrefixedFrame(conn net.Conn, payload []byte, timeout time.Duration) error {
+	if len(payload) == 0 || len(payload) > screenMaxHelperFrameBytes {
+		return errors.New("invalid screen frame size")
+	}
+	if timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+	if err := writeFull(conn, hdr[:]); err != nil {
+		return err
+	}
+	return writeFull(conn, payload)
+}
+
+func readLengthPrefixedFrame(conn net.Conn, maxBytes int) ([]byte, error) {
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return nil, err
+	}
+	length := int(binary.BigEndian.Uint32(hdr[:]))
+	if length <= 0 || length > maxBytes {
+		return nil, errors.New("screen frame length out of bounds")
+	}
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+func writeFull(w io.Writer, data []byte) error {
+	offset := 0
+	for offset < len(data) {
+		n, err := w.Write(data[offset:])
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		offset += n
+	}
+	return nil
+}

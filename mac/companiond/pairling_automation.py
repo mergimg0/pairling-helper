@@ -446,6 +446,69 @@ class AutomationHelperClient:
         )
         return self._finalize_mutation_response(response)
 
+    def list_screen_sources(
+        self,
+        *,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        effective_timeout = 5_000 if timeout_ms is None else timeout_ms
+        return self._request(
+            "listScreenSources",
+            {},
+            mutation=False,
+            timeout_ms=effective_timeout,
+            fresh_identity=self._needs_fresh_identity(),
+        )
+
+    def manage_screen_session(
+        self,
+        *,
+        action: str,
+        device_id: str,
+        install_id: str,
+        session_id: str | None = None,
+        target_kind: str | None = None,
+        target_id: int | None = None,
+        codec: str | None = None,
+        quality_preset: str | None = None,
+        high_sharpness_444: bool | None = None,
+        route_hint: str | None = None,
+        client_label: str | None = None,
+        prompt_permissions: bool | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        effective_timeout = 5_000 if timeout_ms is None else timeout_ms
+        arguments: dict[str, Any] = {
+            "action": action,
+            "deviceID": device_id,
+            "installID": install_id,
+        }
+        if session_id is not None:
+            arguments["sessionID"] = session_id
+        if target_kind is not None:
+            arguments["targetKind"] = target_kind
+        if target_id is not None:
+            arguments["targetID"] = int(target_id)
+        if codec is not None:
+            arguments["codec"] = codec
+        if quality_preset is not None:
+            arguments["qualityPreset"] = quality_preset
+        if high_sharpness_444 is not None:
+            arguments["highSharpness444"] = bool(high_sharpness_444)
+        if route_hint is not None:
+            arguments["routeHint"] = route_hint
+        if client_label is not None:
+            arguments["clientLabel"] = client_label[:128]
+        if prompt_permissions is not None:
+            arguments["promptPermissions"] = bool(prompt_permissions)
+        return self._request(
+            "manageScreenSession",
+            arguments,
+            mutation=False,
+            timeout_ms=effective_timeout,
+            fresh_identity=self._needs_fresh_identity(),
+        )
+
     def _mutation_capability(
         self,
         *,

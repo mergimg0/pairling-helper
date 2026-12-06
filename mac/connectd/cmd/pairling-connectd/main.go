@@ -174,14 +174,19 @@ func run(args []string) int {
 	peerResolver := newTailscalePeerNodeResolver(func() (whoIsClient, error) {
 		return srv.LocalClient()
 	})
+	screenMediaSocket := strings.TrimSpace(os.Getenv("PAIRLING_SCREEN_MEDIA_SOCKET"))
+	if screenMediaSocket == "" {
+		screenMediaSocket = filepath.Join(appSupport, "automation", "screen-media.sock")
+	}
 	handler, err := gateway.NewHandler(gateway.Options{
-		Upstream:         upstream,
-		MaxBodyBytes:     *maxBodyBytes,
-		Mode:             gateway.ExposureModePairlingConnect,
-		Logger:           gatewayLogger{store: statusStore},
-		RateLimiter:      gateway.NewMemoryRateLimiter(20, 5*time.Minute),
-		PeerNodeResolver: peerResolver,
-		GatewayToken:     gatewayToken,
+		Upstream:               upstream,
+		MaxBodyBytes:           *maxBodyBytes,
+		Mode:                   gateway.ExposureModePairlingConnect,
+		Logger:                 gatewayLogger{store: statusStore},
+		RateLimiter:            gateway.NewMemoryRateLimiter(20, 5*time.Minute),
+		PeerNodeResolver:       peerResolver,
+		GatewayToken:           gatewayToken,
+		ScreenStreamSocketPath: screenMediaSocket,
 	})
 	if err != nil {
 		log.Printf("cannot create gateway: %v", err)
@@ -257,7 +262,7 @@ func run(args []string) int {
 	// logged but does not bring down the tailnet listener.
 	var sshServer *http.Server
 	if *sshGatewayEnabled {
-		sshHandler, serr := newSSHGatewayHandler(upstream, *maxBodyBytes, *sshGatewayAddr, gatewayToken)
+		sshHandler, serr := newSSHGatewayHandler(upstream, *maxBodyBytes, *sshGatewayAddr, gatewayToken, screenMediaSocket)
 		if serr != nil {
 			log.Printf("cannot create ssh gateway: %v", serr)
 			return 1
@@ -780,12 +785,12 @@ func monitorTailnetState(
 					store.SetTailnetIdentity("", nil, nil)
 				}
 			}
+			if shouldInvalidatePeerResolverOnNotify(notification) {
+				peerResolver.Invalidate()
+			}
 			if notification.NetMap != nil ||
 				notification.SelfChange != nil ||
 				notification.LoginFinished != nil {
-				if notification.SelfChange != nil || notification.LoginFinished != nil {
-					peerResolver.Invalidate()
-				}
 				refreshTailnetStatus(ctx, srv, store, peerResolver)
 			}
 		}
@@ -796,6 +801,13 @@ func monitorTailnetState(
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+func shouldInvalidatePeerResolverOnNotify(notification ipn.Notify) bool {
+	return notification.NetMap != nil ||
+		notification.SelfChange != nil ||
+		notification.LoginFinished != nil ||
+		notification.ErrMessage != nil
 }
 
 func refreshTailnetStatus(

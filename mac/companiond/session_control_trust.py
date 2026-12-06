@@ -665,13 +665,14 @@ class MacOSKeychainP256Backend:
 class SessionControlAuthority:
     def __init__(self, backend: P256SigningBackend) -> None:
         public_key = bytes(backend.public_key_x963)
-        _validate_public_key(public_key)
+        self._verified_public_key = _validate_public_key(public_key)
         self._backend = backend
         self._public_key = AuthorityPublicKey.from_x963(
             public_key,
             hardware_backed=backend.hardware_backed,
         )
         self._lock = threading.RLock()
+        self._self_verified = False
 
     @classmethod
     def load_or_create(cls) -> "SessionControlAuthority":
@@ -692,17 +693,20 @@ class SessionControlAuthority:
     def _sign_raw(self, message: bytes) -> bytes:
         with self._lock:
             signature = _der_to_raw(self._backend.sign_der(message))
-        public_key = _validate_public_key(self._backend.public_key_x963)
-        try:
-            public_key.verify(
-                _raw_to_der(signature),
-                message,
-                ec.ECDSA(hashes.SHA256()),
-            )
-        except InvalidSignature as exc:
-            raise SessionControlTrustError(
-                "authority produced an unverifiable signature"
-            ) from exc
+            needs_self_check = not self._self_verified
+        if needs_self_check:
+            try:
+                self._verified_public_key.verify(
+                    _raw_to_der(signature),
+                    message,
+                    ec.ECDSA(hashes.SHA256()),
+                )
+            except InvalidSignature as exc:
+                raise SessionControlTrustError(
+                    "authority produced an unverifiable signature"
+                ) from exc
+            with self._lock:
+                self._self_verified = True
         return signature
 
     def envelope_signature(self, canonical_unsigned_message: bytes) -> dict[str, str]:

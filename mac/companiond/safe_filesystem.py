@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import os
+import plistlib
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -231,3 +234,59 @@ def validate_regular_file(path: str | Path, *, root: str | Path) -> Path:
     descriptor = open_regular_file_fd(target, root=root)
     os.close(descriptor)
     return target
+
+
+_TM_EXCLUDE_XATTR_NAME = b"com.apple.metadata:com_apple_backup_excludeItem"
+_TM_EXCLUDE_XATTR_VALUE = plistlib.dumps("com.apple.backupd", fmt=plistlib.FMT_BINARY)
+_XATTR_NOFOLLOW = 0x0001
+_DARWIN_LIBC = None
+
+
+def _darwin_setxattr(path_bytes: bytes, name: bytes, value: bytes) -> bool:
+    global _DARWIN_LIBC
+    if sys.platform != "darwin":
+        return False
+    if _DARWIN_LIBC is None:
+        try:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            libc.setxattr.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_uint32,
+                ctypes.c_int,
+            ]
+            libc.setxattr.restype = ctypes.c_int
+            _DARWIN_LIBC = libc
+        except Exception:
+            _DARWIN_LIBC = False
+    if not _DARWIN_LIBC:
+        return False
+    rc = _DARWIN_LIBC.setxattr(
+        path_bytes,
+        name,
+        value,
+        len(value),
+        0,
+        _XATTR_NOFOLLOW,
+    )
+    return rc == 0
+
+
+def exclude_from_time_machine(path: str | Path) -> bool:
+    """Mark a local secret file or directory excluded from macOS Time Machine backups."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        candidate = Path(path).expanduser()
+        if not candidate.exists() or candidate.is_symlink():
+            return False
+        return _darwin_setxattr(
+            os.fsencode(os.path.abspath(candidate)),
+            _TM_EXCLUDE_XATTR_NAME,
+            _TM_EXCLUDE_XATTR_VALUE,
+        )
+    except Exception:
+        return False
+
