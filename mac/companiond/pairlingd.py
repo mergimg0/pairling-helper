@@ -43494,6 +43494,9 @@ class Handler(BaseHTTPRequestHandler):
         route_hint = None
         client_label = None
         prompt_permissions = None
+        viewport_width_px = None
+        viewport_height_px = None
+        preferred_bundle_id = None
 
         if action == "start":
             target_kind = str(parsed.get("target_kind") or "display").strip().lower()
@@ -43520,6 +43523,15 @@ class Handler(BaseHTTPRequestHandler):
             route_hint = "derp" if raw_hint == "derp" else "direct"
             requested_label = str(parsed.get("client_label") or "").strip()
             client_label = (requested_label or device_name)[:80]
+            raw_vw = parsed.get("viewport_width_px")
+            if isinstance(raw_vw, int) and not isinstance(raw_vw, bool) and 0 < raw_vw <= 16_384:
+                viewport_width_px = raw_vw
+            raw_vh = parsed.get("viewport_height_px")
+            if isinstance(raw_vh, int) and not isinstance(raw_vh, bool) and 0 < raw_vh <= 16_384:
+                viewport_height_px = raw_vh
+            raw_bundle = str(parsed.get("preferred_bundle_id") or "").strip()
+            if raw_bundle:
+                preferred_bundle_id = raw_bundle[:256]
 
         if action in {"upgrade_control", "request_permissions"}:
             prompt_permissions = bool(parsed.get("prompt_permissions") is True)
@@ -43538,6 +43550,9 @@ class Handler(BaseHTTPRequestHandler):
                 route_hint=route_hint,
                 client_label=client_label,
                 prompt_permissions=prompt_permissions,
+                viewport_width_px=viewport_width_px,
+                viewport_height_px=viewport_height_px,
+                preferred_bundle_id=preferred_bundle_id,
                 timeout_ms=5_000,
             )
         except AutomationHelperError as exc:
@@ -43585,17 +43600,20 @@ class Handler(BaseHTTPRequestHandler):
         result = helper_resp.get("result") if isinstance(helper_resp.get("result"), dict) else {}
         if action == "start":
             raw_session = result.get("screen_session") if isinstance(result.get("screen_session"), dict) else {}
+            session_payload = {
+                "session_id": raw_session.get("session_id"),
+                "ticket": raw_session.get("ticket"),
+                "expires_at_ms": raw_session.get("expires_at_ms"),
+                "control_mode": "view_only",
+                "capability": "screen.view",
+                "ws_path": "/screen-stream/ws",
+            }
+            if raw_session.get("input_ticket"):
+                session_payload["input_ticket"] = raw_session.get("input_ticket")
             self._send_json(
                 {
                     "ok": True,
-                    "session": {
-                        "session_id": raw_session.get("session_id"),
-                        "ticket": raw_session.get("ticket"),
-                        "expires_at_ms": raw_session.get("expires_at_ms"),
-                        "control_mode": "view_only",
-                        "capability": "screen.view",
-                        "ws_path": "/screen-stream/ws",
-                    },
+                    "session": session_payload,
                 }
             )
             return

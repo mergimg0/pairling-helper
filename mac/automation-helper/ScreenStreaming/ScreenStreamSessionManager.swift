@@ -17,6 +17,7 @@ protocol ScreenStreamSessionManaging: AnyObject, Sendable {
 struct ScreenSessionStartReceipt: Codable, Equatable, Sendable {
     var sessionID: String
     var ticket: String
+    var inputTicket: String?
     var expiresAtEpochMs: Int64
     var mediaSocketPath: String
     var controlMode: String
@@ -24,6 +25,7 @@ struct ScreenSessionStartReceipt: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case sessionID = "session_id"
         case ticket
+        case inputTicket = "input_ticket"
         case expiresAtEpochMs = "expires_at_ms"
         case mediaSocketPath = "media_socket_path"
         case controlMode = "control_mode"
@@ -50,17 +52,25 @@ private final class ActiveScreenStreamSession: @unchecked Sendable {
     let installID: String
     let clientLabel: String
     let target: ScreenCaptureTargetSelection
+    let preferredBundleID: String?
+    let initialViewportWidthPx: Int?
+    let initialViewportHeightPx: Int?
     let codec: ScreenVideoCodecKind
     let qualityPreset: String
     let highSharpness444: Bool
     var routeMode: String
     let ticketHash: Data
+    let inputTicketHash: Data
     let ticketExpiresAt: Date
 
     var ticketConsumed = false
+    var inputTicketConsumed = false
     var controlGranted = false
     var mediaConnection: LatestOnlyMediaConnection?
+    var controlConnection: LatestOnlyMediaConnection?
     var captureCoordinator: ScreenCaptureCoordinator?
+    var latestStatusMessage: ScreenStreamStatusMessage?
+    var orphanCleanupWorkItem: DispatchWorkItem?
     let inputInjector: InteractiveInputInjector
 
     init(
@@ -69,11 +79,15 @@ private final class ActiveScreenStreamSession: @unchecked Sendable {
         installID: String,
         clientLabel: String,
         target: ScreenCaptureTargetSelection,
+        preferredBundleID: String?,
+        initialViewportWidthPx: Int?,
+        initialViewportHeightPx: Int?,
         codec: ScreenVideoCodecKind,
         qualityPreset: String,
         highSharpness444: Bool,
         routeMode: String,
         ticketHash: Data,
+        inputTicketHash: Data,
         ticketExpiresAt: Date,
         inputInjector: InteractiveInputInjector
     ) {
@@ -82,11 +96,15 @@ private final class ActiveScreenStreamSession: @unchecked Sendable {
         self.installID = installID
         self.clientLabel = clientLabel
         self.target = target
+        self.preferredBundleID = preferredBundleID
+        self.initialViewportWidthPx = initialViewportWidthPx
+        self.initialViewportHeightPx = initialViewportHeightPx
         self.codec = codec
         self.qualityPreset = qualityPreset
         self.highSharpness444 = highSharpness444
         self.routeMode = routeMode
         self.ticketHash = ticketHash
+        self.inputTicketHash = inputTicketHash
         self.ticketExpiresAt = ticketExpiresAt
         self.inputInjector = inputInjector
     }
@@ -179,16 +197,24 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         }
 
         let targetKind = (request.targetKind ?? "display").lowercased()
-        let targetID = UInt32(max(0, request.targetID ?? Int(CGMainDisplayID())))
+        let rawTargetID = request.targetID
         let targetSelection: ScreenCaptureTargetSelection
         switch targetKind {
         case "window":
-            guard targetID > 0 else {
+            let winID = UInt32(max(0, rawTargetID ?? 0))
+            guard winID > 0 else {
                 throw AutomationValidationError(code: .invalidRequest)
             }
-            targetSelection = .window(targetID)
+            targetSelection = .window(winID)
         case "display":
-            targetSelection = .display(targetID)
+            // Preserve 0 when preferredBundleID is passed so start() can auto-select that app's window;
+            // otherwise resolve 0 / nil to CGMainDisplayID().
+            if let preferred = request.preferredBundleID, !preferred.isEmpty, (rawTargetID == nil || rawTargetID == 0) {
+                targetSelection = .display(0)
+            } else {
+                let dispID = UInt32(max(0, rawTargetID ?? Int(CGMainDisplayID())))
+                targetSelection = .display(dispID == 0 ? CGMainDisplayID() : dispID)
+            }
         default:
             throw AutomationValidationError(code: .invalidRequest)
         }
@@ -201,6 +227,8 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
 
         let rawTicket = Self.mintRandomTicket()
         let ticketDigest = Self.sha256Data(Data(rawTicket.utf8))
+        let rawInputTicket = Self.mintRandomTicket()
+        let inputTicketDigest = Self.sha256Data(Data(rawInputTicket.utf8))
         let sessionID = UUID().uuidString.lowercased()
         let expiresAt = now().addingTimeInterval(Self.ticketTTLSeconds)
 
@@ -214,11 +242,15 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
             installID: request.installID,
             clientLabel: clientLabel.isEmpty ? "Paired iPhone" : clientLabel,
             target: targetSelection,
+            preferredBundleID: request.preferredBundleID,
+            initialViewportWidthPx: request.viewportWidthPx,
+            initialViewportHeightPx: request.viewportHeightPx,
             codec: codec,
             qualityPreset: preset,
             highSharpness444: use444,
             routeMode: routeMode,
             ticketHash: ticketDigest,
+            inputTicketHash: inputTicketDigest,
             ticketExpiresAt: expiresAt,
             inputInjector: injector
         )
@@ -233,9 +265,14 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
             teardownSession(previous, finalState: "superseded", finalMessage: "Another screen session started.")
         }
 
+        if startCaptureEnabled {
+            prewarmCapturePipeline(for: session)
+        }
+
         return ScreenSessionStartReceipt(
             sessionID: sessionID,
             ticket: rawTicket,
+            inputTicket: rawInputTicket,
             expiresAtEpochMs: Int64(expiresAt.timeIntervalSince1970 * 1000.0),
             mediaSocketPath: mediaSocketPath,
             controlMode: "view_only"
@@ -338,21 +375,151 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         }
     }
 
+    private func prewarmCapturePipeline(for session: ActiveScreenStreamSession) {
+        let sessionID = session.sessionID
+        let callbacks = makeCoordinatorCallbacks(for: session)
+        let coordinator = ScreenCaptureCoordinator(
+            target: session.target,
+            preferredAppBundleID: session.preferredBundleID,
+            preferredCodec: session.codec,
+            qualityPreset: session.qualityPreset,
+            highSharpness444: session.highSharpness444,
+            routeMode: session.routeMode,
+            initialViewportWidthPx: session.initialViewportWidthPx,
+            initialViewportHeightPx: session.initialViewportHeightPx,
+            callbacks: callbacks
+        )
+        session.inputInjector.onInjectedPointerMoved = { [weak coordinator] in
+            coordinator?.notifyPointerActivity()
+        }
+
+        let orphanCleanup = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let shouldExpire = (self.activeSession?.sessionID == sessionID) && (self.activeSession?.mediaConnection == nil)
+            self.lock.unlock()
+            if shouldExpire {
+                self.stopSession(sessionID: sessionID, deviceID: nil)
+            }
+        }
+
+        lock.lock()
+        session.captureCoordinator = coordinator
+        session.orphanCleanupWorkItem = orphanCleanup
+        lock.unlock()
+
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15.0, execute: orphanCleanup)
+
+        Task.detached(priority: .userInitiated) { [weak self, weak coordinator] in
+            guard let coordinator else { return }
+            do {
+                try await coordinator.start()
+            } catch {
+                self?.handleCaptureStartFailed(sessionID: sessionID, error: error)
+            }
+        }
+    }
+
+    private func makeCoordinatorCallbacks(for session: ActiveScreenStreamSession) -> ScreenCaptureCoordinator.Callbacks {
+        let sessionID = session.sessionID
+        return ScreenCaptureCoordinator.Callbacks(
+            onVideoFrame: { [weak self] wireData in
+                guard let self else { return }
+                self.lock.lock()
+                let mediaConn = (self.activeSession?.sessionID == sessionID) ? self.activeSession?.mediaConnection : nil
+                self.lock.unlock()
+                mediaConn?.enqueueVideoFrame(wireData)
+            },
+            onCursorFrame: { [weak self] cursorData in
+                guard let self else { return }
+                self.lock.lock()
+                let outConn = (self.activeSession?.sessionID == sessionID)
+                    ? (self.activeSession?.controlConnection ?? self.activeSession?.mediaConnection)
+                    : nil
+                self.lock.unlock()
+                outConn?.enqueueCursorFrame(cursorData)
+            },
+            onStatusChanged: { [weak self] statusMsg in
+                guard let self else { return }
+                let encoded = statusMsg.encodeFrame()
+                self.lock.lock()
+                if self.activeSession?.sessionID == sessionID {
+                    self.activeSession?.latestStatusMessage = statusMsg
+                }
+                let outConn = (self.activeSession?.sessionID == sessionID)
+                    ? (self.activeSession?.controlConnection ?? self.activeSession?.mediaConnection)
+                    : nil
+                self.lock.unlock()
+                outConn?.enqueueStatusOrControl(encoded)
+            },
+            onGeometryUpdated: { [weak session] targetContext in
+                session?.inputInjector.updateShareTarget(targetContext)
+            },
+            onPhysicalMacMouseMove: { [weak session] in
+                session?.inputInjector.recordPhysicalMacMouseMove()
+            },
+            isLocalOverrideActive: { [weak session] in
+                session?.inputInjector.isLocalOverrideActive ?? false
+            }
+        )
+    }
+
     func attachMediaConnection(_ connection: LatestOnlyMediaConnection, handshake: ScreenStreamHandshake) {
         let candidateDigest = Self.sha256Data(Data(handshake.ticket.utf8))
         let currentNow = now()
+        let isControlChannel = (handshake.channel?.lowercased() == "control")
 
         lock.lock()
         guard let session = activeSession,
-              !session.ticketConsumed,
               currentNow <= session.ticketExpiresAt,
-              Self.constantTimeEquals(session.ticketHash, candidateDigest),
               !lockMonitor.isSessionLockedOrOffConsole else {
             lock.unlock()
             connection.close()
             return
         }
+
+        if isControlChannel {
+            guard !session.inputTicketConsumed,
+                  Self.constantTimeEquals(session.inputTicketHash, candidateDigest) else {
+                lock.unlock()
+                connection.close()
+                return
+            }
+            session.inputTicketConsumed = true
+            session.controlConnection = connection
+            let sessionID = session.sessionID
+            let latestStatus = session.latestStatusMessage
+            lock.unlock()
+
+            connection.configureAsControlChannel()
+            if let latestStatus {
+                connection.enqueueStatusOrControl(latestStatus.encodeFrame())
+            }
+            connection.onInboundFrame = { [weak self] data in
+                self?.handleInboundClientFrame(data, sessionID: sessionID)
+            }
+            connection.onDisconnected = { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                if self.activeSession?.sessionID == sessionID,
+                   self.activeSession?.controlConnection === connection {
+                    self.activeSession?.controlConnection = nil
+                }
+                self.lock.unlock()
+            }
+            connection.startReading()
+            return
+        }
+
+        guard !session.ticketConsumed,
+              Self.constantTimeEquals(session.ticketHash, candidateDigest) else {
+            lock.unlock()
+            connection.close()
+            return
+        }
         session.ticketConsumed = true
+        session.orphanCleanupWorkItem?.cancel()
+        session.orphanCleanupWorkItem = nil
         if let hint = handshake.routeHint, !hint.isEmpty {
             session.routeMode = (hint.lowercased() == "derp") ? "derp" : "direct"
         }
@@ -361,6 +528,8 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         let clientLabel = session.clientLabel
         let controlling = session.controlGranted
         let routeMode = session.routeMode
+        let existingCoordinator = session.captureCoordinator
+        let cachedStatus = session.latestStatusMessage
         lock.unlock()
 
         lockMonitor.acquireDisplayWakeAssertion(reason: "Pairling Live Screen (\(clientLabel))")
@@ -368,7 +537,7 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
             self?.handleMacUserStopped(sessionID: sessionID)
         }
 
-        let initialStatus = ScreenStreamStatusMessage(
+        let initialStatus = cachedStatus ?? ScreenStreamStatusMessage(
             state: startCaptureEnabled ? "starting" : "streaming",
             controlMode: controlling ? "controlling" : "view_only",
             localPointerOverride: false,
@@ -396,39 +565,33 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
             return
         }
 
-        let callbacks = ScreenCaptureCoordinator.Callbacks(
-            onVideoFrame: { [weak connection] wireData in
-                connection?.enqueueVideoFrame(wireData)
-            },
-            onCursorFrame: { [weak connection] cursorData in
-                connection?.enqueueCursorFrame(cursorData)
-            },
-            onStatusChanged: { [weak connection] statusMsg in
-                connection?.enqueueStatusOrControl(statusMsg.encodeFrame())
-            },
-            onGeometryUpdated: { [weak session] targetContext in
-                session?.inputInjector.updateShareTarget(targetContext)
-            },
-            onPhysicalMacMouseMove: { [weak session] in
-                session?.inputInjector.recordPhysicalMacMouseMove()
-            },
-            isLocalOverrideActive: { [weak session] in
-                session?.inputInjector.isLocalOverrideActive ?? false
+        let coordinator: ScreenCaptureCoordinator
+        let needsStart: Bool
+        if let existingCoordinator {
+            coordinator = existingCoordinator
+            needsStart = false
+            coordinator.setRouteMode(routeMode)
+        } else {
+            let fresh = ScreenCaptureCoordinator(
+                target: session.target,
+                preferredAppBundleID: session.preferredBundleID,
+                preferredCodec: session.codec,
+                qualityPreset: session.qualityPreset,
+                highSharpness444: session.highSharpness444,
+                routeMode: routeMode,
+                initialViewportWidthPx: session.initialViewportWidthPx,
+                initialViewportHeightPx: session.initialViewportHeightPx,
+                callbacks: makeCoordinatorCallbacks(for: session)
+            )
+            session.inputInjector.onInjectedPointerMoved = { [weak fresh] in
+                fresh?.notifyPointerActivity()
             }
-        )
-
-        let coordinator = ScreenCaptureCoordinator(
-            target: session.target,
-            preferredCodec: session.codec,
-            qualityPreset: session.qualityPreset,
-            highSharpness444: session.highSharpness444,
-            routeMode: session.routeMode,
-            callbacks: callbacks
-        )
-
-        lock.lock()
-        session.captureCoordinator = coordinator
-        lock.unlock()
+            lock.lock()
+            session.captureCoordinator = fresh
+            lock.unlock()
+            coordinator = fresh
+            needsStart = true
+        }
 
         connection.onVideoFrameDropped = { [weak coordinator] in
             coordinator?.requestKeyframe()
@@ -438,13 +601,18 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         }
         connection.startReading()
 
-        Task.detached(priority: .userInitiated) { [weak self, weak coordinator] in
-            guard let coordinator else { return }
-            do {
-                try await coordinator.start()
-            } catch {
-                self?.handleCaptureStartFailed(sessionID: sessionID, error: error)
+        if needsStart {
+            Task.detached(priority: .userInitiated) { [weak self, weak coordinator] in
+                guard let coordinator else { return }
+                do {
+                    try await coordinator.start()
+                } catch {
+                    self?.handleCaptureStartFailed(sessionID: sessionID, error: error)
+                }
             }
+        } else {
+            // Instant < 0.1 ms first-frame flush if pre-warmed encoder already produced an IDR keyframe!
+            coordinator.replayCachedKeyframeOrRequestNew()
         }
     }
 
@@ -477,7 +645,7 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         }
         let coordinator = session.captureCoordinator
         let injector = session.inputInjector
-        let connection = session.mediaConnection
+        let connection = session.controlConnection ?? session.mediaConnection
         lock.unlock()
 
         switch tag {
@@ -624,35 +792,42 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         finalState: String?,
         finalMessage: String?
     ) {
+        session.orphanCleanupWorkItem?.cancel()
+        session.orphanCleanupWorkItem = nil
         session.inputInjector.stop()
         session.captureCoordinator?.stop()
         indicatorHUD.hide()
         lockMonitor.releaseDisplayWakeAssertion()
 
-        if let conn = session.mediaConnection {
-            if let finalState {
-                let status = ScreenStreamStatusMessage(
-                    state: finalState,
-                    controlMode: "view_only",
-                    localPointerOverride: false,
-                    noticeCode: finalState,
-                    noticeMessage: finalMessage,
-                    frameRevision: 0,
-                    targetFPS: 0,
-                    targetBitrateBps: 0,
-                    encodedWidth: 0,
-                    encodedHeight: 0,
-                    routeMode: session.routeMode,
-                    clipboardText: nil
-                )
-                conn.enqueueStatusOrControl(status.encodeFrame())
-                // Allow brief drain before closing fd when notifying a terminal state.
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(60)) {
-                    conn.close()
-                }
-            } else {
-                conn.close()
+        let controlConn = session.controlConnection
+        session.controlConnection = nil
+        let mediaConn = session.mediaConnection
+        session.mediaConnection = nil
+
+        if let finalState {
+            let status = ScreenStreamStatusMessage(
+                state: finalState,
+                controlMode: "view_only",
+                localPointerOverride: false,
+                noticeCode: finalState,
+                noticeMessage: finalMessage,
+                frameRevision: 0,
+                targetFPS: 0,
+                targetBitrateBps: 0,
+                encodedWidth: 0,
+                encodedHeight: 0,
+                routeMode: session.routeMode,
+                clipboardText: nil
+            )
+            let statusFrame = status.encodeFrame()
+            (controlConn ?? mediaConn)?.enqueueStatusOrControl(statusFrame)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(60)) {
+                controlConn?.close()
+                mediaConn?.close()
             }
+        } else {
+            controlConn?.close()
+            mediaConn?.close()
         }
     }
 

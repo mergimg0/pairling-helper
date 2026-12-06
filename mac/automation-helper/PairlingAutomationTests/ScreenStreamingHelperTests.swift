@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreMedia
 import Foundation
 import XCTest
 @testable import PairlingAutomation
@@ -421,5 +422,141 @@ final class ScreenStreamingHelperTests: XCTestCase {
         XCTAssertNil(injector.handlePointerInput(midMove))
         XCTAssertEqual(Double(injector.currentVirtualCursorPoint.x), -1920.0, accuracy: 0.5)
         XCTAssertEqual(Double(injector.currentVirtualCursorPoint.y), 960.0, accuracy: 0.5)
+    }
+
+    func testZoomedROISingleAllocationBlockBufferEncodingAndDualTickets() throws {
+        let vps = Data([0x40, 0x01, 0x0C])
+        let sps = Data([0x42, 0x01, 0x01, 0x60])
+        let pps = Data([0x44, 0x01, 0xC1])
+        let avcc = Data([0x00, 0x00, 0x00, 0x05, 0x26, 0x01, 0xAF, 0x11, 0x22])
+        let roi = NormalizedRect(x: 0.25, y: 0.20, width: 0.45, height: 0.50)
+
+        let header = ScreenVideoFrameHeader(
+            isKeyframe: true,
+            isHEVC: true,
+            is444: false,
+            frameSeq: 77,
+            ptsNanoseconds: 500_000_000,
+            frameRevision: 4,
+            encodedWidthPx: 1360,
+            encodedHeightPx: 982,
+            sourceOriginXPt: 0,
+            sourceOriginYPt: 0,
+            sourceWidthPt: 1512,
+            sourceHeightPt: 982,
+            backingScale: 2.0,
+            contentRectNorm: .full,
+            sourceROINorm: roi,
+            parameterSets: [vps, sps, pps]
+        )
+
+        var blockBuffer: CMBlockBuffer?
+        let allocStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: avcc.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: avcc.count,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockBuffer
+        )
+        XCTAssertEqual(allocStatus, kCMBlockBufferNoErr)
+        let block = try XCTUnwrap(blockBuffer)
+        _ = avcc.withUnsafeBytes { ptr in
+            CMBlockBufferReplaceDataBytes(
+                with: ptr.baseAddress!,
+                blockBuffer: block,
+                offsetIntoDestination: 0,
+                dataLength: avcc.count
+            )
+        }
+
+        let directEncoded = try XCTUnwrap(header.encodeDirectly(from: block, payloadLength: avcc.count))
+        let legacyEncoded = header.encode(avccPayload: avcc)
+        XCTAssertEqual(directEncoded, legacyEncoded)
+
+        let decoded = try XCTUnwrap(ScreenVideoFrameHeader.decode(from: directEncoded))
+        XCTAssertEqual(decoded.header.sourceROINorm, roi)
+        XCTAssertEqual(decoded.avccPayload, avcc)
+
+        // Zoomed ROI policy preserves 1.0x native Retina pixels inside the ROI without downscaling.
+        let roiTarget = AdaptiveStreamPolicy.computeTarget(for: AdaptiveStreamInputs(
+            baseWidthPx: 3024,
+            baseHeightPx: 1964,
+            qualityPreset: "auto",
+            highSharpness444: false,
+            routeMode: "direct",
+            macThermalLevel: 0,
+            macLowPowerMode: false,
+            clientThermalLevel: 0,
+            clientLowPowerMode: false,
+            viewportWidthPx: 1206,
+            viewportHeightPx: 2622,
+            zoomScale: 3.0,
+            sourceROINorm: NormalizedRect(x: 0.3, y: 0.3, width: 0.4, height: 0.4),
+            clientMaxFPS: nil,
+            clientMaxBitrateBps: nil
+        ))
+        // (3024 * 0.4).rounded() = 1210; (1964 * 0.4).rounded() = 786 (both already even)
+        XCTAssertEqual(roiTarget.widthPx, 1210)
+        XCTAssertEqual(roiTarget.heightPx, 786)
+
+        // Dual-channel tickets: media ticket and inputTicket are both minted and distinct.
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pairling-dual-ticket-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: tempRoot,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o700)]
+        )
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let manager = ScreenStreamSessionManager(
+            root: tempRoot,
+            lockMonitor: StubLockMonitor(),
+            indicatorHUD: StubIndicatorHUD(),
+            startCaptureEnabled: false,
+            sourceEnumerator: { _ in
+                ScreenSourcesCatalog(
+                    screenRecordingState: "granted",
+                    accessibilityState: "granted",
+                    postEventState: "granted",
+                    macLocked: false,
+                    displays: [
+                        ShareableDisplayDescriptor(
+                            displayID: 1,
+                            title: "Main Display",
+                            widthPt: 1512,
+                            heightPt: 982,
+                            backingScale: 2.0,
+                            isMain: true
+                        ),
+                    ],
+                    windows: []
+                )
+            }
+        )
+        let receipt = try manager.startSession(request: ScreenSessionManageArguments(
+            action: "start",
+            deviceID: "dev_1",
+            installID: "inst_1",
+            sessionID: nil,
+            targetKind: "display",
+            targetID: 0,
+            codec: "hevc",
+            qualityPreset: "auto",
+            highSharpness444: false,
+            routeHint: "direct",
+            clientLabel: "iPhone",
+            promptPermissions: false,
+            viewportWidthPx: 1206,
+            viewportHeightPx: 2622,
+            preferredBundleID: nil
+        ))
+        XCTAssertTrue(receipt.ticket.hasPrefix("scr_"))
+        XCTAssertEqual(receipt.inputTicket?.hasPrefix("scr_"), true)
+        XCTAssertNotEqual(receipt.ticket, receipt.inputTicket)
     }
 }

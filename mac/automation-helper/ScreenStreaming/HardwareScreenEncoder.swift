@@ -26,6 +26,7 @@ struct CapturedFrameGeometry: Equatable, Sendable {
     var sourceHeightPt: Float
     var backingScale: Float
     var contentRectNorm: NormalizedRect
+    var sourceROINorm: NormalizedRect = .full
     var ptsNanoseconds: Int64
 }
 
@@ -42,6 +43,7 @@ struct AdaptiveStreamInputs: Equatable, Sendable {
     var viewportWidthPx: Int?
     var viewportHeightPx: Int?
     var zoomScale: Double
+    var sourceROINorm: NormalizedRect = .full
     var clientMaxFPS: Int?
     var clientMaxBitrateBps: Int?
 }
@@ -87,13 +89,27 @@ enum AdaptiveStreamPolicy {
             bitsPerPixelPerFrame = 0.095
         }
 
-        if let vw = input.viewportWidthPx, let vh = input.viewportHeightPx, vw > 0, vh > 0 {
+        let roi = input.sourceROINorm
+        let hasActiveROI = (roi != .full && roi.width > 0.05 && roi.height > 0.05)
+        let effectiveBaseW = hasActiveROI
+            ? max(320, Int((Double(safeBaseW) * Double(roi.width)).rounded()) & ~1)
+            : safeBaseW
+        let effectiveBaseH = hasActiveROI
+            ? max(240, Int((Double(safeBaseH) * Double(roi.height)).rounded()) & ~1)
+            : safeBaseH
+
+        if hasActiveROI {
+            // When capturing a zoomed sub-rectangle via SCStreamConfiguration.sourceRect,
+            // keep full 1.0x Retina pixel density of that sub-region unless capped by DERP/thermals.
+            scaleFactor = max(scaleFactor, 1.0)
+            bitsPerPixelPerFrame = max(bitsPerPixelPerFrame, 0.115)
+        } else if let vw = input.viewportWidthPx, let vh = input.viewportHeightPx, vw > 0, vh > 0 {
             let zoom = max(1.0, min(6.0, input.zoomScale))
             let effectiveW = Double(vw) * zoom
             let effectiveH = Double(vh) * zoom
             let viewportRatio = min(
                 1.0,
-                min(effectiveW / Double(safeBaseW), effectiveH / Double(safeBaseH))
+                min(effectiveW / Double(effectiveBaseW), effectiveH / Double(effectiveBaseH))
             )
             // Keep at least 0.5x of source unless severely constrained so code remains sharp.
             scaleFactor = min(scaleFactor, max(0.5, viewportRatio))
@@ -117,9 +133,9 @@ enum AdaptiveStreamPolicy {
             desiredFPS = min(desiredFPS, 15)
             // Never crush 4K/Retina text into 1.5 Mbps: cap pixel count cleanly around 720p-900p.
             let maxDERPPixels = 1600.0 * 1000.0
-            let currentPixels = Double(safeBaseW) * scaleFactor * Double(safeBaseH) * scaleFactor
+            let currentPixels = Double(effectiveBaseW) * scaleFactor * Double(effectiveBaseH) * scaleFactor
             if currentPixels > maxDERPPixels {
-                let derpScale = sqrt(maxDERPPixels / Double(safeBaseW * safeBaseH))
+                let derpScale = sqrt(maxDERPPixels / Double(effectiveBaseW * effectiveBaseH))
                 scaleFactor = min(scaleFactor, derpScale)
             }
         }
@@ -129,8 +145,8 @@ enum AdaptiveStreamPolicy {
         }
         let snappedFPS = snapFPS(desiredFPS)
 
-        let scaledW = max(320, Int((Double(safeBaseW) * scaleFactor).rounded()) & ~1)
-        let scaledH = max(240, Int((Double(safeBaseH) * scaleFactor).rounded()) & ~1)
+        let scaledW = max(320, Int((Double(effectiveBaseW) * scaleFactor).rounded()) & ~1)
+        let scaledH = max(240, Int((Double(effectiveBaseH) * scaleFactor).rounded()) & ~1)
 
         // Sublinear FPS scaling so 15 fps still gets crisp per-frame text budget.
         let fpsMultiplier = max(8.0, min(36.0, Double(snappedFPS) * 0.65 + 8.0))
@@ -202,9 +218,11 @@ final class HardwareScreenEncoder: @unchecked Sendable {
     typealias EncodedFrameHandler = @Sendable (Data) -> Void
 
     private let queue = DispatchQueue(label: "dev.pairling.automation.vt-encoder", qos: .userInteractive)
+    private let outputLock = NSLock()
     private let onEncodedFrame: EncodedFrameHandler
 
     private var session: VTCompressionSession?
+    private var settlingTimer: DispatchSourceTimer?
     private(set) var codec: ScreenVideoCodecKind
     private(set) var widthPx: Int = 0
     private(set) var heightPx: Int = 0
@@ -215,6 +233,7 @@ final class HardwareScreenEncoder: @unchecked Sendable {
     private var nextFrameSeq: UInt64 = 1
     private var forceNextKeyframe = true
     private var lastEncodedPTSNs: Int64?
+    private var latestEncodedKeyframePacket: Data?
 
     // Retained latest IOSurface-backed pixel buffer for on-demand PLI/IDR re-encode on static screens.
     // Never wiped during live bitrate/FPS updates.
@@ -244,6 +263,9 @@ final class HardwareScreenEncoder: @unchecked Sendable {
             targetBitrateBps = max(300_000, target.bitrateBps)
 
             if needsSessionCreate {
+                outputLock.lock()
+                latestEncodedKeyframePacket = nil
+                outputLock.unlock()
                 recreateSessionLocked(
                     width: target.widthPx,
                     height: target.heightPx,
@@ -254,6 +276,19 @@ final class HardwareScreenEncoder: @unchecked Sendable {
             } else if let session {
                 applyLiveRateProperties(session: session, fps: targetFPS, bitrateBps: targetBitrateBps)
             }
+        }
+    }
+
+    /// Replays a pre-warmed IDR keyframe immediately (< 0.1 ms) if one was already encoded while
+    /// the client WebSocket was dialing, otherwise forces an immediate IDR on the next/retained frame.
+    func replayCachedKeyframeOrRequestNew() {
+        outputLock.lock()
+        let cached = latestEncodedKeyframePacket
+        outputLock.unlock()
+        if let cached {
+            onEncodedFrame(cached)
+        } else {
+            requestKeyframe()
         }
     }
 
@@ -289,16 +324,54 @@ final class HardwareScreenEncoder: @unchecked Sendable {
             }
 
             self.encodePixelBufferLocked(retainedBuffer, geometry: geometry, forceIDR: forceIDR)
+            self.scheduleSettlingRefinementFrameLocked()
         }
     }
 
     func stop() {
         queue.sync {
+            settlingTimer?.cancel()
+            settlingTimer = nil
             lastCapturedPixelBuffer = nil
             lastCapturedGeometry = nil
             lastEncodedPTSNs = nil
+            outputLock.lock()
+            latestEncodedKeyframePacket = nil
+            outputLock.unlock()
             invalidateSessionOnCurrentContext()
         }
+    }
+
+    /// Schedules a single high-detail settling frame 130 ms after screen motion stops so
+    /// resting terminal & code glyphs snap to clean sharpness while using 0 bps afterward.
+    private func scheduleSettlingRefinementFrameLocked() {
+        settlingTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(130), leeway: .milliseconds(15))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.settlingTimer?.cancel()
+            self.settlingTimer = nil
+            guard let vtSession = self.session,
+                  let buffer = self.lastCapturedPixelBuffer,
+                  var geom = self.lastCapturedGeometry else {
+                return
+            }
+            let boostedBitrate = min(28_000_000, Int(Double(self.targetBitrateBps) * 2.6))
+            self.applyLiveRateProperties(
+                session: vtSession,
+                fps: self.targetFPS,
+                bitrateBps: boostedBitrate,
+                peakMultiplier: 2.4
+            )
+            VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_Quality, value: 0.92 as CFNumber)
+            let bumpNs = max(geom.ptsNanoseconds + 2_000_000, (self.lastEncodedPTSNs ?? 0) + 2_000_000)
+            geom.ptsNanoseconds = bumpNs
+            self.encodePixelBufferLocked(buffer, geometry: geom, forceIDR: false)
+            self.applyLiveRateProperties(session: vtSession, fps: self.targetFPS, bitrateBps: self.targetBitrateBps)
+        }
+        settlingTimer = timer
+        timer.resume()
     }
 
     private func recreateSessionLocked(
@@ -466,7 +539,12 @@ final class HardwareScreenEncoder: @unchecked Sendable {
         return vtSession
     }
 
-    private func applyLiveRateProperties(session: VTCompressionSession, fps: Int, bitrateBps: Int) {
+    private func applyLiveRateProperties(
+        session: VTCompressionSession,
+        fps: Int,
+        bitrateBps: Int,
+        peakMultiplier: Double = 1.65
+    ) {
         let clampedFPS = max(1, min(120, fps))
         let clampedBitrate = max(300_000, bitrateBps)
         VTSessionSetProperty(
@@ -480,7 +558,7 @@ final class HardwareScreenEncoder: @unchecked Sendable {
             value: clampedBitrate as CFNumber
         )
         // DataRateLimits = [bytesPerWindow, windowSeconds] caps IDR burst spikes.
-        let peakBytesPerSecond = Int((Double(clampedBitrate) / 8.0 * 1.5).rounded())
+        let peakBytesPerSecond = Int((Double(clampedBitrate) / 8.0 * peakMultiplier).rounded())
         let rateLimits: [CFNumber] = [peakBytesPerSecond as CFNumber, 1.0 as CFNumber]
         VTSessionSetProperty(
             session,
@@ -577,20 +655,10 @@ final class HardwareScreenEncoder: @unchecked Sendable {
             paramSets = Self.extractParameterSets(from: formatDesc, isHEVC: isHEVC)
         }
 
-        var avccData = Data(count: totalLength)
-        let copyStatus = avccData.withUnsafeMutableBytes { rawBuffer -> OSStatus in
-            guard let base = rawBuffer.baseAddress else { return -1 }
-            return CMBlockBufferCopyDataBytes(
-                blockBuffer,
-                atOffset: 0,
-                dataLength: totalLength,
-                destination: base
-            )
-        }
-        guard copyStatus == kCMBlockBufferNoErr else { return }
-
+        outputLock.lock()
         let seq = nextFrameSeq
         nextFrameSeq &+= 1
+        outputLock.unlock()
 
         let header = ScreenVideoFrameHeader(
             isKeyframe: isKeyframe,
@@ -607,9 +675,17 @@ final class HardwareScreenEncoder: @unchecked Sendable {
             sourceHeightPt: ticket.geometry.sourceHeightPt,
             backingScale: ticket.geometry.backingScale,
             contentRectNorm: ticket.geometry.contentRectNorm,
+            sourceROINorm: ticket.geometry.sourceROINorm,
             parameterSets: paramSets
         )
-        let wireFrame = header.encode(avccPayload: avccData)
+        guard let wireFrame = header.encodeDirectly(from: blockBuffer, payloadLength: totalLength) else {
+            return
+        }
+        if isKeyframe {
+            outputLock.lock()
+            latestEncodedKeyframePacket = wireFrame
+            outputLock.unlock()
+        }
         onEncodedFrame(wireFrame)
     }
 

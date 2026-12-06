@@ -22,7 +22,9 @@ const (
 	screenStreamWSPath         = "/screen-stream/ws"
 	screenTicketHeader         = "X-Pairling-Screen-Ticket"
 	screenRouteHintHeader      = "X-Pairling-Route-Hint"
+	screenChannelHeader        = "X-Pairling-Screen-Channel"
 	screenMaxHelperFrameBytes  = 16 * 1024 * 1024
+	screenPooledBufBytes       = 256 * 1024
 	screenMaxClientFrameBytes  = 512 * 1024
 	screenSocketWriteTimeout   = 2500 * time.Millisecond
 	screenHandshakeTag         = byte(0x00)
@@ -34,11 +36,19 @@ const (
 
 var screenTicketPattern = regexp.MustCompile(`^scr_[A-Za-z0-9_-]{20,128}$`)
 
+var screenFramePool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, screenPooledBufBytes)
+		return &buf
+	},
+}
+
 type screenMediaHandshake struct {
 	Ticket         string `json:"ticket"`
 	PeerNodeID     string `json:"peer_node_id,omitempty"`
 	PeerProvenance string `json:"peer_provenance,omitempty"`
 	RouteHint      string `json:"route_hint,omitempty"`
+	Channel        string `json:"channel,omitempty"`
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {
@@ -74,6 +84,17 @@ func normalizeRouteHint(raw string) string {
 		return "derp"
 	}
 	return "direct"
+}
+
+func extractScreenChannel(r *http.Request) string {
+	raw := strings.TrimSpace(r.Header.Get(screenChannelHeader))
+	if raw == "" {
+		raw = strings.TrimSpace(r.URL.Query().Get("channel"))
+	}
+	if strings.EqualFold(raw, "control") {
+		return "control"
+	}
+	return "media"
 }
 
 func (h *Handler) authorizeScreenStreamUpgrade(r *http.Request) (nodeID string, provenance string, status int, code string, ok bool) {
@@ -116,8 +137,11 @@ func (h *Handler) authorizeScreenStreamUpgrade(r *http.Request) (nodeID string, 
 		}
 	}
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+	httpClient := h.probeClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 5 * time.Second}
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", "", http.StatusBadGateway, "upstream_error", false
 	}
@@ -174,6 +198,7 @@ func (h *Handler) serveScreenStreamWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	routeHint := normalizeRouteHint(r.Header.Get(screenRouteHintHeader))
+	channel := extractScreenChannel(r)
 	dialer := net.Dialer{Timeout: 3 * time.Second}
 	unixConn, err := dialer.DialContext(r.Context(), "unix", h.screenStreamSocketPath)
 	if err != nil {
@@ -187,6 +212,7 @@ func (h *Handler) serveScreenStreamWS(w http.ResponseWriter, r *http.Request) {
 		PeerNodeID:     nodeID,
 		PeerProvenance: provenance,
 		RouteHint:      routeHint,
+		Channel:        channel,
 	})
 	if err != nil {
 		h.reject(w, r, http.StatusInternalServerError, "handshake_encode_failed")
@@ -234,24 +260,25 @@ func (h *Handler) serveScreenStreamWS(w http.ResponseWriter, r *http.Request) {
 
 	errCh := make(chan error, 2)
 
-	// Helper -> WebSocket reader
+	// Helper -> WebSocket reader (zero-copy ownership transfer with pooled buffers)
 	go func() {
 		for {
-			frame, rerr := readLengthPrefixedFrame(unixConn, screenMaxHelperFrameBytes)
+			frame, pooled, rerr := readLengthPrefixedFramePooled(unixConn, screenMaxHelperFrameBytes)
 			if rerr != nil {
 				errCh <- rerr
 				return
 			}
 			if len(frame) == 0 {
+				releasePooledFrame(pooled)
 				continue
 			}
 			switch frame[0] {
 			case screenVideoFrameTag:
-				outSlot.EnqueueVideo(frame)
+				outSlot.EnqueueOwnedVideo(frame, pooled)
 			case screenCursorUpdateTag:
-				outSlot.EnqueueCursor(frame)
+				outSlot.EnqueueOwnedCursor(frame, pooled)
 			default:
-				outSlot.EnqueueControl(frame)
+				outSlot.EnqueueOwnedControl(frame, pooled)
 			}
 		}
 	}()
@@ -284,17 +311,30 @@ func (h *Handler) serveScreenStreamWS(w http.ResponseWriter, r *http.Request) {
 	_ = wsConn.Close(websocket.StatusNormalClosure, "")
 }
 
+type queuedScreenFrame struct {
+	data   []byte
+	pooled *[]byte
+}
+
+func releasePooledFrame(pooled *[]byte) {
+	if pooled == nil || cap(*pooled) < screenPooledBufBytes {
+		return
+	}
+	b := (*pooled)[:screenPooledBufBytes]
+	screenFramePool.Put(&b)
+}
+
 // latestOnlyWSSender maintains a 1-frame latest-only video send slot before
 // WebSocket writes so TCP/DERP head-of-line queue buildup never accumulates
-// stale P-frames.
+// stale P-frames, while recycling pooled frame buffers without extra heap copies.
 type latestOnlyWSSender struct {
 	mu           sync.Mutex
 	wake         chan struct{}
 	done         chan struct{}
 	closed       bool
-	controlQueue [][]byte
-	latestCursor []byte
-	latestVideo  []byte
+	controlQueue []queuedScreenFrame
+	latestCursor *queuedScreenFrame
+	latestVideo  *queuedScreenFrame
 	onVideoDrop  func()
 }
 
@@ -315,46 +355,82 @@ func (s *latestOnlyWSSender) Done() <-chan struct{} {
 func (s *latestOnlyWSSender) Close() {
 	s.mu.Lock()
 	s.closed = true
+	for _, item := range s.controlQueue {
+		releasePooledFrame(item.pooled)
+	}
 	s.controlQueue = nil
-	s.latestCursor = nil
-	s.latestVideo = nil
+	if s.latestCursor != nil {
+		releasePooledFrame(s.latestCursor.pooled)
+		s.latestCursor = nil
+	}
+	if s.latestVideo != nil {
+		releasePooledFrame(s.latestVideo.pooled)
+		s.latestVideo = nil
+	}
 	s.mu.Unlock()
 	s.signal()
 }
 
 func (s *latestOnlyWSSender) EnqueueControl(frame []byte) {
 	cp := append([]byte(nil), frame...)
+	s.EnqueueOwnedControl(cp, nil)
+}
+
+func (s *latestOnlyWSSender) EnqueueOwnedControl(frame []byte, pooled *[]byte) {
 	s.mu.Lock()
-	if !s.closed {
-		if len(s.controlQueue) >= 32 {
-			s.controlQueue = s.controlQueue[1:]
-		}
-		s.controlQueue = append(s.controlQueue, cp)
+	if s.closed {
+		s.mu.Unlock()
+		releasePooledFrame(pooled)
+		return
 	}
+	if len(s.controlQueue) >= 32 {
+		evicted := s.controlQueue[0]
+		releasePooledFrame(evicted.pooled)
+		s.controlQueue = s.controlQueue[1:]
+	}
+	s.controlQueue = append(s.controlQueue, queuedScreenFrame{data: frame, pooled: pooled})
 	s.mu.Unlock()
 	s.signal()
 }
 
 func (s *latestOnlyWSSender) EnqueueCursor(frame []byte) {
 	cp := append([]byte(nil), frame...)
+	s.EnqueueOwnedCursor(cp, nil)
+}
+
+func (s *latestOnlyWSSender) EnqueueOwnedCursor(frame []byte, pooled *[]byte) {
 	s.mu.Lock()
-	if !s.closed {
-		s.latestCursor = cp
+	if s.closed {
+		s.mu.Unlock()
+		releasePooledFrame(pooled)
+		return
 	}
+	if s.latestCursor != nil {
+		releasePooledFrame(s.latestCursor.pooled)
+	}
+	s.latestCursor = &queuedScreenFrame{data: frame, pooled: pooled}
 	s.mu.Unlock()
 	s.signal()
 }
 
 func (s *latestOnlyWSSender) EnqueueVideo(frame []byte) {
 	cp := append([]byte(nil), frame...)
+	s.EnqueueOwnedVideo(cp, nil)
+}
+
+func (s *latestOnlyWSSender) EnqueueOwnedVideo(frame []byte, pooled *[]byte) {
 	dropped := false
 	s.mu.Lock()
-	if !s.closed {
-		if s.latestVideo != nil {
-			dropped = true
-		}
-		s.latestVideo = cp
+	if s.closed {
+		s.mu.Unlock()
+		releasePooledFrame(pooled)
+		return
 	}
+	if s.latestVideo != nil {
+		dropped = true
+		releasePooledFrame(s.latestVideo.pooled)
+	}
+	s.latestVideo = &queuedScreenFrame{data: frame, pooled: pooled}
 	s.mu.Unlock()
 	if dropped && s.onVideoDrop != nil {
 		go s.onVideoDrop()
@@ -372,15 +448,16 @@ func (s *latestOnlyWSSender) signal() {
 func (s *latestOnlyWSSender) loop(ctx context.Context, ws *websocket.Conn) {
 	defer close(s.done)
 	for {
-		var next []byte
+		var next *queuedScreenFrame
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			return
 		}
 		if len(s.controlQueue) > 0 {
-			next = s.controlQueue[0]
+			item := s.controlQueue[0]
 			s.controlQueue = s.controlQueue[1:]
+			next = &item
 		} else if s.latestCursor != nil {
 			next = s.latestCursor
 			s.latestCursor = nil
@@ -400,8 +477,9 @@ func (s *latestOnlyWSSender) loop(ctx context.Context, ws *websocket.Conn) {
 		}
 
 		writeCtx, cancel := context.WithTimeout(ctx, screenSocketWriteTimeout)
-		err := ws.Write(writeCtx, websocket.MessageBinary, next)
+		err := ws.Write(writeCtx, websocket.MessageBinary, next.data)
 		cancel()
+		releasePooledFrame(next.pooled)
 		if err != nil {
 			return
 		}
@@ -417,26 +495,40 @@ func writeLengthPrefixedFrame(conn net.Conn, payload []byte, timeout time.Durati
 	}
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
-	if err := writeFull(conn, hdr[:]); err != nil {
-		return err
-	}
-	return writeFull(conn, payload)
+	buffers := net.Buffers{hdr[:], payload}
+	_, err := buffers.WriteTo(conn)
+	return err
 }
 
-func readLengthPrefixedFrame(conn net.Conn, maxBytes int) ([]byte, error) {
+func readLengthPrefixedFramePooled(conn net.Conn, maxBytes int) ([]byte, *[]byte, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	length := int(binary.BigEndian.Uint32(hdr[:]))
 	if length <= 0 || length > maxBytes {
-		return nil, errors.New("screen frame length out of bounds")
+		return nil, nil, errors.New("screen frame length out of bounds")
+	}
+	if length <= screenPooledBufBytes {
+		if pooled, ok := screenFramePool.Get().(*[]byte); ok && pooled != nil && cap(*pooled) >= length {
+			slice := (*pooled)[:length]
+			if _, err := io.ReadFull(conn, slice); err != nil {
+				releasePooledFrame(pooled)
+				return nil, nil, err
+			}
+			return slice, pooled, nil
+		}
 	}
 	buf := make([]byte, length)
 	if _, err := io.ReadFull(conn, buf); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return buf, nil
+	return buf, nil, nil
+}
+
+func readLengthPrefixedFrame(conn net.Conn, maxBytes int) ([]byte, error) {
+	frame, _, err := readLengthPrefixedFramePooled(conn, maxBytes)
+	return frame, err
 }
 
 func writeFull(w io.Writer, data []byte) error {

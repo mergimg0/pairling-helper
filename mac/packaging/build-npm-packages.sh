@@ -598,14 +598,75 @@ sign_automation_helper_bundle() {
 }
 
 generate_automation_helper_project() {
+  local proj_dir="$WORK/automation-project"
   command -v xcodegen >/dev/null 2>&1 \
     || fail "xcodegen is required to build the Pairling automation helper"
   [[ -f "$SOURCE_ROOT/project.yml" && -d "$SOURCE_ROOT/mac/automation-helper" ]] \
     || fail "automation helper source is incomplete"
+  rm -rf "$proj_dir"
+  mkdir -p "$proj_dir"
+  /bin/cp -p "$SOURCE_ROOT/mac/automation-helper/Info.plist" "$proj_dir/Info.plist"
+  /bin/cp -p "$SOURCE_ROOT/mac/automation-helper/PairlingAutomation.entitlements" "$proj_dir/PairlingAutomation.entitlements"
+  cat > "$proj_dir/project.yml" <<EOF
+name: PairlingAutomation
+options:
+  bundleIdPrefix: dev.pairling
+  deploymentTarget:
+    macOS: "26.0"
+  developmentLanguage: en
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+  configs:
+    Release:
+      ENABLE_CODE_COVERAGE: NO
+      CLANG_COVERAGE_MAPPING: NO
+
+targets:
+  PairlingAutomation:
+    type: application
+    platform: macOS
+    sources:
+      - path: "$SOURCE_ROOT/mac/automation-helper"
+        excludes:
+          - "PairlingAutomationTests/**"
+          - "**/.DS_Store"
+    scheme: {}
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Pairling
+        CFBundleShortVersionString: "\$(MARKETING_VERSION)"
+        CFBundleVersion: "\$(CURRENT_PROJECT_VERSION)"
+        LSUIElement: true
+        NSAppleEventsUsageDescription: >-
+          Pairling needs access to Terminal to provide the terminal control you request from your paired iPhone.
+        NSScreenCaptureUsageDescription: >-
+          Pairling streams the Mac display or window you select to your paired iPhone.
+    entitlements:
+      path: PairlingAutomation.entitlements
+      properties:
+        com.apple.security.automation.apple-events: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.automation
+        PRODUCT_NAME: Pairling
+        PRODUCT_MODULE_NAME: PairlingAutomation
+        EXECUTABLE_NAME: PairlingAutomation
+        MACOSX_DEPLOYMENT_TARGET: "26.0"
+        DEVELOPMENT_TEAM: 965AVD34A3
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: Developer ID Application
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+EOF
   (
-    cd "$SOURCE_ROOT"
-    xcodegen generate
-  ) || fail "could not generate the Pairling automation helper project"
+    cd "$proj_dir"
+    xcodegen generate --quiet
+  ) || fail "could not generate the standalone Pairling automation helper project"
 }
 
 build_automation_helper() {
@@ -614,10 +675,11 @@ build_automation_helper() {
   [[ "$xcode_arch" != "x64" ]] || xcode_arch="x86_64"
   derived="$WORK/automation-helper-$arch"
   /usr/bin/xcodebuild \
-    -project "$SOURCE_ROOT/Pairling.xcodeproj" \
+    -project "$WORK/automation-project/PairlingAutomation.xcodeproj" \
     -scheme PairlingAutomation \
     -configuration Release \
     -derivedDataPath "$derived" \
+    -disableAutomaticPackageResolution \
     ARCHS="$xcode_arch" \
     ONLY_ACTIVE_ARCH=NO \
     CODE_SIGNING_ALLOWED=NO \
@@ -950,8 +1012,12 @@ if [[ "$AUTOMATION_CACHE_HIT" != "1" ]]; then
       "$PREBUILT_AUTOMATION_X64" x64 "$EVIDENCE_AUTOMATION_X64_SHA" "$AUTOMATION_HELPER_X64"
   else
     generate_automation_helper_project
-    build_automation_helper arm64 "$AUTOMATION_HELPER_ARM64"
-    build_automation_helper x64 "$AUTOMATION_HELPER_X64"
+    build_automation_helper arm64 "$AUTOMATION_HELPER_ARM64" &
+    pid_build_auto_arm="$!"
+    build_automation_helper x64 "$AUTOMATION_HELPER_X64" &
+    pid_build_auto_x64="$!"
+    wait "$pid_build_auto_arm" || fail "automation helper arm64 build failed"
+    wait "$pid_build_auto_x64" || fail "automation helper x64 build failed"
   fi
 
   if [[ "$NOTARIZE" == "1" ]]; then

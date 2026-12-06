@@ -70,6 +70,11 @@ final class UnixSocketServer: @unchecked Sendable {
     private let handler: RequestHandler
     private let peerIdentityVerifier: PeerIdentityVerifier
     private let acceptQueue = DispatchQueue(label: "dev.pairling.automation.accept")
+    private let ioQueue = DispatchQueue(
+        label: "dev.pairling.automation.io",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private let requestQueue = DispatchQueue(label: "dev.pairling.automation.request", qos: .userInitiated)
     private let stateLock = NSLock()
     private var listener: Int32 = -1
@@ -243,7 +248,7 @@ final class UnixSocketServer: @unchecked Sendable {
             }
             let connectedPeerUID = peerUID
 
-            requestQueue.async { [weak self] in
+            ioQueue.async { [weak self] in
                 self?.handle(connection: connection, peerUID: connectedPeerUID)
             }
         }
@@ -253,12 +258,14 @@ final class UnixSocketServer: @unchecked Sendable {
         defer { _ = close(connection) }
         guard peerUID == ownerUID,
               peerIdentityVerifier(connection) else { return }
-        guard let request = readOneRequest(from: connection) else { return }
-
-        let response = handler(request, peerUID)
-        guard var encoded = try? JSONEncoder().encode(response) else { return }
-        encoded.append(0x0A)
-        write(encoded, to: connection)
+        while let request = readOneRequest(from: connection) {
+            let response = requestQueue.sync {
+                handler(request, peerUID)
+            }
+            guard var encoded = try? JSONEncoder().encode(response) else { return }
+            encoded.append(0x0A)
+            if !write(encoded, to: connection) { return }
+        }
     }
 
     private func readOneRequest(from connection: Int32) -> Data? {
@@ -284,7 +291,8 @@ final class UnixSocketServer: @unchecked Sendable {
         return nil
     }
 
-    private func write(_ data: Data, to connection: Int32) {
+    @discardableResult
+    private func write(_ data: Data, to connection: Int32) -> Bool {
         var offset = 0
         while offset < data.count {
             let written = data.withUnsafeBytes { bytes in
@@ -297,11 +305,12 @@ final class UnixSocketServer: @unchecked Sendable {
             }
             if written < 0 {
                 if errno == EINTR { continue }
-                return
+                return false
             }
-            if written == 0 { return }
+            if written == 0 { return false }
             offset += written
         }
+        return true
     }
 
     private func removeExistingSocketIfOwned() throws {

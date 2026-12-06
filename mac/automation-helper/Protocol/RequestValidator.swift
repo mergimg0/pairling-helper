@@ -130,6 +130,15 @@ final class RequestValidator {
             if let label = arguments.clientLabel, label.utf8.count > 128 {
                 throw AutomationValidationError(code: .invalidRequest)
             }
+            if let bundleID = arguments.preferredBundleID, bundleID.utf8.count > 256 {
+                throw AutomationValidationError(code: .invalidRequest)
+            }
+            if let vw = arguments.viewportWidthPx, (vw < 0 || vw > 16_384) {
+                throw AutomationValidationError(code: .invalidRequest)
+            }
+            if let vh = arguments.viewportHeightPx, (vh < 0 || vh > 16_384) {
+                throw AutomationValidationError(code: .invalidRequest)
+            }
         }
     }
 

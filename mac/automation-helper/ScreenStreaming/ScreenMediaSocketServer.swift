@@ -215,17 +215,53 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
         }
     }
 
+    func configureAsControlChannel() {
+        var sndBuf: Int32 = 64 * 1024
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+    }
+
     private func writeFramed(_ payload: Data) -> Bool {
-        var header = [UInt8](repeating: 0, count: 4)
-        let len = UInt32(payload.count)
-        header[0] = UInt8((len >> 24) & 0xFF)
-        header[1] = UInt8((len >> 16) & 0xFF)
-        header[2] = UInt8((len >> 8) & 0xFF)
-        header[3] = UInt8(len & 0xFF)
-        guard Self.writeAll(bytes: header, to: fd) else { return false }
+        var lenBE = UInt32(payload.count).bigEndian
         return payload.withUnsafeBytes { rawBuf -> Bool in
-            guard let base = rawBuf.baseAddress else { return true }
-            return Self.writeAllRaw(base: base, count: rawBuf.count, to: fd)
+            guard let payloadBase = rawBuf.baseAddress else { return true }
+            let payloadCount = rawBuf.count
+            return withUnsafeMutableBytes(of: &lenBE) { hdrBuf -> Bool in
+                guard let hdrBase = hdrBuf.baseAddress else { return false }
+                var iov = (
+                    iovec(iov_base: hdrBase, iov_len: 4),
+                    iovec(iov_base: UnsafeMutableRawPointer(mutating: payloadBase), iov_len: payloadCount)
+                )
+                let totalExpected = 4 + payloadCount
+                while true {
+                    let written = withUnsafePointer(to: &iov) { ptr in
+                        ptr.withMemoryRebound(to: iovec.self, capacity: 2) {
+                            Darwin.writev(fd, $0, 2)
+                        }
+                    }
+                    if written == totalExpected {
+                        return true
+                    }
+                    if written < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if written == 0 { return false }
+                    // Rare partial write fallback: send remaining header + payload bytes.
+                    if written < 4 {
+                        guard Self.writeAllRaw(base: UnsafeRawPointer(hdrBase).advanced(by: written), count: 4 - written, to: fd) else {
+                            return false
+                        }
+                        return Self.writeAllRaw(base: payloadBase, count: payloadCount, to: fd)
+                    } else {
+                        let bodySent = written - 4
+                        return Self.writeAllRaw(
+                            base: payloadBase.advanced(by: bodySent),
+                            count: payloadCount - bodySent,
+                            to: fd
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -252,7 +288,7 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
         _ = withUnsafePointer(to: &sndTimeout) {
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
         }
-        var sndBuf: Int32 = 512 * 1024
+        var sndBuf: Int32 = 192 * 1024
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
     }
 

@@ -122,6 +122,7 @@ type Handler struct {
 	screenStreamSocketPath string
 	funnelLimiter          *FunnelLimiter
 	funnelAdmission  chan struct{}
+	probeClient      *http.Client
 	proxy            *httputil.ReverseProxy
 }
 
@@ -204,6 +205,10 @@ func NewHandler(opts Options) (*Handler, error) {
 	// FlushInterval: 0 lets httputil.ReverseProxy flush text/event-stream and
 	// ContentLength == -1 streaming responses immediately (-1) while avoiding
 	// per-chunk Flush() syscalls on bounded JSON and binary responses.
+	h.probeClient = &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Second,
+	}
 	h.proxy = &httputil.ReverseProxy{
 		Rewrite:       h.rewrite,
 		ErrorHandler:  h.proxyError,

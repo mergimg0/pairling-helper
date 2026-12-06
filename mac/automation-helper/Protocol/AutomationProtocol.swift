@@ -369,6 +369,9 @@ enum AutomationArguments: Equatable, Sendable {
                 "routeHint",
                 "clientLabel",
                 "promptPermissions",
+                "viewportWidthPx",
+                "viewportHeightPx",
+                "preferredBundleID",
             ])
             return .screenManage(ScreenSessionManageArguments(
                 action: try requiredString(values, key: "action"),
@@ -382,7 +385,10 @@ enum AutomationArguments: Equatable, Sendable {
                 highSharpness444: try optionalBoolean(values, key: "highSharpness444"),
                 routeHint: try optionalString(values, key: "routeHint"),
                 clientLabel: try optionalString(values, key: "clientLabel"),
-                promptPermissions: try optionalBoolean(values, key: "promptPermissions")
+                promptPermissions: try optionalBoolean(values, key: "promptPermissions"),
+                viewportWidthPx: try optionalInt(values, key: "viewportWidthPx"),
+                viewportHeightPx: try optionalInt(values, key: "viewportHeightPx"),
+                preferredBundleID: try optionalString(values, key: "preferredBundleID")
             ))
         }
     }
@@ -433,6 +439,9 @@ enum AutomationArguments: Equatable, Sendable {
             if let v = arguments.routeHint { dict["routeHint"] = .string(v) }
             if let v = arguments.clientLabel { dict["clientLabel"] = .string(v) }
             if let v = arguments.promptPermissions { dict["promptPermissions"] = .bool(v) }
+            if let v = arguments.viewportWidthPx { dict["viewportWidthPx"] = .number(Double(v)) }
+            if let v = arguments.viewportHeightPx { dict["viewportHeightPx"] = .number(Double(v)) }
+            if let v = arguments.preferredBundleID { dict["preferredBundleID"] = .string(v) }
             return .object(dict)
         }
     }
@@ -570,6 +579,43 @@ struct ScreenSessionManageArguments: Equatable, Sendable {
     let routeHint: String?
     let clientLabel: String?
     let promptPermissions: Bool?
+    let viewportWidthPx: Int?
+    let viewportHeightPx: Int?
+    let preferredBundleID: String?
+
+    init(
+        action: String,
+        deviceID: String,
+        installID: String,
+        sessionID: String? = nil,
+        targetKind: String? = nil,
+        targetID: Int? = nil,
+        codec: String? = nil,
+        qualityPreset: String? = nil,
+        highSharpness444: Bool? = nil,
+        routeHint: String? = nil,
+        clientLabel: String? = nil,
+        promptPermissions: Bool? = nil,
+        viewportWidthPx: Int? = nil,
+        viewportHeightPx: Int? = nil,
+        preferredBundleID: String? = nil
+    ) {
+        self.action = action
+        self.deviceID = deviceID
+        self.installID = installID
+        self.sessionID = sessionID
+        self.targetKind = targetKind
+        self.targetID = targetID
+        self.codec = codec
+        self.qualityPreset = qualityPreset
+        self.highSharpness444 = highSharpness444
+        self.routeHint = routeHint
+        self.clientLabel = clientLabel
+        self.promptPermissions = promptPermissions
+        self.viewportWidthPx = viewportWidthPx
+        self.viewportHeightPx = viewportHeightPx
+        self.preferredBundleID = preferredBundleID
+    }
 }
 
 enum JSONValue: Codable, Equatable, Sendable {

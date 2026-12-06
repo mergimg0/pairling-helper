@@ -70,15 +70,72 @@ protocol WindowOcclusionChecking: Sendable {
     func isWindowUnobstructed(windowID: CGWindowID, atGlobalPoint point: CGPoint) -> Bool
 }
 
-struct SystemWindowOcclusionChecker: WindowOcclusionChecking {
+final class SystemWindowOcclusionChecker: WindowOcclusionChecking, @unchecked Sendable {
+    private static let cacheTTLSeconds: TimeInterval = 0.10
+
+    private struct WindowZEntry {
+        let windowID: CGWindowID
+        let bounds: CGRect
+    }
+
+    private let lock = NSLock()
+    private var cachedEntries: [WindowZEntry]?
+    private var cachedAtUptime: TimeInterval = 0
+    nonisolated(unsafe) private var workspaceObserver: NSObjectProtocol?
+
+    init() {
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.invalidateCache()
+        }
+    }
+
+    deinit {
+        if let workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+        }
+    }
+
+    func invalidateCache() {
+        lock.lock()
+        cachedEntries = nil
+        cachedAtUptime = 0
+        lock.unlock()
+    }
+
     func isWindowUnobstructed(windowID: CGWindowID, atGlobalPoint point: CGPoint) -> Bool {
+        guard let entries = snapshotEntries() else {
+            return false
+        }
+        for entry in entries {
+            guard entry.bounds.contains(point) else { continue }
+            return entry.windowID == windowID
+        }
+        return false
+    }
+
+    private func snapshotEntries() -> [WindowZEntry]? {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if let existing = cachedEntries, (now - cachedAtUptime) <= Self.cacheTTLSeconds {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
         guard let rawList = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
         ) as? [[String: Any]] else {
-            return false
+            return nil
         }
 
+        let ownPID = getpid()
+        var parsed: [WindowZEntry] = []
+        parsed.reserveCapacity(rawList.count)
         for entry in rawList {
             guard let entryID = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value else {
                 continue
@@ -87,19 +144,21 @@ struct SystemWindowOcclusionChecker: WindowOcclusionChecking {
             let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
             let ownerPID = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
             if alpha <= 0.01 { continue }
-            // Ignore our own non-activating indicator panel / overlay windows.
-            if ownerPID == getpid() { continue }
-            // Ignore menu bar / dock / cursor / system overlay layers above normal windows unless they cover normal layer 0.
+            if ownerPID == ownPID { continue }
             if layer < 0 || layer > 25 { continue }
 
             var bounds = CGRect.zero
             if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
                CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds) {
-                guard bounds.contains(point) else { continue }
-                return entryID == windowID
+                parsed.append(WindowZEntry(windowID: entryID, bounds: bounds))
             }
         }
-        return false
+
+        lock.lock()
+        cachedEntries = parsed
+        cachedAtUptime = now
+        lock.unlock()
+        return parsed
     }
 }
 
@@ -169,6 +228,7 @@ final class InteractiveInputInjector: @unchecked Sendable {
     private var moveLimiter = SlidingWindowRateLimiter(maxEventsPerSecond: 120)
     private var clickLimiter = SlidingWindowRateLimiter(maxEventsPerSecond: 30)
     private var keyLimiter = SlidingWindowRateLimiter(maxEventsPerSecond: 60)
+    var onInjectedPointerMoved: (@Sendable () -> Void)?
 
     init(
         occlusionChecker: any WindowOcclusionChecking = SystemWindowOcclusionChecker(),
@@ -444,6 +504,7 @@ final class InteractiveInputInjector: @unchecked Sendable {
                 flags: effectiveModifiers.cgEventFlags
             )
         }
+        onInjectedPointerMoved?()
         return nil
     }
 

@@ -125,9 +125,10 @@ func TestScreenStreamWSRejectsUnauthorizedAndBridgesAuthenticatedFrames(t *testi
 	// 2. Authorized bearer + valid ticket upgrades and bridges binary frames in both directions.
 	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{
-			"Authorization":            []string{"Bearer valid-device-token"},
-			"X-Pairling-Screen-Ticket": []string{validTicket},
-			"X-Pairling-Route-Hint":    []string{"derp"},
+			"Authorization":             []string{"Bearer valid-device-token"},
+			"X-Pairling-Screen-Ticket":  []string{validTicket},
+			"X-Pairling-Route-Hint":     []string{"derp"},
+			"X-Pairling-Screen-Channel": []string{"control"},
 		},
 	})
 	if err != nil {
@@ -142,6 +143,9 @@ func TestScreenStreamWSRejectsUnauthorizedAndBridgesAuthenticatedFrames(t *testi
 		}
 		if hs.RouteHint != "derp" {
 			t.Fatalf("handshake route_hint = %q, want derp", hs.RouteHint)
+		}
+		if hs.Channel != "control" {
+			t.Fatalf("handshake channel = %q, want control", hs.Channel)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for helper handshake")

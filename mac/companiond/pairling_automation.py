@@ -203,10 +203,35 @@ class AutomationHelperClient:
         self._identity_verified_at = 0.0
         self._identity_verified_stat: tuple[int, int, int] | None = None
         self._secret_cache: tuple[tuple[int, int, int], bytes] | None = None
+        self._socket_lock = threading.Lock()
+        self._persistent_sock: socket.socket | None = None
+        self._persistent_sock_inode: int | None = None
+
+    def _close_persistent_socket_locked(self) -> None:
+        sock = self._persistent_sock
+        self._persistent_sock = None
+        self._persistent_sock_inode = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._socket_lock:
+            self._close_persistent_socket_locked()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _invalidate_caches(self, *, include_identity: bool = False) -> None:
         self._capability_cache = None
         self._secret_cache = None
+        with self._socket_lock:
+            self._close_persistent_socket_locked()
         if include_identity:
             self._identity_verified_at = 0.0
             self._identity_verified_stat = None
@@ -475,6 +500,9 @@ class AutomationHelperClient:
         route_hint: str | None = None,
         client_label: str | None = None,
         prompt_permissions: bool | None = None,
+        viewport_width_px: int | None = None,
+        viewport_height_px: int | None = None,
+        preferred_bundle_id: str | None = None,
         timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         effective_timeout = 5_000 if timeout_ms is None else timeout_ms
@@ -501,6 +529,12 @@ class AutomationHelperClient:
             arguments["clientLabel"] = client_label[:128]
         if prompt_permissions is not None:
             arguments["promptPermissions"] = bool(prompt_permissions)
+        if viewport_width_px is not None:
+            arguments["viewportWidthPx"] = int(viewport_width_px)
+        if viewport_height_px is not None:
+            arguments["viewportHeightPx"] = int(viewport_height_px)
+        if preferred_bundle_id is not None:
+            arguments["preferredBundleID"] = str(preferred_bundle_id)[:256]
         return self._request(
             "manageScreenSession",
             arguments,
@@ -711,7 +745,7 @@ class AutomationHelperClient:
         ):
             raise _unavailable("automation_helper_invalid")
 
-    def _require_secure_socket(self) -> None:
+    def _require_secure_socket(self) -> int:
         try:
             metadata = os.lstat(self._socket_path)
         except OSError as exc:
@@ -723,6 +757,7 @@ class AutomationHelperClient:
             or stat.S_IMODE(metadata.st_mode) != 0o600
         ):
             raise _unavailable("automation_helper_invalid")
+        return int(metadata.st_ino)
 
     def _send(self, payload: dict[str, Any], *, timeout_ms: int) -> dict[str, Any]:
         try:
@@ -732,28 +767,57 @@ class AutomationHelperClient:
         if len(encoded) > AUTOMATION_HELPER_MAX_REQUEST_BYTES:
             raise _unavailable("automation_helper_invalid")
 
-        self._require_secure_socket()
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(timeout_ms / 1_000)
-                connection.connect(str(self._socket_path))
-                connection.sendall(encoded)
-                response = bytearray()
-                while True:
-                    chunk = connection.recv(4_096)
-                    if not chunk:
-                        break
-                    response.extend(chunk)
-                    if len(response) > AUTOMATION_HELPER_MAX_RESPONSE_BYTES:
-                        raise _unavailable("automation_helper_invalid")
-                    if b"\n" in chunk:
-                        break
-        except AutomationHelperError:
-            raise
-        except (OSError, TimeoutError) as exc:
-            raise _unavailable("automation_helper_unreachable") from exc
+        sock_inode = self._require_secure_socket()
+        response_bytes: bytes | None = None
+        with self._socket_lock:
+            for attempt in range(2):
+                had_cached = self._persistent_sock is not None
+                if self._persistent_sock is not None and self._persistent_sock_inode != sock_inode:
+                    self._close_persistent_socket_locked()
+                    had_cached = False
+                try:
+                    if self._persistent_sock is None:
+                        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        conn.settimeout(timeout_ms / 1_000)
+                        conn.connect(str(self._socket_path))
+                        self._persistent_sock = conn
+                        self._persistent_sock_inode = sock_inode
+                    else:
+                        conn = self._persistent_sock
+                        conn.settimeout(timeout_ms / 1_000)
 
-        line = bytes(response).split(b"\n", 1)[0]
+                    conn.sendall(encoded)
+                    buf = bytearray()
+                    while True:
+                        chunk = conn.recv(4_096)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > AUTOMATION_HELPER_MAX_RESPONSE_BYTES:
+                            self._close_persistent_socket_locked()
+                            raise _unavailable("automation_helper_invalid")
+                        if b"\n" in chunk:
+                            break
+
+                    if not buf and attempt == 0 and had_cached:
+                        # One-shot test server or restarted helper closed idle socket: reconnect transparently.
+                        self._close_persistent_socket_locked()
+                        continue
+
+                    if b"\n" not in buf:
+                        self._close_persistent_socket_locked()
+                    response_bytes = bytes(buf)
+                    break
+                except AutomationHelperError:
+                    self._close_persistent_socket_locked()
+                    raise
+                except (OSError, TimeoutError) as exc:
+                    self._close_persistent_socket_locked()
+                    if attempt == 0 and had_cached:
+                        continue
+                    raise _unavailable("automation_helper_unreachable") from exc
+
+        line = (response_bytes or b"").split(b"\n", 1)[0]
         if not line:
             raise _unavailable("automation_helper_unreachable")
         try:

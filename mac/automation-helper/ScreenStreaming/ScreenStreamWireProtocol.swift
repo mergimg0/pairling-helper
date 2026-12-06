@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreMedia
 import Foundation
 
 enum ScreenStreamMessageTag: UInt8, Sendable {
@@ -18,12 +19,14 @@ struct ScreenStreamHandshake: Codable, Equatable, Sendable {
     var peerNodeID: String?
     var peerProvenance: String?
     var routeHint: String?
+    var channel: String?
 
     enum CodingKeys: String, CodingKey {
         case ticket
         case peerNodeID = "peer_node_id"
         case peerProvenance = "peer_provenance"
         case routeHint = "route_hint"
+        case channel
     }
 }
 
@@ -53,20 +56,18 @@ struct ScreenVideoFrameHeader: Equatable, Sendable {
     var sourceHeightPt: Float
     var backingScale: Float
     var contentRectNorm: NormalizedRect
+    var sourceROINorm: NormalizedRect = .full
     var parameterSets: [Data]
 
-    func encode(avccPayload: Data) -> Data {
+    private func writeHeaderPrefix(into out: inout Data) {
         let paramCount = min(parameterSets.count, 8)
-        var paramBytesTotal = 0
-        for index in 0..<paramCount {
-            paramBytesTotal += 2 + parameterSets[index].count
-        }
-        var out = Data(capacity: Self.fixedByteCount + paramBytesTotal + avccPayload.count)
+        let hasROI = (sourceROINorm != .full)
         out.append(ScreenStreamMessageTag.videoFrame.rawValue)
         var flags: UInt8 = 0x08 // hasContentRect
         if isKeyframe { flags |= 0x01 }
         if isHEVC { flags |= 0x02 }
         if is444 { flags |= 0x04 }
+        if hasROI { flags |= 0x10 }
         out.append(flags)
         out.appendUInt64BE(frameSeq)
         out.appendUInt64BE(UInt64(bitPattern: ptsNanoseconds))
@@ -82,6 +83,12 @@ struct ScreenVideoFrameHeader: Equatable, Sendable {
         out.appendFloat32BE(contentRectNorm.y)
         out.appendFloat32BE(contentRectNorm.width)
         out.appendFloat32BE(contentRectNorm.height)
+        if hasROI {
+            out.appendFloat32BE(sourceROINorm.x)
+            out.appendFloat32BE(sourceROINorm.y)
+            out.appendFloat32BE(sourceROINorm.width)
+            out.appendFloat32BE(sourceROINorm.height)
+        }
         out.append(UInt8(paramCount))
         for index in 0..<paramCount {
             let ps = parameterSets[index]
@@ -89,8 +96,43 @@ struct ScreenVideoFrameHeader: Equatable, Sendable {
             out.appendUInt16BE(UInt16(clampedLen))
             out.append(ps.prefix(clampedLen))
         }
+    }
+
+    private var serializedHeaderByteCount: Int {
+        let paramCount = min(parameterSets.count, 8)
+        var paramBytesTotal = 0
+        for index in 0..<paramCount {
+            paramBytesTotal += 2 + min(parameterSets[index].count, Int(UInt16.max))
+        }
+        let roiExtra = (sourceROINorm != .full) ? 16 : 0
+        return Self.fixedByteCount + roiExtra + paramBytesTotal
+    }
+
+    func encode(avccPayload: Data) -> Data {
+        var out = Data(capacity: serializedHeaderByteCount + avccPayload.count)
+        writeHeaderPrefix(into: &out)
         out.append(avccPayload)
         return out
+    }
+
+    /// Single-allocation encoder path: writes wire header + copies `CMBlockBuffer` bytes directly
+    /// into one contiguous `Data` buffer, eliminating an extra full-frame `memcpy` on every frame.
+    func encodeDirectly(from blockBuffer: CMBlockBuffer, payloadLength: Int) -> Data? {
+        guard payloadLength > 0 else { return nil }
+        let headerLen = serializedHeaderByteCount
+        var out = Data(capacity: headerLen + payloadLength)
+        writeHeaderPrefix(into: &out)
+        out.count = headerLen + payloadLength
+        let status = out.withUnsafeMutableBytes { rawBuffer -> OSStatus in
+            guard let base = rawBuffer.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(
+                blockBuffer,
+                atOffset: 0,
+                dataLength: payloadLength,
+                destination: base.advanced(by: headerLen)
+            )
+        }
+        return status == kCMBlockBufferNoErr ? out : nil
     }
 
     static func decode(from data: Data) -> (header: ScreenVideoFrameHeader, avccPayload: Data)? {
@@ -101,6 +143,7 @@ struct ScreenVideoFrameHeader: Equatable, Sendable {
         let isKeyframe = (flags & 0x01) != 0
         let isHEVC = (flags & 0x02) != 0
         let is444 = (flags & 0x04) != 0
+        let hasROI = (flags & 0x10) != 0
         let frameSeq = data.readUInt64BE(at: s + 2)
         let ptsNs = Int64(bitPattern: data.readUInt64BE(at: s + 10))
         let frameRevision = data.readUInt64BE(at: s + 18)
@@ -117,8 +160,21 @@ struct ScreenVideoFrameHeader: Equatable, Sendable {
             width: data.readFloat32BE(at: s + 62),
             height: data.readFloat32BE(at: s + 66)
         )
-        let paramCount = Int(data[s + 70])
-        var cursor = s + 71
+        var cursor = s + 70
+        var roiRect = NormalizedRect.full
+        if hasROI {
+            guard cursor + 17 <= data.endIndex else { return nil }
+            roiRect = NormalizedRect(
+                x: data.readFloat32BE(at: cursor),
+                y: data.readFloat32BE(at: cursor + 4),
+                width: data.readFloat32BE(at: cursor + 8),
+                height: data.readFloat32BE(at: cursor + 12)
+            )
+            cursor += 16
+        }
+        guard cursor < data.endIndex else { return nil }
+        let paramCount = Int(data[cursor])
+        cursor += 1
         var sets: [Data] = []
         sets.reserveCapacity(paramCount)
         for _ in 0..<paramCount {
@@ -145,6 +201,7 @@ struct ScreenVideoFrameHeader: Equatable, Sendable {
             sourceHeightPt: heightPt,
             backingScale: scale,
             contentRectNorm: rect,
+            sourceROINorm: roiRect,
             parameterSets: sets
         )
         return (header, payload)
@@ -252,6 +309,10 @@ struct ScreenClientControlMessage: Codable, Equatable, Sendable {
     var thermalState: Int?
     var lowPowerMode: Bool?
     var routeHint: String?
+    var roiX: Double?
+    var roiY: Double?
+    var roiWidth: Double?
+    var roiHeight: Double?
 
     enum CodingKeys: String, CodingKey {
         case type
@@ -265,6 +326,10 @@ struct ScreenClientControlMessage: Codable, Equatable, Sendable {
         case thermalState = "thermal_state"
         case lowPowerMode = "low_power_mode"
         case routeHint = "route_hint"
+        case roiX = "roi_x"
+        case roiY = "roi_y"
+        case roiWidth = "roi_width"
+        case roiHeight = "roi_height"
     }
 }
 
