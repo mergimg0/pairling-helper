@@ -6,12 +6,12 @@ enum PairlingAutomationConstants {
     static let expectedTeamID = "965AVD34A3"
     static let appleTerminalAdapterID = "apple_terminal"
     static let appleTerminalBundleID = "com.apple.Terminal"
-    static let maximumRequestBytes = 64 * 1024
+    static let maximumRequestBytes = 256 * 1024
     // JSON escaping can expand a 64 KiB terminal snapshot sixfold. The daemon
     // bounds response frames separately; preserve the protocol's 64 KiB
     // terminal-content contract here.
     static let maximumTabContentBytes = 64 * 1024
-    static let maximumTextBytes = 16 * 1024
+    static let maximumTextBytes = 128 * 1024
     static let maximumCommandBytes = 8 * 1024
     static let minimumTimeoutMilliseconds = 250
     static let maximumTimeoutMilliseconds = 15_000

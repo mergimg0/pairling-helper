@@ -144,7 +144,7 @@ final class AutomationProtocolTests: XCTestCase {
     }
 
     func testRejectsOversizedPayloadArgumentsAndInvalidTimeouts() {
-        let oversizedText = String(repeating: "a", count: 16 * 1024 + 1)
+        let oversizedText = String(repeating: "a", count: PairlingAutomationConstants.maximumTextBytes + 1)
         assertValidationError(
             .textTooLarge,
             request: request(
@@ -304,6 +304,91 @@ final class AutomationProtocolTests: XCTestCase {
         }
         XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
         XCTAssertEqual(maximumActive, 1)
+    }
+
+    func testLaneClassifierRoutesIndependentDomainsAndFastPathTTYValidation() throws {
+        XCTAssertEqual(
+            AutomationRequestLane.classify(request(operation: "status")),
+            .fastStatus
+        )
+        XCTAssertEqual(
+            AutomationRequestLane.classify(request(operation: "listScreenSources")),
+            .screenList
+        )
+        XCTAssertEqual(
+            AutomationRequestLane.classify(request(operation: "manageScreenSession")),
+            .screenManage
+        )
+        XCTAssertEqual(
+            AutomationRequestLane.classify(request(
+                operation: "sendTerminalText",
+                arguments: "{\"tty\":\"/dev/ttys004\",\"text\":\"hi\",\"bracketedPaste\":false}"
+            )),
+            .terminalTTY("/dev/ttys004")
+        )
+        XCTAssertEqual(
+            AutomationRequestLane.classify(Data("{\"requestID\":\"00000000-0000-4000-8000-000000000001\"}".utf8)),
+            .terminalSerial
+        )
+
+        // Fast ASCII TTY validator edge cases.
+        let badTTYs = ["/dev/ttys", "/dev/ttys0a", "/dev/pts/0", "/dev/tty0", "/dev/ttys" + String(repeating: "1", count: 30)]
+        for bad in badTTYs {
+            assertValidationError(
+                .invalidTTY,
+                request: request(operation: "readTerminalTab", arguments: "{\"tty\":\"\(bad)\"}")
+            )
+        }
+        _ = try makeValidator().validate(
+            request(operation: "readTerminalTab", arguments: "{\"tty\":\"/dev/ttys0123\"}"),
+            peerUID: ownerUID
+        )
+
+        // Live server: status request completes without waiting behind a slow listScreenSources call.
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let slowEntered = expectation(description: "slow listScreenSources entered")
+        let statusDone = expectation(description: "fast status returned concurrently")
+        let releaseSlow = DispatchSemaphore(value: 0)
+        let helper = HelperIdentity(
+            bundleID: PairlingAutomationConstants.expectedBundleID,
+            version: "test",
+            executablePath: "/test/PairlingAutomation"
+        )
+        let server = UnixSocketServer(root: root, peerIdentityVerifier: { _ in true }) { data, _ in
+            if AutomationRequestLane.classify(data) == .screenList {
+                slowEntered.fulfill()
+                _ = releaseSlow.wait(timeout: .now() + 2)
+            }
+            return .success(requestID: UUID(), helper: helper)
+        }
+        try server.start()
+        defer {
+            releaseSlow.signal()
+            server.stop()
+        }
+
+        let socketPath = root.appendingPathComponent("automation.sock").path
+        var slowReq = request(operation: "listScreenSources")
+        slowReq.append(0x0A)
+        var fastReq = request(operation: "status")
+        fastReq.append(0x0A)
+
+        let slowFinished = expectation(description: "slow listScreenSources finished")
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = try? Self.send(slowReq, to: socketPath)
+            slowFinished.fulfill()
+        }
+        wait(for: [slowEntered], timeout: 1.5)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let reply = try? Self.send(fastReq, to: socketPath)
+            XCTAssertFalse(reply?.isEmpty ?? true)
+            statusDone.fulfill()
+        }
+        wait(for: [statusDone], timeout: 1.5)
+        releaseSlow.signal()
+        wait(for: [slowFinished], timeout: 1.5)
     }
 
     private func temporaryRoot() -> URL {

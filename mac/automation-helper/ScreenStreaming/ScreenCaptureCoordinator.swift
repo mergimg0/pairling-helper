@@ -74,9 +74,63 @@ enum ScreenCaptureTargetSelection: Equatable, Sendable {
 /// - Every-frame `SCStreamFrameInfo` attachment inspection (`dirtyRects`, `contentRect`, `contentScale`, `scaleFactor`)
 /// - Graceful `SCFrameStatus` pause/resume (`idle`, `blank`, `suspended`) + immediate `didStopWithError` TCC revocation signal
 /// - Thermal / Low Power Mode / viewport / DERP adaptive reconfiguration without resetting `SCStream` on bitrate-only steps
+/// Tracks applied versus in-flight `SCStreamConfiguration` transitions so in-flight
+/// sample buffers are stamped with the `sourceRect` ROI actually active in `SCStream`
+/// rather than a newly requested ROI whose async `updateConfiguration` has not finished.
+struct ScreenCaptureConfigTracker: Equatable, Sendable {
+    struct Snapshot: Equatable, Sendable {
+        var widthPx: Int = 0
+        var heightPx: Int = 0
+        var fps: Int = 0
+        var use444: Bool = false
+        var sourceROINorm: NormalizedRect = .full
+    }
+
+    private(set) var applied = Snapshot()
+    private(set) var pending = Snapshot()
+    private(set) var latestIssuedGeneration: UInt64 = 0
+    private(set) var latestCommittedGeneration: UInt64 = 0
+
+    mutating func reset(to snapshot: Snapshot) {
+        applied = snapshot
+        pending = snapshot
+        latestIssuedGeneration = 0
+        latestCommittedGeneration = 0
+    }
+
+    /// Returns a monotonic generation token when `next` differs from `pending`.
+    mutating func beginUpdate(to next: Snapshot) -> UInt64? {
+        guard next != pending else { return nil }
+        pending = next
+        latestIssuedGeneration &+= 1
+        return latestIssuedGeneration
+    }
+
+    /// Commits a completed async `SCStream.updateConfiguration` call, ignoring stale
+    /// out-of-order completions and rolling back `pending` if the latest request failed.
+    @discardableResult
+    mutating func completeUpdate(
+        generation: UInt64,
+        snapshot: Snapshot,
+        succeeded: Bool
+    ) -> Bool {
+        if succeeded {
+            guard generation > latestCommittedGeneration else { return false }
+            latestCommittedGeneration = generation
+            applied = snapshot
+            return true
+        }
+        if generation == latestIssuedGeneration {
+            pending = applied
+        }
+        return false
+    }
+}
+
 final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     struct Callbacks: Sendable {
         var onVideoFrame: @Sendable (Data) -> Void
+        var onPreFramedVideoFrame: (@Sendable (Data, Bool, Bool) -> Void)? = nil
         var onCursorFrame: @Sendable (Data) -> Void
         var onStatusChanged: @Sendable (ScreenStreamStatusMessage) -> Void
         var onGeometryUpdated: @Sendable (ShareTargetContext) -> Void
@@ -90,6 +144,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
 
     private let captureQueue = DispatchQueue(label: "dev.pairling.automation.sc-capture", qos: .userInteractive)
     private let cursorQueue = DispatchQueue(label: "dev.pairling.automation.cursor", qos: .userInteractive)
+    private let windowQueryQueue = DispatchQueue(label: "dev.pairling.automation.window-bounds", qos: .utility)
     private let stateLock = NSLock()
 
     private let target: ScreenCaptureTargetSelection
@@ -112,19 +167,19 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
     private var resolvedTargetContext: ShareTargetContext?
     private var baseWidthPx: Int = 1920
     private var baseHeightPx: Int = 1080
-    private var appliedCaptureWidthPx: Int = 0
-    private var appliedCaptureHeightPx: Int = 0
-    private var appliedCaptureFPS: Int = 0
-    private var appliedCapture444: Bool = false
-    private var appliedSourceROINorm: NormalizedRect = .full
+    private var captureConfigTracker = ScreenCaptureConfigTracker()
     private var lastDeliveredBufferWidthPx: Int = 0
     private var lastDeliveredBufferHeightPx: Int = 0
     private var lastEventCursorSampleUptime: TimeInterval = 0
 
     private var adaptiveInputs: AdaptiveStreamInputs
     private var currentAdaptiveTarget: AdaptiveStreamTarget
+    private var congestionController = StreamCongestionController()
+    private var lastCongestionRecoveryCheckUptime: TimeInterval = 0
     private var lastWindowBoundsQueryUptime: TimeInterval = 0
+    private var windowBoundsQueryInFlight = false
     private var cachedWindowOriginPt: CGPoint = .zero
+    private var cachedWindowSizePt: CGSize?
 
     private var lastSentCursorNormX: Float = -1
     private var lastSentCursorNormY: Float = -1
@@ -167,8 +222,14 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         )
         self.adaptiveInputs = initialInputs
         self.currentAdaptiveTarget = AdaptiveStreamPolicy.computeTarget(for: initialInputs)
-        self.encoder = HardwareScreenEncoder(preferredCodec: preferredCodec) { wireFrame in
-            callbacks.onVideoFrame(wireFrame)
+        if let onPreFramed = callbacks.onPreFramedVideoFrame {
+            self.encoder = HardwareScreenEncoder(preferredCodec: preferredCodec) { framed, isKeyframe, recyclable in
+                onPreFramed(framed, isKeyframe, recyclable)
+            }
+        } else {
+            self.encoder = HardwareScreenEncoder(preferredCodec: preferredCodec) { wireFrame in
+                callbacks.onVideoFrame(wireFrame)
+            }
         }
         super.init()
     }
@@ -276,15 +337,21 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         contentCacheLock.unlock()
     }
 
-    private static func fetchShareableContentCached(forceFresh: Bool = false) async throws -> SCShareableContent {
-        if !forceFresh, let cached = readShareableContentCache(now: ProcessInfo.processInfo.systemUptime) {
+    private static func fetchShareableContentCached(
+        onScreenWindowsOnly: Bool = true,
+        forceFresh: Bool = false
+    ) async throws -> SCShareableContent {
+        if onScreenWindowsOnly, !forceFresh,
+           let cached = readShareableContentCache(now: ProcessInfo.processInfo.systemUptime) {
             return cached
         }
         let fetched = try await SCShareableContent.excludingDesktopWindows(
             true,
-            onScreenWindowsOnly: false
+            onScreenWindowsOnly: onScreenWindowsOnly
         )
-        storeShareableContentCache(fetched)
+        if onScreenWindowsOnly {
+            storeShareableContentCache(fetched)
+        }
         return fetched
     }
 
@@ -344,7 +411,14 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
             baseHeightPx = max(240, Int((bounds.height * CGFloat(scale)).rounded()) & ~1)
 
         case .window(let windowID):
-            guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
+            let matchedWindow: SCWindow?
+            if let visible = content.windows.first(where: { $0.windowID == windowID }) {
+                matchedWindow = visible
+            } else {
+                let allContent = try await Self.fetchShareableContentCached(onScreenWindowsOnly: false, forceFresh: true)
+                matchedWindow = allContent.windows.first(where: { $0.windowID == windowID })
+            }
+            guard let window = matchedWindow else {
                 throw AutomationValidationError(code: .operationUnavailable)
             }
             let frame = window.frame
@@ -353,6 +427,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
             let filterScale = Float(filter.pointPixelScale)
             let scale = filterScale >= 1.0 ? filterScale : Float(NSScreen.main?.backingScaleFactor ?? 2.0)
             cachedWindowOriginPt = frame.origin
+            cachedWindowSizePt = frame.size
             initialGeometry = CapturedFrameGeometry(
                 frameRevision: 1,
                 sourceOriginXPt: Float(frame.origin.x),
@@ -411,10 +486,13 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         currentAdaptiveTarget = targetSpec
         let context = ShareTargetContext(kind: targetKind, geometry: initialGeometry)
         resolvedTargetContext = context
-        appliedCaptureWidthPx = targetSpec.widthPx
-        appliedCaptureHeightPx = targetSpec.heightPx
-        appliedCaptureFPS = targetSpec.fps
-        appliedCapture444 = targetSpec.use444
+        captureConfigTracker.reset(to: ScreenCaptureConfigTracker.Snapshot(
+            widthPx: targetSpec.widthPx,
+            heightPx: targetSpec.heightPx,
+            fps: targetSpec.fps,
+            use444: targetSpec.use444,
+            sourceROINorm: .full
+        ))
         stateLock.unlock()
         callbacks.onGeometryUpdated(context)
         return targetSpec
@@ -435,11 +513,21 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         encoder.requestKeyframe()
     }
 
+    func handleVideoFrameDropped(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        stateLock.lock()
+        let congestionChanged = congestionController.recordDrop(now: now)
+        stateLock.unlock()
+        if congestionChanged {
+            recomputeAndApplyAdaptiveTarget()
+        }
+        encoder.requestRecoveryKeyframe(now: now)
+    }
+
     func replayCachedKeyframeOrRequestNew() {
         encoder.replayCachedKeyframeOrRequestNew()
     }
 
-    func notifyPointerActivity() {
+    func notifyPointerActivity(globalPoint: CGPoint? = nil) {
         let now = ProcessInfo.processInfo.systemUptime
         stateLock.lock()
         guard !isStopped, !isClientPaused, currentStreamState == "streaming" else {
@@ -453,7 +541,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         lastEventCursorSampleUptime = now
         stateLock.unlock()
         cursorQueue.async { [weak self] in
-            self?.sampleAndEmitCursor()
+            self?.sampleAndEmitCursor(knownGlobalPoint: globalPoint)
         }
     }
 
@@ -467,7 +555,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
     func applyClientControl(_ control: ScreenClientControlMessage) {
         switch control.type {
         case "pli":
-            encoder.requestKeyframe()
+            encoder.requestKeyframe(throttledCooldown: 0.50)
         case "pause":
             stateLock.lock()
             isClientPaused = true
@@ -635,6 +723,22 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         }
 
         encoder.submitCapturedFrame(pixelBuffer: pixelBuffer, geometry: geometryResult.geometry)
+        checkCongestionRecoveryIfDue()
+    }
+
+    private func checkCongestionRecoveryIfDue() {
+        let now = ProcessInfo.processInfo.systemUptime
+        stateLock.lock()
+        guard (now - lastCongestionRecoveryCheckUptime) >= 1.0 else {
+            stateLock.unlock()
+            return
+        }
+        lastCongestionRecoveryCheckUptime = now
+        let recovered = congestionController.recordHealthyTick(now: now)
+        stateLock.unlock()
+        if recovered {
+            recomputeAndApplyAdaptiveTarget()
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
@@ -793,21 +897,20 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
             nextHeightPt = Float(unscaled.height)
         }
 
+        var windowIDToRefresh: CGWindowID?
         if case let .window(windowID, _) = currentCtx.kind {
+            nextOriginX = Float(cachedWindowOriginPt.x)
+            nextOriginY = Float(cachedWindowOriginPt.y)
+            if let cachedSize = cachedWindowSizePt, computed.unscaledSizePt == nil {
+                nextWidthPt = Float(cachedSize.width)
+                nextHeightPt = Float(cachedSize.height)
+            }
             let nowUptime = ProcessInfo.processInfo.systemUptime
             let sizeChanged = abs(nextWidthPt - g.sourceWidthPt) > 0.5 || abs(nextHeightPt - g.sourceHeightPt) > 0.5
-            if sizeChanged || (nowUptime - lastWindowBoundsQueryUptime) >= 0.25 {
+            if !windowBoundsQueryInFlight && (sizeChanged || (nowUptime - lastWindowBoundsQueryUptime) >= 0.25) {
                 lastWindowBoundsQueryUptime = nowUptime
-                if let bounds = Self.queryWindowBounds(windowID: windowID) {
-                    cachedWindowOriginPt = bounds.origin
-                    nextOriginX = Float(bounds.origin.x)
-                    nextOriginY = Float(bounds.origin.y)
-                    nextWidthPt = Float(bounds.width)
-                    nextHeightPt = Float(bounds.height)
-                }
-            } else {
-                nextOriginX = Float(cachedWindowOriginPt.x)
-                nextOriginY = Float(cachedWindowOriginPt.y)
+                windowBoundsQueryInFlight = true
+                windowIDToRefresh = windowID
             }
         }
 
@@ -825,7 +928,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
             adaptiveInputs.baseHeightPx = newBaseH
         }
 
-        let activeROI = appliedSourceROINorm
+        let activeROI = captureConfigTracker.applied.sourceROINorm
         let frameMatchesROI: Bool
         if activeROI != .full, case .display = currentCtx.kind {
             if let unscaled = computed.unscaledSizePt {
@@ -850,11 +953,60 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         resolvedTargetContext = currentCtx
         stateLock.unlock()
 
+        if let windowIDToRefresh {
+            scheduleAsyncWindowBoundsRefresh(windowID: windowIDToRefresh)
+        }
         if changed {
             callbacks.onGeometryUpdated(currentCtx)
             recomputeAndApplyAdaptiveTarget()
         }
         return (g, changed, bufferSizeChanged)
+    }
+
+    private func scheduleAsyncWindowBoundsRefresh(windowID: CGWindowID) {
+        windowQueryQueue.async { [weak self] in
+            let bounds = Self.queryWindowBounds(windowID: windowID)
+            guard let self else { return }
+            var updatedContext: ShareTargetContext?
+            self.stateLock.lock()
+            self.windowBoundsQueryInFlight = false
+            if !self.isStopped,
+               let bounds,
+               var ctx = self.resolvedTargetContext,
+               case .window(let activeWindowID, _) = ctx.kind,
+               activeWindowID == windowID {
+                self.cachedWindowOriginPt = bounds.origin
+                self.cachedWindowSizePt = bounds.size
+                let bx = Float(bounds.origin.x)
+                let by = Float(bounds.origin.y)
+                let bw = Float(bounds.width)
+                let bh = Float(bounds.height)
+                var g = ctx.geometry
+                let movedOrResized = abs(bx - g.sourceOriginXPt) > 0.5
+                    || abs(by - g.sourceOriginYPt) > 0.5
+                    || abs(bw - g.sourceWidthPt) > 0.5
+                    || abs(bh - g.sourceHeightPt) > 0.5
+                if movedOrResized {
+                    self.frameRevision &+= 1
+                    g.frameRevision = self.frameRevision
+                    g.sourceOriginXPt = bx
+                    g.sourceOriginYPt = by
+                    g.sourceWidthPt = bw
+                    g.sourceHeightPt = bh
+                    ctx.geometry = g
+                    self.resolvedTargetContext = ctx
+                    self.adaptiveInputs.baseWidthPx = max(320, Int((bw * g.backingScale).rounded()) & ~1)
+                    self.adaptiveInputs.baseHeightPx = max(240, Int((bh * g.backingScale).rounded()) & ~1)
+                    updatedContext = ctx
+                }
+            }
+            self.stateLock.unlock()
+
+            if let updatedContext {
+                self.callbacks.onGeometryUpdated(updatedContext)
+                self.recomputeAndApplyAdaptiveTarget()
+            }
+        }
     }
 
     @discardableResult
@@ -871,7 +1023,8 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
 
     private func recomputeAndApplyAdaptiveTarget() {
         stateLock.lock()
-        let nextTarget = AdaptiveStreamPolicy.computeTarget(for: adaptiveInputs)
+        let baseTarget = AdaptiveStreamPolicy.computeTarget(for: adaptiveInputs)
+        let nextTarget = congestionController.apply(to: baseTarget)
         let prevTarget = currentAdaptiveTarget
         currentAdaptiveTarget = nextTarget
         let nextROI = adaptiveInputs.sourceROINorm
@@ -879,18 +1032,16 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         let srcW = resolvedTargetContext?.geometry.sourceWidthPt ?? 1920
         let srcH = resolvedTargetContext?.geometry.sourceHeightPt ?? 1080
         let stream = scStream
-        let needsSCStreamUpdate = (nextTarget.widthPx != appliedCaptureWidthPx)
-            || (nextTarget.heightPx != appliedCaptureHeightPx)
-            || (nextTarget.fps != appliedCaptureFPS)
-            || (nextTarget.use444 != appliedCapture444)
-            || (nextROI != appliedSourceROINorm)
-        if needsSCStreamUpdate {
-            appliedCaptureWidthPx = nextTarget.widthPx
-            appliedCaptureHeightPx = nextTarget.heightPx
-            appliedCaptureFPS = nextTarget.fps
-            appliedCapture444 = nextTarget.use444
-            appliedSourceROINorm = nextROI
-        }
+        let desiredSnapshot = ScreenCaptureConfigTracker.Snapshot(
+            widthPx: nextTarget.widthPx,
+            heightPx: nextTarget.heightPx,
+            fps: nextTarget.fps,
+            use444: nextTarget.use444,
+            sourceROINorm: nextROI
+        )
+        let updateGeneration: UInt64? = stream != nil
+            ? captureConfigTracker.beginUpdate(to: desiredSnapshot)
+            : nil
         stateLock.unlock()
 
         // Always update VTCompressionSession live via VTSessionSetProperty (never torn down on bitrate-only steps!).
@@ -900,7 +1051,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         }
 
         // Only update SCStreamConfiguration when capture dimensions, ROI, FPS ceiling, or pixel format changed.
-        if needsSCStreamUpdate, let stream {
+        if let generation = updateGeneration, let stream {
             let newConfig = Self.makeStreamConfiguration(
                 for: nextTarget,
                 targetKind: targetKind,
@@ -909,8 +1060,18 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
                 roiNorm: nextROI
             )
             stream.updateConfiguration(newConfig) { [weak self] err in
-                if err == nil {
-                    self?.encoder.requestKeyframe()
+                guard let self else { return }
+                self.stateLock.lock()
+                let committed = self.captureConfigTracker.completeUpdate(
+                    generation: generation,
+                    snapshot: desiredSnapshot,
+                    succeeded: err == nil
+                )
+                self.stateLock.unlock()
+                if committed {
+                    // Mark the next newly captured frame as an IDR keyframe instead of
+                    // re-encoding the retained previous pixel buffer from the old ROI.
+                    self.encoder.markNextCapturedFrameAsKeyframe()
                 }
             }
         }
@@ -976,11 +1137,14 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
                 matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
             ) { [weak self] event in
                 guard let self else { return }
-                let userData = event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
-                if userData != InteractiveInputInjector.pairlingEventUserData {
-                    self.callbacks.onPhysicalMacMouseMove()
+                let cgEvent = event.cgEvent
+                let userData = cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0
+                if userData == InteractiveInputInjector.pairlingEventUserData {
+                    // Remote pointer moves already trigger `notifyPointerActivity(globalPoint:)` directly.
+                    return
                 }
-                self.notifyPointerActivity()
+                self.callbacks.onPhysicalMacMouseMove()
+                self.notifyPointerActivity(globalPoint: cgEvent?.location)
             }
             self.stateLock.lock()
             if self.isStopped {
@@ -1008,7 +1172,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         timer.resume()
     }
 
-    private func sampleAndEmitCursor() {
+    private func sampleAndEmitCursor(knownGlobalPoint: CGPoint? = nil) {
         stateLock.lock()
         if isStopped || isClientPaused || currentStreamState != "streaming" {
             stateLock.unlock()
@@ -1020,7 +1184,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
         }
         stateLock.unlock()
 
-        guard let globalPt = CGEvent(source: nil)?.location else { return }
+        guard let globalPt = knownGlobalPoint ?? CGEvent(source: nil)?.location else { return }
         let g = ctx.geometry
         let w = max(1.0, g.sourceWidthPt)
         let h = max(1.0, g.sourceHeightPt)
@@ -1086,7 +1250,7 @@ final class ScreenCaptureCoordinator: NSObject, SCStreamOutput, SCStreamDelegate
             let rh = max(64, min(CGFloat(sourceHeightPt) - ry, CGFloat(roiNorm.height * sourceHeightPt).rounded()))
             config.sourceRect = CGRect(x: rx, y: ry, width: rw, height: rh)
         }
-        config.queueDepth = 5
+        config.queueDepth = 3
         config.showsCursor = false
         config.capturesAudio = false
         config.scalesToFit = true

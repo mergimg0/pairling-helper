@@ -471,7 +471,7 @@ try:
         sanitize_terminal_text_input as _sanitize_terminal_text_input,
     )
 except Exception:
-    TERMINAL_TEXT_MAX_CHARS = 8000
+    TERMINAL_TEXT_MAX_CHARS = 32000
     TERMINAL_TEXT_SUBMIT_MAX_CHARS = 2000
 
     def _sanitize_terminal_text_input(text: str, *, allow_newline: bool, max_chars: int) -> tuple[str | None, dict | None]:
@@ -2679,16 +2679,65 @@ def _reviewed_provider_launch_command(
         model_override = str(
             os.environ.get("PAIRLING_ANTIGRAVITY_SPAWN_MODEL") or ""
         ).strip()
-        model_arg = (
-            f" --model {shlex.quote(model_override[:256])}"
+        selected_slug = str(resolved_model or "").strip()
+        effective_model = (
+            model_override[:256]
             if model_override
+            else (
+                selected_slug
+                if (
+                    selected_slug
+                    and not selected_slug.startswith("-")
+                    and re.fullmatch(r"[A-Za-z0-9._:/+-]{1,256}", selected_slug)
+                )
+                else ""
+            )
+        )
+        model_arg = (
+            f" --model {shlex.quote(effective_model)}"
+            if effective_model
             else ""
         )
-        launch = f"agy{model_arg}"
+        settings_arg = _antigravity_trusted_settings_arg(project)
+        launch = f"agy{model_arg}{settings_arg}"
         if backend == "terminal_app":
             return f"cd {shlex.quote(project)} && exec {launch}", True
         return f"exec {launch}", False
     raise ValueError("provider launch profile is not implemented")
+
+
+def _antigravity_trusted_settings_arg(project: str) -> str:
+    trusted: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        cleaned = str(candidate or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            trusted.append(cleaned)
+
+    _add(project)
+    try:
+        _add(os.path.realpath(project))
+    except OSError:
+        pass
+    if _antigravity_data_directory is not None:
+        try:
+            settings_path = _antigravity_data_directory(home=HOME) / "settings.json"
+            if settings_path.is_file():
+                payload = json.loads(settings_path.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and isinstance(
+                    payload.get("trustedWorkspaces"), list
+                ):
+                    for item in payload["trustedWorkspaces"][:64]:
+                        if isinstance(item, str):
+                            _add(item)
+        except (OSError, ValueError, TypeError):
+            pass
+    if not trusted:
+        return ""
+    inline_json = json.dumps({"trustedWorkspaces": trusted}, separators=(",", ":"))
+    return f" --settings {shlex.quote(inline_json)}"
 
 
 def _recover_managed_provider_fork(reservation: dict):
@@ -4154,6 +4203,17 @@ def _antigravity_terminal_binding(
     `/usr/bin/script`, so Terminal.app exposes only the outer `script` tab TTY.
     """
     if broker_owned:
+        if provider_tty:
+            return provider_tty, 0, 0.0
+        for row in fallback_rows:
+            if not isinstance(row, dict):
+                continue
+            meta = _registry_metadata_from_row(row)
+            stored = _normalize_terminal_tty(
+                str(meta.get("provider_tty") or row.get("terminal_tty") or "")
+            )
+            if stored:
+                return stored, 0, 0.0
         return provider_tty, 0, 0.0
     if process_snapshot is not None:
         owner = _snapshot_terminal_script_owner(process_snapshot, pid)
@@ -4220,6 +4280,40 @@ def _antigravity_owner_metadata_matches(
     )
 
 
+def _antigravity_recover_prior_process_tty(
+    pid: int,
+    started_at: float,
+    prior_row: dict | None,
+) -> str:
+    """Recover slave PTY path for broker-owned `agy` rows when `ps` reports `??`."""
+    if not isinstance(prior_row, dict) or int(prior_row.get("pid") or 0) != pid:
+        return ""
+    meta = _registry_metadata_from_row(prior_row)
+    try:
+        stored_started = float(meta.get("process_started_at") or 0)
+    except (TypeError, ValueError):
+        stored_started = 0.0
+    native_id = str(prior_row.get("native_id") or "")
+    broker_session = (
+        _registry_owned_broker_session("antigravity", native_id, prior_row)
+        if native_id
+        else None
+    )
+    birth_ok = (
+        (stored_started > 0 and started_at > 0 and abs(stored_started - started_at) <= 2)
+        or _registry_process_birth_matches(prior_row, pid)
+        or broker_session is not None
+    )
+    if not birth_ok:
+        return ""
+    recovered = _normalize_terminal_tty(
+        str(meta.get("provider_tty") or prior_row.get("terminal_tty") or "")
+    )
+    if not recovered and broker_session is not None:
+        recovered = _normalize_terminal_tty(str(_broker_slave_tty(broker_session) or ""))
+    return recovered
+
+
 def _antigravity_live_terminal_rows(*, force_refresh: bool = False) -> list[dict]:
     """Exact live interactive `agy` terminal rows for process identity proof."""
     if _antigravity_open_conversations is None:
@@ -4250,6 +4344,11 @@ def _antigravity_live_terminal_rows(*, force_refresh: bool = False) -> list[dict
     )
     if held is None:
         return []
+    prior_by_pid = {
+        int(old_row.get("pid") or 0): old_row
+        for old_row in _agent_registry_live("antigravity", limit=1000)
+        if int(old_row.get("pid") or 0) > 0
+    }
     rows: list[dict] = []
     for process in processes:
         argv = list(process.get("argv") or [])
@@ -4257,18 +4356,35 @@ def _antigravity_live_terminal_rows(*, force_refresh: bool = False) -> list[dict
             continue
         pid = int(process["pid"])
         started_at = _process_start_epoch(pid) or float(process.get("started_at") or 0)
+        prior_row = prior_by_pid.get(pid)
+        prior_meta = _registry_metadata_from_row(prior_row) if prior_row else {}
         tty = _normalize_terminal_tty(str(process.get("tty") or ""))
-        terminal_tty, owner_pid, owner_started_at = _antigravity_terminal_binding(
-            pid, tty, process_snapshot
+        if not tty:
+            tty = _antigravity_recover_prior_process_tty(pid, started_at, prior_row)
+        prior_broker_id = str(
+            (prior_row or {}).get("broker_id") or prior_meta.get("broker_id") or ""
         )
-        project = str(process.get("project") or "")
+        terminal_tty, owner_pid, owner_started_at = _antigravity_terminal_binding(
+            pid,
+            tty,
+            process_snapshot,
+            prior_row,
+            broker_owned=bool(prior_broker_id),
+        )
+        project = str(process.get("project") or "") or str((prior_row or {}).get("project") or "")
         native_id = held.get(pid)
         if not native_id and _antigravity_resumed_conversation_from_argv is not None:
             native_id = _antigravity_resumed_conversation_from_argv(argv)
         if not native_id:
             if not tty:
                 continue
-            native_id = _antigravity_terminal_native_id(tty, project, started_at)
+            prior_native = str((prior_row or {}).get("native_id") or "")
+            if prior_native.startswith("terminal-") and _antigravity_recover_prior_process_tty(
+                pid, started_at, prior_row
+            ):
+                native_id = prior_native
+            else:
+                native_id = _antigravity_terminal_native_id(tty, project, started_at)
         elif not project and _antigravity_conversation_facts is not None:
             project = str(
                 (_antigravity_conversation_facts(native_id, home=HOME) or {}).get("project") or ""
@@ -4312,13 +4428,18 @@ def _antigravity_reconcile_sessions() -> None:
     if held is None:
         return
     prior_live = _agent_registry_live("antigravity", limit=1000)
+    prior_by_pid: dict[int, dict] = {}
     standin_by_pid: dict[int, dict] = {}
     standin_by_tty: dict[str, dict] = {}
     for old_row in prior_live:
         old_native = str(old_row.get("native_id") or "")
+        old_pid = int(old_row.get("pid") or 0)
+        if old_pid > 0 and (
+            old_pid not in prior_by_pid or not old_native.startswith("terminal-")
+        ):
+            prior_by_pid[old_pid] = old_row
         if not old_native.startswith("terminal-"):
             continue
-        old_pid = int(old_row.get("pid") or 0)
         old_tty = _normalize_terminal_tty(str(old_row.get("terminal_tty") or ""))
         old_provider_tty = _normalize_terminal_tty(
             str(_registry_metadata_from_row(old_row).get("provider_tty") or "")
@@ -4336,6 +4457,7 @@ def _antigravity_reconcile_sessions() -> None:
         else None
     )
     live_ids: set[str] = set()
+    active_pids: set[int] = set()
     scanned_rows: list[dict] = []
     for process in processes:
         argv = list(process.get("argv") or [])
@@ -4343,8 +4465,11 @@ def _antigravity_reconcile_sessions() -> None:
             continue
         pid = int(process["pid"])
         started_at = _process_start_epoch(pid) or float(process.get("started_at") or 0)
+        prior_for_pid = standin_by_pid.get(pid) or prior_by_pid.get(pid)
         tty = _normalize_terminal_tty(str(process.get("tty") or ""))
-        project = str(process.get("project") or "")
+        if not tty:
+            tty = _antigravity_recover_prior_process_tty(pid, started_at, prior_for_pid)
+        project = str(process.get("project") or "") or str((prior_for_pid or {}).get("project") or "")
         native_id = held.get(pid)
         if not native_id and _antigravity_resumed_conversation_from_argv is not None:
             native_id = _antigravity_resumed_conversation_from_argv(argv)
@@ -4359,14 +4484,26 @@ def _antigravity_reconcile_sessions() -> None:
                 recheck.start()
             if not tty:
                 continue
-            native_id = _antigravity_terminal_native_id(tty, project, started_at)
+            prior_standin_for_pid = standin_by_pid.get(pid)
+            if prior_standin_for_pid is not None and _antigravity_recover_prior_process_tty(
+                pid, started_at, prior_standin_for_pid
+            ):
+                native_id = str(prior_standin_for_pid.get("native_id") or "")
+            if not native_id:
+                native_id = _antigravity_terminal_native_id(tty, project, started_at)
             live_ids.add(native_id)
+            active_pids.add(pid)
             default_scope = f"antigravity-proc:{pid}:{int(started_at or 0)}"
             existing = _agent_registry_get("antigravity", native_id)
             existing_meta = _registry_metadata_from_row(existing) if existing else {}
+            prior_for_pid_meta = (
+                _registry_metadata_from_row(prior_for_pid) if prior_for_pid else {}
+            )
             standin_broker_id = str(
                 (existing or {}).get("broker_id")
                 or existing_meta.get("broker_id")
+                or (prior_for_pid or {}).get("broker_id")
+                or prior_for_pid_meta.get("broker_id")
                 or ""
             )
             terminal_tty, owner_pid, owner_started_at = _antigravity_terminal_binding(
@@ -4374,6 +4511,7 @@ def _antigravity_reconcile_sessions() -> None:
                 tty,
                 process_snapshot,
                 existing,
+                prior_for_pid,
                 broker_owned=bool(standin_broker_id),
             )
             scanned_rows.append({
@@ -4411,14 +4549,17 @@ def _antigravity_reconcile_sessions() -> None:
                 and existing_meta.get("terminal_only") is True
             ):
                 continue
+            standin_source_meta = {**prior_for_pid_meta, **existing_meta}
             preserved_standin_meta = {
-                k: existing_meta[k]
+                k: standin_source_meta[k]
                 for k in (
                     "broker_id",
                     "broker_native_id",
                     "broker_socket",
                     "broker_owner_pid",
                     "launch_native_id",
+                    "first_prompt",
+                    "transcript_state",
                     "terminal_log",
                     "capture_backend",
                     "terminal_source",
@@ -4434,7 +4575,7 @@ def _antigravity_reconcile_sessions() -> None:
                     "terminal_owner_pid",
                     "terminal_owner_process_started_at",
                 )
-                if k in existing_meta and existing_meta[k] is not None
+                if k in standin_source_meta and standin_source_meta[k] is not None
             }
             standin_metadata = {
                 **preserved_standin_meta,
@@ -4469,6 +4610,7 @@ def _antigravity_reconcile_sessions() -> None:
             continue
 
         live_ids.add(native_id)
+        active_pids.add(pid)
         facts = (
             _antigravity_conversation_facts(native_id, home=HOME)
             if _antigravity_conversation_facts is not None
@@ -4547,6 +4689,8 @@ def _antigravity_reconcile_sessions() -> None:
                 "broker_socket",
                 "broker_owner_pid",
                 "launch_native_id",
+                "first_prompt",
+                "transcript_state",
                 "terminal_log",
                 "capture_backend",
                 "terminal_source",
@@ -4571,6 +4715,9 @@ def _antigravity_reconcile_sessions() -> None:
             "discovered_by": "process_scan",
             "send_scope_id": send_scope_id,
         }
+        prior_standin_native = str((prior_standin or {}).get("native_id") or "")
+        if prior_standin_native.startswith("terminal-"):
+            merged_metadata["standin_native_id"] = prior_standin_native
         if tty:
             merged_metadata["provider_tty"] = tty
         if terminal_tty != tty and owner_pid > 0 and owner_started_at > 0:
@@ -4620,7 +4767,45 @@ def _antigravity_reconcile_sessions() -> None:
     for row in prior_live:
         native_id = str(row.get("native_id") or "")
         if native_id and native_id not in live_ids:
+            row_pid = int(row.get("pid") or 0)
+            if (
+                row_pid > 0
+                and row_pid not in active_pids
+                and _process_alive(row_pid)
+                and _antigravity_broker_row_is_preserved(native_id, row, row_pid)
+            ):
+                continue
             _agent_registry_mark_closed("antigravity", native_id)
+
+
+def _antigravity_broker_row_is_preserved(
+    native_id: str,
+    row: dict,
+    row_pid: int,
+) -> bool:
+    """Keep a live broker-owned Antigravity row open across scan misses and transient broker errors."""
+    if _registry_owned_broker_session("antigravity", native_id, row) is not None:
+        return True
+    if PTY_BROKER is None or row_pid <= 0:
+        return False
+    meta = _registry_metadata_from_row(row)
+    broker_id = str(row.get("broker_id") or meta.get("broker_id") or "").strip()
+    if not broker_id:
+        return False
+    try:
+        PTY_BROKER.get(broker_id)
+    except Exception:
+        try:
+            stored_started = float(meta.get("process_started_at") or 0)
+        except (TypeError, ValueError):
+            stored_started = 0.0
+        current_started = float(_process_start_epoch(row_pid) or 0)
+        return (
+            stored_started > 0
+            and current_started > 0
+            and abs(current_started - stored_started) <= 2.0
+        )
+    return False
 
 
 def _refresh_device_catalog_ambient_truth(
@@ -6342,6 +6527,8 @@ def _broker_session_owns_identity(session, provider: str, native_id: str) -> boo
             row.get("native_id"),
             metadata.get("broker_native_id"),
             metadata.get("pending_native_id"),
+            metadata.get("standin_native_id"),
+            metadata.get("launch_native_id"),
         )
         if str(value or "")
     }
@@ -9951,7 +10138,7 @@ def _write_first_prompt_delivery(record: dict) -> None:
     global _FIRST_PROMPT_STATE_SEQ
     provider = str(record.get("provider") or "")
     native_id = str(record.get("native_id") or "")
-    if provider not in {"claude", "codex", "omp"} or not native_id:
+    if provider not in {"claude", "codex", "omp", "antigravity"} or not native_id:
         raise ValueError("invalid first-prompt delivery identity")
     path = _first_prompt_delivery_path(provider, native_id)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -9976,8 +10163,13 @@ def _publish_first_prompt_delivery_receipt(record: dict) -> None:
         return
     provider = str(record.get("provider") or "")
     native_id = str(record.get("native_id") or "")
-    if provider not in {"claude", "codex", "omp"} or not native_id:
+    if provider not in {"claude", "codex", "omp", "antigravity"} or not native_id:
         return
+    receipt_native_id = (
+        _agent_registry_resolve_native_alias(provider, native_id)
+        if provider == "antigravity"
+        else native_id
+    ) or native_id
     receipt_state = {
         "delivered": "applied",
         "failed": "failed",
@@ -10002,7 +10194,7 @@ def _publish_first_prompt_delivery_receipt(record: dict) -> None:
         receipt["phases"]["pty_write_state"] = "unknown"
     _append_session_live_control_receipt(
         device_id=str(record.get("device_id") or "") or None,
-        session_id=_qualified_session_id(provider, native_id),
+        session_id=_qualified_session_id(provider, receipt_native_id),
         client_action_id=str(record.get("client_action_id") or "") or None,
         action_kind="first_prompt_delivery",
         audit_action={"type": "first_prompt_delivery", "state": state},
@@ -10301,6 +10493,20 @@ def _first_prompt_line_has_exact_user_text(
             return False
         message = row.get("message") if isinstance(row.get("message"), dict) else {}
         rows = [row] if row.get("type") == "message" and message.get("role") == "user" else []
+    elif provider == "antigravity":
+        try:
+            row = json.loads(raw_line)
+        except (ValueError, json.JSONDecodeError):
+            return False
+        if not isinstance(row, dict) or str(row.get("type") or "") != "USER_INPUT":
+            return False
+        raw_content = row.get("content")
+        extracted = (
+            _extract_antigravity_user_text(raw_content)
+            if _extract_antigravity_user_text is not None
+            else str(raw_content or "").strip()
+        )
+        return extracted.strip() == expected
     else:
         return False
     for row in rows:
@@ -10347,11 +10553,16 @@ def _first_prompt_provider_confirmed(record: dict) -> bool:
     provider = str(record.get("provider") or "")
     native_id = str(record.get("native_id") or "")
     expected_text = str(record.get("text") or "")
-    if provider not in {"claude", "codex", "omp"} or not native_id or not expected_text:
+    if provider not in {"claude", "codex", "omp", "antigravity"} or not native_id or not expected_text:
         return False
     if provider == "omp" and native_id.startswith("pending-"):
         try:
             _capture_sessions_provider_inventory("omp")
+        except (OSError, RuntimeError):
+            return False
+    if provider == "antigravity" and native_id.startswith(_PLACEHOLDER_NATIVE_ID_PREFIXES):
+        try:
+            _antigravity_reconcile_sessions()
         except (OSError, RuntimeError):
             return False
     try:
@@ -10362,11 +10573,20 @@ def _first_prompt_provider_confirmed(record: dict) -> bool:
     expected_identity = str(record.get("transcript_session_id") or "")
     if expected_identity and current_identity != expected_identity:
         exact_pending_promotion = (
-            provider in {"codex", "omp"}
-            and expected_identity.startswith("pending-")
-            and _agent_registry_resolve_native_alias(
-                provider, expected_identity
-            ) == current_identity
+            (
+                provider in {"codex", "omp"}
+                and expected_identity.startswith("pending-")
+                and _agent_registry_resolve_native_alias(
+                    provider, expected_identity
+                ) == current_identity
+            )
+            or (
+                provider == "antigravity"
+                and expected_identity.startswith(_PLACEHOLDER_NATIVE_ID_PREFIXES)
+                and _agent_registry_resolve_native_alias(
+                    "antigravity", expected_identity
+                ) == current_identity
+            )
         )
         if not exact_pending_promotion:
             return False
@@ -10411,6 +10631,38 @@ def _first_prompt_surface_is_ready(provider: str, snapshot: dict | None) -> bool
             above.endswith("─") and (prompt == "╰─" or prompt.startswith("╰─ "))
             for above, prompt in zip(texts, texts[1:])
         )
+    if provider == "antigravity":
+        stripped_rows = [str(row or "").replace("\xa0", " ").strip() for row in rows]
+        trust_markers = (
+            "Do you trust the contents of this project?",
+            "Yes, I trust this folder",
+            "↑/↓ Navigate",
+        )
+        last_blocker_idx = max(
+            (
+                idx
+                for idx, row in enumerate(stripped_rows)
+                if any(marker in row for marker in trust_markers)
+            ),
+            default=-1,
+        )
+        active_rows = (
+            stripped_rows[last_blocker_idx + 1:]
+            if last_blocker_idx >= 0
+            else stripped_rows
+        )
+        has_shortcuts_footer = any("? for shortcuts" in row for row in active_rows)
+        has_prompt_line = any(
+            row == ">" or row.startswith("> ")
+            for row in active_rows
+        )
+        rule_count = sum(1 for row in active_rows if row.startswith("───"))
+        if last_blocker_idx >= 0:
+            # Earlier trust/menu text in Terminal.app scrollback is only dismissed
+            # once a full composer (two rule lines, prompt line, and shortcuts footer)
+            # has rendered below it.
+            return has_prompt_line and has_shortcuts_footer and rule_count >= 2
+        return has_prompt_line and (has_shortcuts_footer or rule_count >= 2)
     if provider == "codex":
         ready = re.compile(r"(?:^|·)\s*Ready\s*(?:·|$)", re.IGNORECASE)
         if not any(
@@ -10530,7 +10782,7 @@ def _send_terminal_app_text_exact(tty: str, text: str) -> dict:
     sanitized, sanitize_error = _sanitize_terminal_text_input(
         text,
         allow_newline=True,
-        max_chars=4000,
+        max_chars=TERMINAL_TEXT_MAX_CHARS,
     )
     if sanitize_error is not None or sanitized is None:
         error = sanitize_error or {
@@ -10762,9 +11014,19 @@ def _deliver_first_prompt_now(handler, *, provider: str, native_id: str, text: s
     """Deliver to the exact broker session or Terminal tty created by spawn."""
     raw_session = _qualified_session_id(provider, native_id)
     control_native_id = _agent_registry_resolve_native_alias(provider, native_id)
-    reg = _agent_registry_get(provider, native_id) or _agent_registry_get(
-        provider, control_native_id
+    raw_reg = _agent_registry_get(provider, native_id)
+    promoted_reg = (
+        _agent_registry_get(provider, control_native_id)
+        if control_native_id and control_native_id != native_id
+        else None
     )
+    if (
+        promoted_reg is not None
+        and (raw_reg is None or raw_reg.get("closed_at") is not None)
+    ):
+        reg = promoted_reg
+    else:
+        reg = raw_reg or promoted_reg
     if reg is not None and reg.get("closed_at") is not None:
         return {
             "ok": False,
@@ -10794,9 +11056,9 @@ def _deliver_first_prompt_now(handler, *, provider: str, native_id: str, text: s
                 state="running",
                 reopen=True,
             )
-            if provider == "codex":
+            if provider in {"codex", "antigravity"}:
                 _write_agent_turn_state(
-                    "codex", control_native_id, "thinking",
+                    provider, control_native_id, "thinking",
                     started_at=_time.time(), event="first_prompt",
                 )
         return result
@@ -10853,9 +11115,9 @@ def _deliver_first_prompt_now(handler, *, provider: str, native_id: str, text: s
             state="running",
             reopen=True,
         )
-        if provider == "codex":
+        if provider in {"codex", "antigravity"}:
             _write_agent_turn_state(
-                "codex", control_native_id, "thinking",
+                provider, control_native_id, "thinking",
                 started_at=_time.time(), event="first_prompt",
             )
     return result
@@ -10870,7 +11132,7 @@ def _schedule_first_prompt_delivery(
     device_id: str | None = None,
 ) -> bool:
     """Durably wait for one exact provider composer, then submit once."""
-    if not text or provider not in {"claude", "codex", "omp"}:
+    if not text or provider not in {"claude", "codex", "omp", "antigravity"}:
         return False
     delivery_key = f"{provider}:{native_id}"
     text_hash = hashlib.sha256(text.encode()).hexdigest()
@@ -11032,7 +11294,9 @@ def _schedule_first_prompt_delivery(
                     last_reason = "provider transcript confirmation timed out"
                     now = _time.time()
                     reg = _agent_registry_get(provider, native_id)
-                    if reg is None and native_id.startswith("pending-"):
+                    if (
+                        reg is None or reg.get("closed_at") is not None
+                    ) and native_id.startswith(_PLACEHOLDER_NATIVE_ID_PREFIXES):
                         control_native_id = _agent_registry_resolve_native_alias(
                             provider, native_id
                         )
@@ -11106,7 +11370,9 @@ def _schedule_first_prompt_delivery(
                     last_reason = f"waiting for {pending.get('kind') or pending.get('state') or 'provider input'}"
 
                 reg = _agent_registry_get(provider, native_id)
-                if reg is None and native_id.startswith("pending-"):
+                if (
+                    reg is None or reg.get("closed_at") is not None
+                ) and native_id.startswith(_PLACEHOLDER_NATIVE_ID_PREFIXES):
                     control_native_id = _agent_registry_resolve_native_alias(provider, native_id)
                     if control_native_id != native_id:
                         reg = _agent_registry_get(provider, control_native_id)
@@ -12166,7 +12432,7 @@ def _agent_registry_row_for_broker_id(provider: str, broker_id: str) -> dict | N
     """
     provider = str(provider or "").strip().lower()
     broker_id = str(broker_id or "").strip()
-    if provider not in {"claude", "codex", "omp"} or broker_id != _qualified_session_id(
+    if provider not in {"claude", "codex", "omp", "antigravity"} or broker_id != _qualified_session_id(
         provider, _parse_agent_session_ref(broker_id)[1]
     ):
         return None
@@ -12202,7 +12468,7 @@ def _normalized_send_scope_id(provider: str, value: object) -> str:
     scope_id = str(value or "").strip()
     scope_provider, scope_native_id = _parse_agent_session_ref(scope_id)
     if (
-        provider not in {"claude", "codex", "omp"}
+        provider not in {"claude", "codex", "omp", "antigravity"}
         or scope_provider != provider
         or not scope_native_id
         or not _safe_agent_native_id(scope_native_id)
@@ -12680,7 +12946,16 @@ def _agent_registry_resolve_native_alias(provider: str, native_id: str) -> str:
     row = _agent_registry_row_for_broker_id(
         provider, _qualified_session_id(provider, native_id)
     )
-    return str(row.get("native_id") or native_id) if row else native_id
+    if row:
+        return str(row.get("native_id") or native_id)
+    if provider == "antigravity" and native_id.startswith("terminal-"):
+        for candidate in _agent_registry_live("antigravity", limit=200):
+            meta = _registry_metadata_from_row(candidate)
+            if str(meta.get("standin_native_id") or "") == native_id:
+                resolved = str(candidate.get("native_id") or "")
+                if resolved:
+                    return resolved
+    return native_id
 
 
 def _agent_registry_link_claude_launch_registration(
@@ -17457,7 +17732,12 @@ def _claude_live_terminal_rows_locked(
     cached_ts = float(_claude_terminal_scan_cache.get("ts") or 0)
     if not force_refresh and now - cached_ts < 2:
         return copy.deepcopy(_claude_terminal_scan_cache.get("rows") or [])
-    ps_ok, process_rows = _scan_provider_process_rows("claude")
+    scan_result = _scan_provider_process_rows("claude", include_snapshot=True)
+    if isinstance(scan_result, tuple) and len(scan_result) == 3:
+        ps_ok, process_rows, process_snapshot = scan_result
+    else:
+        ps_ok, process_rows = scan_result
+        process_snapshot = None
     if not ps_ok:
         _claude_terminal_scan_cache["ts"] = now
         _claude_terminal_scan_cache["rows"] = []
@@ -17474,9 +17754,35 @@ def _claude_live_terminal_rows_locked(
         tty = str(process.get("tty") or "")
         current = by_tty.get(tty)
         if current is None or pid < int(current.get("pid") or 0):
+            owner = (
+                _snapshot_terminal_script_owner(process_snapshot, pid)
+                if process_snapshot is not None
+                else None
+            )
+            owner_tty = str((owner or {}).get("tty") or "")
+            owner_pid = int((owner or {}).get("pid") or 0)
+            try:
+                owner_started_at = float((owner or {}).get("started_at") or 0)
+            except (TypeError, ValueError):
+                owner_started_at = 0.0
+            if (
+                re.fullmatch(r"/dev/ttys[0-9]{3,}", owner_tty) is not None
+                and owner_tty != tty
+                and owner_pid > 0
+                and owner_started_at > 0
+            ):
+                terminal_tty = owner_tty
+            else:
+                terminal_tty = tty
+                owner_pid = 0
+                owner_started_at = 0.0
             by_tty[tty] = {
                 "pid": pid,
                 "tty": tty,
+                "provider_tty": tty,
+                "terminal_tty": terminal_tty,
+                "terminal_owner_pid": owner_pid,
+                "terminal_owner_process_started_at": owner_started_at,
                 "project": process.get("project"),
                 "started_at": process.get("started_at"),
                 "command": process.get("command"),
@@ -18716,9 +19022,15 @@ def _codex_register_terminal_only_rows(
 
 def _registry_row_has_live_terminal(row: dict, command_name: str) -> bool:
     tty = str(row.get("terminal_tty") or "")
-    if not re.match(r"^/dev/ttys[0-9]{3,}$", tty):
+    metadata = _registry_metadata_from_row(row)
+    provider_tty = str(metadata.get("provider_tty") or "")
+    checked: list[str] = []
+    for candidate in (provider_tty, tty):
+        if candidate and candidate not in checked and re.match(r"^/dev/ttys[0-9]{3,}$", candidate):
+            checked.append(candidate)
+    if not checked:
         return False
-    return bool(_pid_for_tty_command(tty, command_name))
+    return any(_pid_for_tty_command(candidate, command_name) for candidate in checked)
 
 
 def _pairling_spawned_codex_registry_identity_matches(
@@ -19099,6 +19411,13 @@ def _claude_registry_process_identity_matches(
         actual_started_at = float(candidate.get("started_at") or 0)
     except (TypeError, ValueError):
         return False
+    expected_provider_tty = str(metadata.get("provider_tty") or terminal_tty)
+    candidate_provider_tty = str(
+        candidate.get("provider_tty") or candidate.get("tty") or ""
+    )
+    candidate_terminal_tty = str(
+        candidate.get("terminal_tty") or candidate_provider_tty
+    )
     if (
         pid <= 0
         or int(candidate.get("pid") or 0) != pid
@@ -19107,9 +19426,30 @@ def _claude_registry_process_identity_matches(
         or abs(actual_started_at - expected_started_at) > 2
         or not project
         or re.fullmatch(r"/dev/ttys[0-9]{3,}", terminal_tty) is None
-        or str(candidate.get("tty") or "") != terminal_tty
+        or candidate_provider_tty != expected_provider_tty
+        or candidate_terminal_tty != terminal_tty
     ):
         return False
+    if terminal_tty != expected_provider_tty:
+        try:
+            stored_owner_pid = int(metadata.get("terminal_owner_pid") or 0)
+            stored_owner_started_at = float(
+                metadata.get("terminal_owner_process_started_at") or 0
+            )
+            candidate_owner_pid = int(candidate.get("terminal_owner_pid") or 0)
+            candidate_owner_started_at = float(
+                candidate.get("terminal_owner_process_started_at") or 0
+            )
+        except (TypeError, ValueError):
+            return False
+        if (
+            stored_owner_pid <= 0
+            or stored_owner_started_at <= 0
+            or candidate_owner_pid != stored_owner_pid
+            or candidate_owner_started_at <= 0
+            or abs(candidate_owner_started_at - stored_owner_started_at) > 2
+        ):
+            return False
     candidate_project = str(candidate.get("project") or "")
     try:
         return os.path.realpath(candidate_project) == os.path.realpath(project)
@@ -19253,6 +19593,7 @@ def _verified_session_signal_target(
     elif provider == "claude":
         row = _CLAUDE_SESSIONS.session_record(native_id)
     elif provider in {"omp", "antigravity"}:
+        native_id = _agent_registry_resolve_native_alias(provider, native_id)
         row = _agent_registry_get(provider, native_id)
     else:
         return None, 0, "unsupported_provider"
@@ -19344,7 +19685,15 @@ def _claude_register_identified_terminal(
     conversation it left is closed and the new one opens.
     """
     pid = int(terminal.get("pid") or 0)
-    tty = str(terminal.get("tty") or "")
+    tty = str(terminal.get("provider_tty") or terminal.get("tty") or "")
+    terminal_tty = str(terminal.get("terminal_tty") or tty)
+    owner_pid = int(terminal.get("terminal_owner_pid") or 0)
+    try:
+        owner_started_at = float(
+            terminal.get("terminal_owner_process_started_at") or 0
+        )
+    except (TypeError, ValueError):
+        owner_started_at = 0.0
     process_started_at = float(terminal.get("started_at") or 0)
     same_process = [
         row for row in _agent_registry_live("claude", limit=1000)
@@ -19363,7 +19712,7 @@ def _claude_register_identified_terminal(
                 "claude",
                 native_id,
                 pid=pid,
-                terminal_tty=tty if missing else None,
+                terminal_tty=terminal_tty if missing else None,
                 state="running",
                 publish_event=missing,
             )
@@ -19395,21 +19744,28 @@ def _claude_register_identified_terminal(
             return
         native_id = claude_uuid
         kept = ended if ended is not None and ended.get("native_id") == native_id else None
+        identified_metadata = {
+            **(_registry_metadata_from_row(kept) if kept else {}),
+            "discovered_by": "terminal_scan",
+            "command": str(terminal.get("command") or "")[:500],
+            "process_started_at": process_started_at,
+            "provider_tty": tty,
+        }
+        if terminal_tty != tty and owner_pid > 0 and owner_started_at > 0:
+            identified_metadata["terminal_owner_pid"] = owner_pid
+            identified_metadata["terminal_owner_process_started_at"] = owner_started_at
+        else:
+            identified_metadata.pop("terminal_owner_pid", None)
+            identified_metadata.pop("terminal_owner_process_started_at", None)
         _agent_registry_upsert(
             "claude",
             native_id,
             str(terminal.get("project") or ""),
             pid=pid,
-            terminal_tty=tty,
+            terminal_tty=terminal_tty,
             state="running",
             claude_uuid=claude_uuid,
-            metadata={
-                **(_registry_metadata_from_row(kept) if kept else {}),
-                "discovered_by": "terminal_scan",
-                "command": str(terminal.get("command") or "")[:500],
-                "process_started_at": process_started_at,
-                "provider_tty": tty,
-            },
+            metadata=identified_metadata,
             working_on=str((kept or {}).get("working_on") or ""),
         )
     for other in same_process:
@@ -19432,7 +19788,15 @@ def _claude_register_terminal_only_rows(
     )
     _claude_reconcile_terminated_registry_rows(terminals)
     for terminal in terminals:
-        tty = str(terminal.get("tty") or "")
+        tty = str(terminal.get("provider_tty") or terminal.get("tty") or "")
+        terminal_tty = str(terminal.get("terminal_tty") or tty)
+        owner_pid = int(terminal.get("terminal_owner_pid") or 0)
+        try:
+            owner_started_at = float(
+                terminal.get("terminal_owner_process_started_at") or 0
+            )
+        except (TypeError, ValueError):
+            owner_started_at = 0.0
         project = str(terminal.get("project") or "")
         pid = int(terminal.get("pid") or 0)
         try:
@@ -19444,13 +19808,16 @@ def _claude_register_terminal_only_rows(
             or pid <= 0
             or process_started_at <= 0
             or re.fullmatch(r"/dev/ttys[0-9]{3,}", tty) is None
+            or re.fullmatch(r"/dev/ttys[0-9]{3,}", terminal_tty) is None
         ):
             continue
         claude_uuid = str(terminal.get("claude_uuid") or "")
         if claude_uuid:
             _claude_register_identified_terminal(terminal, claude_uuid, seen)
             continue
-        existing = _agent_registry_get_by_tty("claude", tty)
+        existing = _agent_registry_get_by_tty("claude", terminal_tty)
+        if existing is None and terminal_tty != tty:
+            existing = _agent_registry_get_by_tty("claude", tty)
         if existing and _claude_registry_process_identity_matches(
             existing,
             terminal,
@@ -19466,7 +19833,7 @@ def _claude_register_terminal_only_rows(
                 "claude",
                 native_id,
                 pid=pid,
-                terminal_tty=tty,
+                terminal_tty=terminal_tty,
                 state="running",
             )
             continue
@@ -19481,20 +19848,24 @@ def _claude_register_terminal_only_rows(
         native_id = _claude_terminal_native_id(terminal)
         if native_id in seen:
             continue
+        discovery_metadata: dict = {
+            "discovered_by": "terminal_scan",
+            "terminal_only": True,
+            "command": str(terminal.get("command") or "")[:500],
+            "process_started_at": process_started_at,
+            "provider_tty": tty,
+        }
+        if terminal_tty != tty and owner_pid > 0 and owner_started_at > 0:
+            discovery_metadata["terminal_owner_pid"] = owner_pid
+            discovery_metadata["terminal_owner_process_started_at"] = owner_started_at
         _agent_registry_upsert(
             "claude",
             native_id,
             project,
             pid=pid,
-            terminal_tty=tty,
+            terminal_tty=terminal_tty,
             state="running",
-            metadata={
-                "discovered_by": "terminal_scan",
-                "terminal_only": True,
-                "command": str(terminal.get("command") or "")[:500],
-                "process_started_at": process_started_at,
-                "provider_tty": tty,
-            },
+            metadata=discovery_metadata,
             working_on="Live Claude terminal",
         )
 
@@ -27059,7 +27430,7 @@ def _write_agent_turn_state(provider: str, native_id: str, state: str, *,
                             request_nonce: str | None = None,
                             mac_install_id: str | None = None,
                             publish_catalog: bool = True) -> dict:
-    if provider == "codex":
+    if provider in {"codex", "antigravity"}:
         native_id = _agent_registry_resolve_native_alias(provider, native_id)
     now = _time.time()
     prior: dict = {}
@@ -28427,6 +28798,105 @@ def _match_question_option_index(options: list[dict], answer: str) -> int | None
     return None
 
 
+_QUESTION_TERMINAL_OTHER_RE = re.compile(
+    r"^(?:other\b|write[\s-]?in\b|custom(?:\s*(?:\.\.\.|…|:|$)|\s+answer\b)|type\s+(?:something\b|your\b|an?\s+answer\b))",
+    re.IGNORECASE,
+)
+
+
+def _question_other_option_index(options: list[dict]) -> int | None:
+    """Return the index of an explicit free-writing (`Other` / `Write-in...`) option, if listed."""
+    for idx, opt in enumerate(options):
+        label = str(opt.get("label") or "").strip()
+        value = str(opt.get("value") or "").strip()
+        if (label and _QUESTION_TERMINAL_OTHER_RE.match(label)) or (
+            value and _QUESTION_TERMINAL_OTHER_RE.match(value)
+        ):
+            return idx
+    return None
+
+
+def _normalize_terminal_question_text(raw: str) -> tuple[str | None, dict | None]:
+    """Normalize and validate one free-writing question answer for single-line TUI input."""
+    text = str(raw or "")
+    # TUI write-in prompts (including Antigravity's `Your answer:`) submit on Enter,
+    # so collapse pasted/wrapped line breaks into spaces instead of rejecting or
+    # prematurely submitting mid-answer.
+    flattened = re.sub(r"(?:\r\n|\r|\n)+", " ", text)
+    sanitized, err = _sanitize_terminal_text_input(
+        flattened,
+        allow_newline=False,
+        max_chars=TERMINAL_TEXT_MAX_CHARS,
+    )
+    if err is not None or sanitized is None:
+        return None, err or {"code": "invalid_text", "message": "Invalid answer text."}
+    if text and not sanitized.strip():
+        return None, {"code": "invalid_text", "message": "Answer text cannot be blank."}
+    return sanitized, None
+
+
+def _chunk_utf8_text(text: str, max_bytes: int = 900) -> list[str]:
+    """Split text into UTF-8 chunks <= max_bytes without breaking codepoints."""
+    if not text:
+        return []
+    if len(text.encode("utf-8")) <= max_bytes:
+        return [text]
+    chunks: list[str] = []
+    buf: list[str] = []
+    size = 0
+    for ch in text:
+        ch_len = len(ch.encode("utf-8"))
+        if buf and size + ch_len > max_bytes:
+            chunks.append("".join(buf))
+            buf = [ch]
+            size = ch_len
+        else:
+            buf.append(ch)
+            size += ch_len
+    if buf:
+        chunks.append("".join(buf))
+    return chunks
+
+
+def _snapshot_rows_text(snapshot: object) -> list[str]:
+    if not isinstance(snapshot, dict):
+        return []
+    raw_rows = snapshot.get("rows")
+    if not isinstance(raw_rows, list):
+        return []
+    out: list[str] = []
+    for row in raw_rows:
+        if isinstance(row, str):
+            out.append(row)
+        elif isinstance(row, dict) and isinstance(row.get("text"), str):
+            out.append(row["text"])
+    return out
+
+
+def _broker_wait_for_antigravity_writein_prompt(
+    broker_id: str,
+    *,
+    timeout_s: float = 0.6,
+    poll_s: float = 0.05,
+) -> bool:
+    """Wait briefly for Antigravity's `Your answer:` write-in input after pressing Enter."""
+    deadline = _time.monotonic() + max(0.05, timeout_s)
+    saw_rows = False
+    while True:
+        snap = _broker_snapshot_or_none(broker_id)
+        rows = _snapshot_rows_text(snap)
+        if rows:
+            saw_rows = True
+            joined = "\n".join(rows)
+            if "Your answer:" in joined:
+                return True
+            if "Write-in" not in joined:
+                return True
+        if _time.monotonic() >= deadline:
+            return not saw_rows
+        _time.sleep(poll_s)
+
+
 def _answer_question_via_terminal(
     session_row: dict,
     target: dict,
@@ -28434,18 +28904,22 @@ def _answer_question_via_terminal(
     answers: dict,
 ) -> dict:
     """Dispatch structured question answers cleanly through a live broker or Terminal.app TUI."""
-    provider = str(target.get("provider") or session_row.get("provider") or "")
+    provider = str(target.get("provider") or session_row.get("provider") or "").strip().lower()
     native_id = str(target.get("native_id") or session_row.get("native_id") or "")
     session_key = str(target.get("session_id") or _qualified_session_id(provider, native_id))
     ordered = _validate_terminal_question_answers(questions, answers)
     source = str(target.get("source") or "")
+    inter_question_pause = 0.15 if provider == "antigravity" else 0.06
+    writein_open_step = (
+        ("await_writein", 0.12) if provider == "antigravity" else ("pause", 0.12)
+    )
 
     # Build a flat list of atomic TUI steps:
-    # ("key", "down"|"space"|"enter") or ("text", str) or ("pause", float)
+    # ("key", "up"|"down"|"space"|"enter"), ("text", str), ("pause", float), or ("await_writein", float)
     steps: list[tuple[str, object]] = []
     for q_idx, (row, ans) in enumerate(ordered):
         if q_idx > 0:
-            steps.append(("pause", 0.06))
+            steps.append(("pause", inter_question_pause))
         kind = str(row.get("kind") or "text")
         options = [opt for opt in (row.get("options") or []) if isinstance(opt, dict)]
         if kind == "single":
@@ -28456,30 +28930,27 @@ def _answer_question_via_terminal(
                     steps.append(("key", "down"))
                 steps.append(("key", "enter"))
             elif ans_str.strip():
-                other_idx = next(
-                    (
-                        idx
-                        for idx, opt in enumerate(options)
-                        if re.match(
-                            r"^(?:other|custom|type\b)",
-                            str(opt.get("label") or opt.get("value") or "").strip(),
-                            re.IGNORECASE,
-                        )
-                    ),
-                    None,
-                )
+                other_idx = _question_other_option_index(options)
                 if other_idx is not None:
                     for _ in range(other_idx):
                         steps.append(("key", "down"))
                     steps.append(("key", "enter"))
-                    steps.append(("pause", 0.06))
+                    steps.append(writein_open_step)
                     steps.append(("text", ans_str))
+                    steps.append(("pause", 0.06))
                     steps.append(("key", "enter"))
                 elif options:
                     for _ in range(len(options)):
                         steps.append(("key", "down"))
-                    steps.append(("pause", 0.06))
+                    if provider == "antigravity":
+                        # Verified on agy 1.5.25: highlighting `Write-in...` ignores
+                        # typing until Enter opens the inline `Your answer:` field.
+                        steps.append(("key", "enter"))
+                        steps.append(writein_open_step)
+                    else:
+                        steps.append(("pause", 0.06))
                     steps.append(("text", ans_str))
+                    steps.append(("pause", 0.06))
                     steps.append(("key", "enter"))
                 else:
                     steps.append(("text", ans_str))
@@ -28488,6 +28959,7 @@ def _answer_question_via_terminal(
                 steps.append(("key", "enter"))
         elif kind == "multiple":
             selected_items = ans if isinstance(ans, list) else ([str(ans)] if ans else [])
+            other_idx = _question_other_option_index(options)
             matched_indexes: set[int] = set()
             custom_texts: list[str] = []
             for item in selected_items:
@@ -28496,6 +28968,8 @@ def _answer_question_via_terminal(
                     matched_indexes.add(idx)
                 elif str(item).strip():
                     custom_texts.append(str(item).strip())
+            if custom_texts and other_idx is not None:
+                matched_indexes.discard(other_idx)
             for idx in range(len(options)):
                 if idx > 0:
                     steps.append(("key", "down"))
@@ -28503,15 +28977,48 @@ def _answer_question_via_terminal(
                     steps.append(("key", "space"))
             if custom_texts:
                 if options:
-                    steps.append(("key", "down"))
-                    steps.append(("pause", 0.06))
+                    if other_idx is not None:
+                        for _ in range(len(options) - 1 - other_idx):
+                            steps.append(("key", "up"))
+                        steps.append(("key", "enter"))
+                        steps.append(writein_open_step)
+                    else:
+                        steps.append(("key", "down"))
+                        if provider == "antigravity":
+                            # Verified on agy 1.5.25: Space on `Write-in...` is a no-op;
+                            # Enter opens `Your answer:` and Enter submits both checked
+                            # choices and the write-in text together.
+                            steps.append(("key", "enter"))
+                            steps.append(writein_open_step)
+                        else:
+                            steps.append(("pause", 0.06))
                 steps.append(("text", ", ".join(custom_texts)))
+                steps.append(("pause", 0.06))
             steps.append(("key", "enter"))
         else:
             ans_str = str(ans or "")
             if ans_str:
                 steps.append(("text", ans_str))
             steps.append(("key", "enter"))
+
+    # Sanitize every text step up front so an invalid answer fails atomically
+    # with zero partial keystrokes written into the terminal.
+    normalized_steps: list[tuple[str, object]] = []
+    for step_kind, step_val in steps:
+        if step_kind == "text":
+            sanitized, s_err = _normalize_terminal_question_text(str(step_val))
+            if s_err is not None or sanitized is None:
+                return {
+                    "ok": False,
+                    "status": 400,
+                    "code": "answer_not_accepted",
+                    "message": str((s_err or {}).get("message") or "Invalid answer text."),
+                    "backend": "terminal_question_dispatch",
+                }
+            normalized_steps.append(("text", sanitized))
+        else:
+            normalized_steps.append((step_kind, step_val))
+    steps = normalized_steps
 
     if source == "broker_vt":
         broker_id = str(target.get("broker_id") or "")
@@ -28527,6 +29034,7 @@ def _answer_question_via_terminal(
         input_epoch = f"qdisp_{secrets.token_hex(12)}"
         entered_gen = 0
         entered = False
+        saw_writein_menu = False
         for _attempt in range(3):
             pair = None
             if hasattr(PTY_BROKER, "snapshot_pair"):
@@ -28537,6 +29045,9 @@ def _answer_question_via_terminal(
             if isinstance(pair, dict) and isinstance(pair.get("control_proof"), dict):
                 proof = dict(pair["control_proof"])
                 entered_gen = int(proof.get("generation") or 0)
+                initial_rows = _snapshot_rows_text(pair.get("snapshot") or pair)
+                if provider == "antigravity" and any("Write-in" in row for row in initial_rows):
+                    saw_writein_menu = True
             else:
                 snap = _broker_snapshot_or_none(broker_id)
                 if not isinstance(snap, dict):
@@ -28548,6 +29059,9 @@ def _answer_question_via_terminal(
                     "generation": int(snap.get("generation") or 0),
                 }
                 entered_gen = int(proof["generation"])
+                initial_rows = _snapshot_rows_text(snap)
+                if provider == "antigravity" and any("Write-in" in row for row in initial_rows):
+                    saw_writein_menu = True
             try:
                 enter_res = PTY_BROKER.control(broker_id, {
                     "type": "input_mode_enter",
@@ -28583,6 +29097,7 @@ def _answer_question_via_terminal(
         seq = 1
         current_gen = entered_gen
         key_bytes = {
+            "up": b"\x1b[A",
             "down": b"\x1b[B",
             "space": b" ",
             "enter": b"\r",
@@ -28614,6 +29129,19 @@ def _answer_question_via_terminal(
                 if step_kind == "pause":
                     _time.sleep(float(step_val))
                     continue
+                if step_kind == "await_writein":
+                    if saw_writein_menu:
+                        if not _broker_wait_for_antigravity_writein_prompt(broker_id):
+                            return {
+                                "ok": False,
+                                "status": 503,
+                                "code": "answer_not_taken",
+                                "message": "Antigravity did not open the write-in answer prompt. Answer it at the Mac or retry.",
+                                "backend": "terminal_question_dispatch",
+                            }
+                    else:
+                        _time.sleep(float(step_val))
+                    continue
                 if step_kind == "key":
                     raw = key_bytes[str(step_val)]
                     if not send_broker_chunk(raw):
@@ -28625,20 +29153,7 @@ def _answer_question_via_terminal(
                             "backend": "terminal_question_dispatch",
                         }
                 elif step_kind == "text":
-                    sanitized, s_err = _sanitize_terminal_text_input(
-                        str(step_val),
-                        allow_newline=False,
-                        max_chars=TERMINAL_TEXT_MAX_CHARS,
-                    )
-                    if s_err:
-                        return {
-                            "ok": False,
-                            "status": 400,
-                            "code": "answer_not_accepted",
-                            "message": str(s_err.get("message") or "Invalid answer text."),
-                            "backend": "terminal_question_dispatch",
-                        }
-                    paste = b"\x1b[200~" + sanitized.encode("utf-8") + b"\x1b[201~"
+                    paste = b"\x1b[200~" + str(step_val).encode("utf-8") + b"\x1b[201~"
                     if not send_broker_chunk(paste):
                         return {
                             "ok": False,
@@ -28647,7 +29162,7 @@ def _answer_question_via_terminal(
                             "message": "Terminal broker did not confirm question text delivery.",
                             "backend": "terminal_question_dispatch",
                         }
-                if step_idx + 1 < len(steps) and steps[step_idx + 1][0] != "pause":
+                if step_idx + 1 < len(steps) and steps[step_idx + 1][0] not in ("pause", "await_writein"):
                     _time.sleep(0.06)
         finally:
             try:
@@ -28675,75 +29190,84 @@ def _answer_question_via_terminal(
                 "message": "This question is not open to an answer from the phone. Answer it at the Mac.",
                 "backend": "terminal_question_dispatch",
             }
-        # Group contiguous non-pause steps into batches for Terminal.app
-        batches: list[list[tuple[str, object]]] = [[]]
+        # Group contiguous non-pause steps into batches for Terminal.app while
+        # preserving each explicit pause duration between batches.
+        batches: list[tuple[float, list[tuple[str, object]]]] = []
+        pending_pause = 0.0
+        current_batch: list[tuple[str, object]] = []
         for step_kind, step_val in steps:
-            if step_kind == "pause":
-                if batches[-1]:
-                    batches.append([])
+            if step_kind in ("pause", "await_writein"):
+                if current_batch:
+                    batches.append((pending_pause, current_batch))
+                    current_batch = []
+                    pending_pause = 0.0
+                pending_pause += float(step_val)
             else:
-                batches[-1].append((step_kind, step_val))
-        batches = [batch for batch in batches if batch]
-        for batch_idx, batch in enumerate(batches):
-            if batch_idx > 0:
-                _time.sleep(0.06)
+                current_batch.append((step_kind, step_val))
+        if current_batch:
+            batches.append((pending_pause, current_batch))
+
+        def flush_terminal_segments(
+            segs: list[tuple[str, str]],
+        ) -> dict | None:
+            if not segs:
+                return None
+            res = _type_terminal_app_segments_exact(tty, segs)
+            if not res.get("ok"):
+                return {
+                    "ok": False,
+                    "status": int(res.get("status") or 502),
+                    "code": "answer_dispatch_failed",
+                    "message": str(res.get("reason") or "Terminal question dispatch failed."),
+                    "backend": "terminal_question_dispatch",
+                }
+            return None
+
+        for batch_idx, (delay_before, batch) in enumerate(batches):
+            if batch_idx > 0 and delay_before > 0:
+                _time.sleep(delay_before)
             segments: list[tuple[str, str]] = []
+            segment_bytes = 0
             for step_kind, step_val in batch:
                 if step_kind == "key":
                     key_name = str(step_val)
-                    if key_name == "down":
-                        segments.append(("key", "down"))
+                    if key_name in ("up", "down"):
+                        segments.append(("key", key_name))
                     elif key_name == "space":
-                        segments.append(("text", " "))
-                    elif key_name == "enter":
-                        segments.append(("text", "\r"))
-                elif step_kind == "text":
-                    sanitized, s_err = _sanitize_terminal_text_input(
-                        str(step_val),
-                        allow_newline=False,
-                        max_chars=TERMINAL_TEXT_MAX_CHARS,
-                    )
-                    if s_err:
-                        return {
-                            "ok": False,
-                            "status": 400,
-                            "code": "answer_not_accepted",
-                            "message": str(s_err.get("message") or "Invalid answer text."),
-                            "backend": "terminal_question_dispatch",
-                        }
-                    if len(sanitized.encode("utf-8")) > 900:
-                        if segments:
-                            res = _type_terminal_app_segments_exact(tty, segments)
-                            if not res.get("ok"):
-                                return {
-                                    "ok": False,
-                                    "status": int(res.get("status") or 502),
-                                    "code": "answer_dispatch_failed",
-                                    "message": str(res.get("reason") or "Terminal question dispatch failed."),
-                                    "backend": "terminal_question_dispatch",
-                                }
+                        if segment_bytes + 1 > 1024:
+                            err_resp = flush_terminal_segments(segments)
+                            if err_resp is not None:
+                                return err_resp
                             segments = []
-                        res = _send_terminal_app_text_exact(tty, sanitized)
-                        if not res.get("ok"):
-                            return {
-                                "ok": False,
-                                "status": int(res.get("status") or 502),
-                                "code": "answer_dispatch_failed",
-                                "message": str(res.get("reason") or "Terminal question text dispatch failed."),
-                                "backend": "terminal_question_dispatch",
-                            }
-                        continue
-                    segments.append(("text", sanitized))
-            if segments:
-                res = _type_terminal_app_segments_exact(tty, segments)
-                if not res.get("ok"):
-                    return {
-                        "ok": False,
-                        "status": int(res.get("status") or 502),
-                        "code": "answer_dispatch_failed",
-                        "message": str(res.get("reason") or "Terminal question dispatch failed."),
-                        "backend": "terminal_question_dispatch",
-                    }
+                            segment_bytes = 0
+                            _time.sleep(0.03)
+                        segments.append(("text", " "))
+                        segment_bytes += 1
+                    elif key_name == "enter":
+                        if segment_bytes + 1 > 1024:
+                            err_resp = flush_terminal_segments(segments)
+                            if err_resp is not None:
+                                return err_resp
+                            segments = []
+                            segment_bytes = 0
+                            _time.sleep(0.03)
+                        segments.append(("text", "\r"))
+                        segment_bytes += 1
+                elif step_kind == "text":
+                    for chunk in _chunk_utf8_text(str(step_val), max_bytes=900):
+                        chunk_bytes = len(chunk.encode("utf-8"))
+                        if segments and segment_bytes + chunk_bytes > 1024:
+                            err_resp = flush_terminal_segments(segments)
+                            if err_resp is not None:
+                                return err_resp
+                            segments = []
+                            segment_bytes = 0
+                            _time.sleep(0.03)
+                        segments.append(("text", chunk))
+                        segment_bytes += chunk_bytes
+            err_resp = flush_terminal_segments(segments)
+            if err_resp is not None:
+                return err_resp
         _wake_terminal_stream_soon(session_key)
         return {
             "ok": True,
@@ -40980,6 +41504,7 @@ class Handler(BaseHTTPRequestHandler):
                 return None
             return Path(matches[0].session_path).resolve(strict=True)
         if provider == "antigravity":
+            native_id = _agent_registry_resolve_native_alias("antigravity", native_id)
             if native_id.startswith(_PLACEHOLDER_NATIVE_ID_PREFIXES):
                 return None
             reg = _agent_registry_get("antigravity", native_id) or {}
@@ -51683,7 +52208,7 @@ class Handler(BaseHTTPRequestHandler):
         first_prompt = str(payload.get("first_prompt") or "").strip()
         if first_prompt:
             first_prompt, _fp_err = _sanitize_terminal_text_input(
-                first_prompt, allow_newline=True, max_chars=4000,
+                first_prompt, allow_newline=True, max_chars=TERMINAL_TEXT_MAX_CHARS,
             )
             if _fp_err:
                 reject_spawn(
@@ -54427,6 +54952,7 @@ class Handler(BaseHTTPRequestHandler):
     ) -> None:
         """Send through an owned Antigravity broker or an exact Terminal.app binding."""
         receipt_context = receipt_context or {}
+        native_id = _agent_registry_resolve_native_alias("antigravity", native_id)
         reg = _agent_registry_get("antigravity", native_id)
         if not reg:
             self._finish_send_text_failure(
@@ -54629,7 +55155,6 @@ class Handler(BaseHTTPRequestHandler):
                 native_id,
                 pid=_broker_pid(broker_session),
                 terminal_tty=_broker_slave_tty(broker_session),
-                broker_id=broker_id,
                 state="thinking" if _sent_text_starts_a_turn(text) else "idle",
                 reopen=True,
             )
@@ -54663,10 +55188,11 @@ class Handler(BaseHTTPRequestHandler):
             backend="pty_broker",
             tty=_broker_slave_tty(broker_session),
             pid=_broker_pid(broker_session),
-            broker_id=broker_id,
             source_offset_after=source_offset_after,
             source_offset_reason=source_offset_reason or "antigravity_transcript_confirmation",
         )
+        if broker_id:
+            receipt["broker_id"] = broker_id
         if result.get("write_outcome"):
             receipt["phases"]["pty_write_state"] = str(result["write_outcome"])
         if not result.get("ok"):
@@ -54766,10 +55292,11 @@ class Handler(BaseHTTPRequestHandler):
                         }, None
                     return None, "pending_session_log_not_empty"
             if provider == "antigravity":
-                row = _agent_registry_get("antigravity", native_id)
+                resolved_native = _agent_registry_resolve_native_alias("antigravity", native_id)
+                row = _agent_registry_get("antigravity", resolved_native)
                 broker_ok = (
                     row is not None
-                    and _registry_owned_broker_session("antigravity", native_id, row) is not None
+                    and _registry_owned_broker_session("antigravity", resolved_native, row) is not None
                 )
                 direct_ok = bool(
                     row is not None
@@ -62616,7 +63143,7 @@ def _reconcile_broker_sessions_on_boot() -> None:
         print(f"[broker-reconcile] deferred: {last_error}", file=sys.stderr, flush=True)
         return
 
-    for provider in ("claude", "codex"):
+    for provider in ("claude", "codex", "omp", "antigravity"):
         for row in _agent_registry_live(provider):
             metadata = _registry_metadata_from_row(row)
             broker_id = str(metadata.get("broker_id") or "").strip()

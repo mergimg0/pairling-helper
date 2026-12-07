@@ -61,4 +61,35 @@ final class TerminalScriptTemplateTests: XCTestCase {
             )
         )
     }
+
+    func testAllBuiltInTemplatesUseBulkLookupAndCompileCleanly() {
+        XCTAssertFalse(TerminalScriptTemplate.sendTerminalText.source.contains("delay 0.45"))
+        XCTAssertTrue(TerminalScriptTemplate.readTerminalTab.source.contains("tty of every tab of every window"))
+        XCTAssertTrue(TerminalScriptTemplate.selectTerminalTab.source.contains("tty of every tab of every window"))
+        XCTAssertTrue(TerminalScriptTemplate.selectTerminalTabForInput.source.contains("tty of every tab of every window"))
+        XCTAssertTrue(TerminalScriptTemplate.sendTerminalText.source.contains("tty of every tab of every window"))
+
+        let templates: [TerminalScriptTemplate] = [
+            .probeTerminal,
+            .readTerminalTab,
+            .readCachedTerminalTab,
+            .inspectTerminalTab,
+            .sendTerminalText,
+            .submitTerminalText,
+            .selectCachedTerminalTab,
+            .selectTerminalTab,
+            .selectTerminalTabForInput,
+            .startPairlingSession,
+            .closePairlingSession,
+        ]
+        for template in templates {
+            guard let script = NSAppleScript(source: template.source) else {
+                XCTFail("Failed to allocate NSAppleScript for \(template.handler)")
+                continue
+            }
+            var compileError: NSDictionary?
+            let ok = script.compileAndReturnError(&compileError)
+            XCTAssertTrue(ok, "Failed to compile \(template.handler): \(String(describing: compileError))")
+        }
+    }
 }

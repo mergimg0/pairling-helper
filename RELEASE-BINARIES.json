@@ -6,14 +6,14 @@
       "notarization": {
         "status": "Accepted",
         "subject_kind": "tree-sha256",
-        "subject_sha256": "4af905be99236a6c7872b4c6bb8c59e9669cfbdd3cf5ec0134290e9cea925296",
-        "submission_id": "3c5674f7-8ca8-4cad-98c2-8b8b980cb8cc",
-        "submitted_sha256": "785f58b0f1dc29450e1cb76ee10c076d34a635a58405dd75c2747f74931a2733"
+        "subject_sha256": "7fdc3d66ecbbd5d6e332522d4a80833f101871105649f07198c264235042ecd2",
+        "submission_id": "ca2016c0-303c-4f3f-a2b5-d22220f80a51",
+        "submitted_sha256": "7bba298869e19b45c6198ca4ac93e4d86281c6e605e66456cac4581c5be3f68c"
       },
-      "notarization_tree_sha256": "4af905be99236a6c7872b4c6bb8c59e9669cfbdd3cf5ec0134290e9cea925296",
-      "sha256": "83b48ce5af46bc9cbd8e7206c60e1c6e6a34274c376a6cdb006b335fb0d5e814",
+      "notarization_tree_sha256": "7fdc3d66ecbbd5d6e332522d4a80833f101871105649f07198c264235042ecd2",
+      "sha256": "76934a992ec4ec36bd326e5785c0f149e74e8ab0be31c14adb71be1dbf3f5e2a",
       "team_id": "965AVD34A3",
-      "tree_sha256": "972f4d7e4daf61bd6f1fd9213704e245a9c698dcb7b444392254382206e88e22"
+      "tree_sha256": "039dadf31d9c6f64f123a687655377b6753a697238c7fffae77de27a9d618a18"
     },
     "x64": {
       "architecture": "x64",
@@ -21,14 +21,14 @@
       "notarization": {
         "status": "Accepted",
         "subject_kind": "tree-sha256",
-        "subject_sha256": "560d173833a734f3fcacf42c7f2b2e151feccfc00e7efcb6c9131d6d9e662c84",
-        "submission_id": "68c62c6b-02b7-4291-b42f-bba94d9f00fa",
-        "submitted_sha256": "987734fc96163ebfb524614334f85f603ca20c8f409f7b4853bcd31722f7e0f0"
+        "subject_sha256": "67063238311f7c38d5702ca6c184a5c3a5f335607d61ea75f5523ecbee30f86b",
+        "submission_id": "7691586e-8b18-4f56-a3af-d643510cd618",
+        "submitted_sha256": "1f001f44b085af2f1a20cddc294c7b689a8acb88f5e6e580304b7ff66a0bf658"
       },
-      "notarization_tree_sha256": "560d173833a734f3fcacf42c7f2b2e151feccfc00e7efcb6c9131d6d9e662c84",
-      "sha256": "914dd4d048e5ef20a2952df8e5af1c8999697fa88e8e1dcdb4ccd439394b2a31",
+      "notarization_tree_sha256": "67063238311f7c38d5702ca6c184a5c3a5f335607d61ea75f5523ecbee30f86b",
+      "sha256": "f75df3117e85cb234262513ed58480b330af3e9dc85e895bb40f1d962a0e91b0",
       "team_id": "965AVD34A3",
-      "tree_sha256": "c3c6100647cd37e21259eebb7d83342f3a6a650d1964e89a194f8a59ac23dcd7"
+      "tree_sha256": "217a700aef735c1ec86f7fdbabcbd0533ea4b8aa899100eb70255426cd3a4832"
     }
   },
   "binaries": {
@@ -37,18 +37,18 @@
       "build_info": {
         "schema_version": 1,
         "source_dirty": false,
-        "source_revision": "bec64def22928bb9009ac5ab28a4141a77b1c4ee",
-        "version": "0.3.15"
+        "source_revision": "c034587468ff6913cacd1ef792ed60dc95bebe93",
+        "version": "0.3.16"
       },
       "identifier": "dev.pairling.connectd",
       "notarization": {
         "status": "Accepted",
         "subject_kind": "file-sha256",
-        "subject_sha256": "2e32e4057a7de6950fb8789ae25ffa2fe2c6dfe2cf3175ff4571be92ce824440",
-        "submission_id": "4695db3c-094f-4545-87d4-539897f8577b",
-        "submitted_sha256": "636eec99d14a11cd020863f9d17b02c69cafbe9b53bfd6a4308ef6602c02eebc"
+        "subject_sha256": "b8ae96ee40ca82f0f60330ca38b2820e4917fd9b4c73535f01494964e16ba401",
+        "submission_id": "16beb462-700a-48fa-9b26-9382cf286975",
+        "submitted_sha256": "c15139b37ee943232cde9cf0e3e8d1708d7b83c332d416fb056f18a8213888c2"
       },
-      "sha256": "2e32e4057a7de6950fb8789ae25ffa2fe2c6dfe2cf3175ff4571be92ce824440",
+      "sha256": "b8ae96ee40ca82f0f60330ca38b2820e4917fd9b4c73535f01494964e16ba401",
       "team_id": "965AVD34A3"
     },
     "x64": {
@@ -56,23 +56,23 @@
       "build_info": {
         "schema_version": 1,
         "source_dirty": false,
-        "source_revision": "bec64def22928bb9009ac5ab28a4141a77b1c4ee",
-        "version": "0.3.15"
+        "source_revision": "c034587468ff6913cacd1ef792ed60dc95bebe93",
+        "version": "0.3.16"
       },
       "identifier": "dev.pairling.connectd",
       "notarization": {
         "status": "Accepted",
         "subject_kind": "file-sha256",
-        "subject_sha256": "940c90c534770bce23da43b9a8357128079ecd912884136767008c1afc88c6c0",
-        "submission_id": "824fa92b-f4b3-46ad-8083-158876b4be18",
-        "submitted_sha256": "99a0a4ed3678549110e55885962d70c0d16cc41bb676b1d041d2bda51a317877"
+        "subject_sha256": "773635eec07775663c3a07951844a2a067fe37dcab582a8d43c93d7f9e3c08fc",
+        "submission_id": "958d9ed8-7724-425e-b3a8-ac0ceefccd01",
+        "submitted_sha256": "c11fb5cea19b6a186a8d643d28e0aa9bdf4a433a67d28f3032b807b3cf974d1e"
       },
-      "sha256": "940c90c534770bce23da43b9a8357128079ecd912884136767008c1afc88c6c0",
+      "sha256": "773635eec07775663c3a07951844a2a067fe37dcab582a8d43c93d7f9e3c08fc",
       "team_id": "965AVD34A3"
     }
   },
-  "mirror_source_sha256": "b4af05670045a15ea20a55531bbb61a3b2a1624671aad33aea7e53ce4aa710dd",
-  "notarization_receipts_sha256": "6272a3ff0634d8b3552cd152f05993552e68d534c3381ffe8d046801d372fb9a",
+  "mirror_source_sha256": "5486c6c964e07bacba05d0a22dc50a1ffc4f7fb724edfbdad54455d7d82cc157",
+  "notarization_receipts_sha256": "22c9dec6bee8411e4e6249258ff85a6b4b1bd36da188dbdbfd0586dc9a4ea12c",
   "product_repository_sha256": "59d2705328edc11607151f8602e184148bb2f90dd12a55ace53f96ccaf1da0cf",
   "python": {
     "arm64": {
@@ -81,11 +81,11 @@
       "notarization": {
         "status": "Accepted",
         "subject_kind": "tree-sha256",
-        "subject_sha256": "f95480df01a74061783874745afae6ef31c70d9fe9260049f49164829393aef1",
-        "submission_id": "ee0397cf-096b-4e6c-b09c-2d1ae41b73ef",
-        "submitted_sha256": "538a48ee546bc792fe4ca667b56209e7fab9f155257c21cdd1b11f420a976aae"
+        "subject_sha256": "d231afe27d0b45ca3c7ed26efa2b7f64f3cb759436de70bbb5f17dfd66c5e5c3",
+        "submission_id": "0a7ebe59-a209-4709-b17c-27aa6178e546",
+        "submitted_sha256": "4c8e8323c60475c3ac799e4168906dc7d99913a8069e3566e2a5310f2de67cf4"
       },
-      "sha256": "240fa5da865afa40269d90a71fc2bd11f340204b7044ca42ace26aa6db26d4ab",
+      "sha256": "24b52fa686f0c24a38b792954fe0f6838779a7c62cd95fc5ecd99e94b614cb12",
       "team_id": "965AVD34A3"
     },
     "x64": {
@@ -94,17 +94,17 @@
       "notarization": {
         "status": "Accepted",
         "subject_kind": "tree-sha256",
-        "subject_sha256": "f2c543a3dd78c9c10e6892561c691873bc2aad89a8278b8ea864274c73a0c0cd",
-        "submission_id": "788336ce-7d75-4cea-940b-79e90d5d7c1a",
-        "submitted_sha256": "c0f3b3669baf75dcacb8ebb459f750f1b04332dea54abb186c0fdeb508f22003"
+        "subject_sha256": "53ad53f63eacc499c7005e5ff5697ef9fc0f0e14049e5036deeaf19c0f6c511f",
+        "submission_id": "6e44c647-00a4-46e2-9d62-3d738f490d2a",
+        "submitted_sha256": "e16f65e1c86344fb4706168114a5f6e7d0a22f3ac898601d453e03e99764b28f"
       },
-      "sha256": "b6a94de4dcda66d976ef216805d277d7977e7717df41b20ef054ca175af146f7",
+      "sha256": "8349211bd2a972e0e5bd6e24d04a90da50bd56ab15163595a451e4a73935ba5d",
       "team_id": "965AVD34A3"
     }
   },
   "schema_version": 6,
   "source_dirty": false,
-  "source_revision": "bec64def22928bb9009ac5ab28a4141a77b1c4ee",
-  "tag": "v0.3.15",
-  "version": "0.3.15"
+  "source_revision": "c034587468ff6913cacd1ef792ed60dc95bebe93",
+  "tag": "v0.3.16",
+  "version": "0.3.16"
 }

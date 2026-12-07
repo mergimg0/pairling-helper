@@ -164,25 +164,30 @@ final class SystemWindowOcclusionChecker: WindowOcclusionChecking, @unchecked Se
 
 struct SlidingWindowRateLimiter {
     let maxEventsPerSecond: Int
-    private var timestamps: [TimeInterval] = []
+    private var ring: [TimeInterval]
+    private var head = 0
+    private var count = 0
 
     init(maxEventsPerSecond: Int) {
-        self.maxEventsPerSecond = max(1, maxEventsPerSecond)
+        let capacity = max(1, maxEventsPerSecond)
+        self.maxEventsPerSecond = capacity
+        self.ring = [TimeInterval](repeating: 0, count: capacity)
     }
 
     mutating func allow(now: TimeInterval) -> Bool {
         let cutoff = now - 1.0
-        if let firstValid = timestamps.firstIndex(where: { $0 >= cutoff }) {
-            if firstValid > 0 {
-                timestamps.removeFirst(firstValid)
-            }
-        } else {
-            timestamps.removeAll(keepingCapacity: true)
+        while count > 0, ring[head] < cutoff {
+            head += 1
+            if head == maxEventsPerSecond { head = 0 }
+            count -= 1
         }
-        guard timestamps.count < maxEventsPerSecond else {
+        guard count < maxEventsPerSecond else {
             return false
         }
-        timestamps.append(now)
+        var tail = head + count
+        if tail >= maxEventsPerSecond { tail -= maxEventsPerSecond }
+        ring[tail] = now
+        count += 1
         return true
     }
 }
@@ -198,7 +203,10 @@ final class InteractiveInputInjector: @unchecked Sendable {
     static let pairlingEventUserData: Int64 = 0x5041_4952_4C49_4E47 // "PAIRLING"
     static let localMouseOverrideSeconds: TimeInterval = 2.0
     static let modifierWatchdogTimeoutSeconds: TimeInterval = 0.350
+    static let permissionCacheTTLSeconds: TimeInterval = 3.0
     static let maxUTF16ChunkLength = 16
+
+    typealias ControlPermissionStatus = (ready: Bool, accessibilityGranted: Bool, postEventGranted: Bool)
 
     private static let concealedPasteboardTypes: Set<NSPasteboard.PasteboardType> = [
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
@@ -207,10 +215,28 @@ final class InteractiveInputInjector: @unchecked Sendable {
         NSPasteboard.PasteboardType("com.agilebits.onepassword"),
     ]
 
+    private static let lowerANSIKeyMap: [Character: CGKeyCode] = [
+        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7,
+        "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14, "r": 15,
+        "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22,
+        "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29,
+        "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37,
+        "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44,
+        "n": 45, "m": 46, ".": 47, "`": 50, " ": 49,
+    ]
+
+    private static let shiftedANSISymbolMap: [Character: CGKeyCode] = [
+        "!": 18, "@": 19, "#": 20, "$": 21, "%": 23, "^": 22, "&": 26,
+        "*": 28, "(": 25, ")": 29, "_": 27, "+": 24, "{": 33, "}": 30,
+        "|": 42, ":": 41, "\"": 39, "<": 43, ">": 47, "?": 44, "~": 50,
+    ]
+
     private let lock = NSLock()
     private let watchdogQueue = DispatchQueue(label: "dev.pairling.automation.input-watchdog", qos: .userInteractive)
     private let occlusionChecker: any WindowOcclusionChecking
     private let nowProvider: @Sendable () -> TimeInterval
+    private let permissionEvaluator: @Sendable () -> ControlPermissionStatus
+    private let permissionCacheTTL: TimeInterval
     private let postEventEnabled: Bool
     private let eventSource: CGEventSource?
 
@@ -223,23 +249,31 @@ final class InteractiveInputInjector: @unchecked Sendable {
     private var heldModifiers: ScreenModifierMask = []
     private var heldKeyCodes: Set<CGKeyCode> = []
     private var lastClientInputAt: TimeInterval = 0
+    private var cachedPermissionReady: (uptime: TimeInterval, ready: Bool)?
     private var watchdogTimer: DispatchSourceTimer?
+    private var watchdogArmed = false
+    private var stopped = false
 
     private var moveLimiter = SlidingWindowRateLimiter(maxEventsPerSecond: 120)
     private var clickLimiter = SlidingWindowRateLimiter(maxEventsPerSecond: 30)
     private var keyLimiter = SlidingWindowRateLimiter(maxEventsPerSecond: 60)
-    var onInjectedPointerMoved: (@Sendable () -> Void)?
+    var onInjectedPointerMoved: (@Sendable (CGPoint) -> Void)?
 
     init(
         occlusionChecker: any WindowOcclusionChecking = SystemWindowOcclusionChecker(),
         postEventEnabled: Bool = true,
-        nowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        nowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        permissionCacheTTL: TimeInterval = InteractiveInputInjector.permissionCacheTTLSeconds,
+        permissionEvaluator: @escaping @Sendable () -> ControlPermissionStatus = {
+            InteractiveInputInjector.hasMacControlPermissions(prompt: false)
+        }
     ) {
         self.occlusionChecker = occlusionChecker
         self.postEventEnabled = postEventEnabled
         self.nowProvider = nowProvider
+        self.permissionCacheTTL = max(0, permissionCacheTTL)
+        self.permissionEvaluator = permissionEvaluator
         self.eventSource = CGEventSource(stateID: .privateState)
-        startWatchdog()
     }
 
     deinit {
@@ -286,10 +320,42 @@ final class InteractiveInputInjector: @unchecked Sendable {
         return active
     }
 
+    var isWatchdogArmedForTesting: Bool {
+        lock.lock()
+        let armed = watchdogArmed
+        lock.unlock()
+        return armed
+    }
+
+    func invalidatePermissionCache() {
+        lock.lock()
+        cachedPermissionReady = nil
+        lock.unlock()
+    }
+
+    private func ensureControlPermissionsReady(now: TimeInterval) -> Bool {
+        lock.lock()
+        if let cached = cachedPermissionReady,
+           permissionCacheTTL > 0,
+           (now - cached.uptime) >= 0,
+           (now - cached.uptime) < permissionCacheTTL {
+            lock.unlock()
+            return cached.ready
+        }
+        lock.unlock()
+
+        let evaluated = permissionEvaluator().ready
+        lock.lock()
+        cachedPermissionReady = (now, evaluated)
+        lock.unlock()
+        return evaluated
+    }
+
     func setControlAuthorized(_ authorized: Bool) {
         lock.lock()
         let wasAuthorized = controlAuthorized
         controlAuthorized = authorized
+        cachedPermissionReady = nil
         if wasAuthorized && !authorized {
             releaseAllHeldInputsLocked()
         }
@@ -316,6 +382,7 @@ final class InteractiveInputInjector: @unchecked Sendable {
         if leftMouseHeld {
             postMouseButtonUpLocked(at: virtualCursorGlobalPt)
             leftMouseHeld = false
+            syncWatchdogLocked()
         }
         lock.unlock()
     }
@@ -335,9 +402,12 @@ final class InteractiveInputInjector: @unchecked Sendable {
 
     func stop() {
         lock.lock()
+        stopped = true
         let timer = watchdogTimer
         watchdogTimer = nil
+        watchdogArmed = false
         controlAuthorized = false
+        cachedPermissionReady = nil
         releaseAllHeldInputsLocked()
         lock.unlock()
         timer?.cancel()
@@ -347,22 +417,29 @@ final class InteractiveInputInjector: @unchecked Sendable {
 
     func handlePointerInput(_ input: ScreenPointerInputEvent) -> InteractiveInputNotice? {
         let now = nowProvider()
-        lock.lock()
-        defer { lock.unlock() }
 
+        lock.lock()
         guard controlAuthorized else {
+            lock.unlock()
             return .controlNotAuthorized
         }
-        if postEventEnabled {
-            let perms = Self.hasMacControlPermissions(prompt: false)
-            guard perms.ready else {
-                return .macPermissionsNeeded
-            }
+        lock.unlock()
+
+        if postEventEnabled, !ensureControlPermissionsReady(now: now) {
+            return .macPermissionsNeeded
+        }
+
+        lock.lock()
+        guard controlAuthorized else {
+            lock.unlock()
+            return .controlNotAuthorized
         }
         if now < localOverrideUntil {
+            lock.unlock()
             return .localPointerOverrideActive
         }
         guard let target = shareTarget else {
+            lock.unlock()
             return nil
         }
 
@@ -370,17 +447,25 @@ final class InteractiveInputInjector: @unchecked Sendable {
         if case .window = target.kind,
            input.frameRevision != 0,
            input.frameRevision != target.geometry.frameRevision {
+            let expected = target.geometry.frameRevision
+            lock.unlock()
             return .staleFrameRevision(
-                expected: target.geometry.frameRevision,
+                expected: expected,
                 received: input.frameRevision
             )
         }
 
         let isMoveOrScroll = (input.action == .move || input.action == .dragMove || input.action == .scroll)
         if isMoveOrScroll {
-            guard moveLimiter.allow(now: now) else { return .rateLimited }
+            guard moveLimiter.allow(now: now) else {
+                lock.unlock()
+                return .rateLimited
+            }
         } else {
-            guard clickLimiter.allow(now: now) else { return .rateLimited }
+            guard clickLimiter.allow(now: now) else {
+                lock.unlock()
+                return .rateLimited
+            }
         }
         lastClientInputAt = now
 
@@ -388,21 +473,44 @@ final class InteractiveInputInjector: @unchecked Sendable {
         virtualCursorGlobalPt = globalPoint
         hasVirtualCursor = true
 
-        // Single-window occlusion guard before any click / button-down / scroll on a shared window.
-        if case let .window(windowID, ownerPID) = target.kind,
+        // Perform single-window occlusion IPC outside `lock` so keyboard/watchdog paths never stall.
+        if case let .window(windowID, _) = target.kind,
            input.action != .move,
            input.action != .leftUp {
-            if !occlusionChecker.isWindowUnobstructed(windowID: windowID, atGlobalPoint: globalPoint) {
-                // Attempt to activate the owning app if non-click? No — fail closed rather than clicking a covering window!
-                _ = ownerPID
+            let expectedRevision = target.geometry.frameRevision
+            lock.unlock()
+            guard occlusionChecker.isWindowUnobstructed(windowID: windowID, atGlobalPoint: globalPoint) else {
                 return .windowOccluded
+            }
+            lock.lock()
+            guard controlAuthorized else {
+                lock.unlock()
+                return .controlNotAuthorized
+            }
+            if now < localOverrideUntil {
+                lock.unlock()
+                return .localPointerOverrideActive
+            }
+            guard let currentTarget = shareTarget else {
+                lock.unlock()
+                return nil
+            }
+            if input.frameRevision != 0,
+               currentTarget.geometry.frameRevision != expectedRevision {
+                let latest = currentTarget.geometry.frameRevision
+                lock.unlock()
+                return .staleFrameRevision(expected: latest, received: input.frameRevision)
             }
         }
 
         let effectiveModifiers = heldModifiers.union(input.modifiers)
         guard postEventEnabled else {
-            if input.action == .leftDown { leftMouseHeld = true }
+            if input.action == .leftDown || input.action == .dragMove { leftMouseHeld = true }
             if input.action == .leftUp { leftMouseHeld = false }
+            syncWatchdogLocked()
+            let moveCallback = onInjectedPointerMoved
+            lock.unlock()
+            moveCallback?(globalPoint)
             return nil
         }
 
@@ -504,7 +612,10 @@ final class InteractiveInputInjector: @unchecked Sendable {
                 flags: effectiveModifiers.cgEventFlags
             )
         }
-        onInjectedPointerMoved?()
+        syncWatchdogLocked()
+        let moveCallback = onInjectedPointerMoved
+        lock.unlock()
+        moveCallback?(globalPoint)
         return nil
     }
 
@@ -512,17 +623,23 @@ final class InteractiveInputInjector: @unchecked Sendable {
 
     func handleKeyInput(_ message: ScreenKeyInputMessage) -> InteractiveInputNotice? {
         let now = nowProvider()
+
+        lock.lock()
+        guard controlAuthorized else {
+            lock.unlock()
+            return .controlNotAuthorized
+        }
+        lock.unlock()
+
+        if postEventEnabled, !ensureControlPermissionsReady(now: now) {
+            return .macPermissionsNeeded
+        }
+
         lock.lock()
         defer { lock.unlock() }
 
         guard controlAuthorized else {
             return .controlNotAuthorized
-        }
-        if postEventEnabled {
-            let perms = Self.hasMacControlPermissions(prompt: false)
-            guard perms.ready else {
-                return .macPermissionsNeeded
-            }
         }
         guard keyLimiter.allow(now: now) else {
             return .rateLimited
@@ -535,8 +652,8 @@ final class InteractiveInputInjector: @unchecked Sendable {
             return nil
 
         case "modifiers_set":
-            let nextMask = ScreenModifierMask.from(names: message.modifiers ?? [])
-            updateHeldModifiersLocked(to: nextMask)
+            updateHeldModifiersLocked(to: message.resolvedModifiers)
+            syncWatchdogLocked()
             return nil
 
         case "unicode_text":
@@ -553,18 +670,20 @@ final class InteractiveInputInjector: @unchecked Sendable {
             guard let resolved = Self.resolveKeyCode(key: message.key, explicitCode: message.keyCode) else {
                 return nil
             }
-            let explicitMods = ScreenModifierMask.from(names: message.modifiers ?? [])
+            let explicitMods = message.resolvedModifiers
             let combinedMods = heldModifiers.union(explicitMods).union(resolved.impliedModifiers)
             if message.kind == "key_down" {
                 heldKeyCodes.insert(resolved.keyCode)
                 if postEventEnabled {
                     postKeyEventLocked(keyCode: resolved.keyCode, keyDown: true, flags: combinedMods.cgEventFlags)
                 }
+                syncWatchdogLocked()
             } else if message.kind == "key_up" {
                 heldKeyCodes.remove(resolved.keyCode)
                 if postEventEnabled {
                     postKeyEventLocked(keyCode: resolved.keyCode, keyDown: false, flags: combinedMods.cgEventFlags)
                 }
+                syncWatchdogLocked()
             } else {
                 if postEventEnabled {
                     postKeyEventLocked(keyCode: resolved.keyCode, keyDown: true, flags: combinedMods.cgEventFlags)
@@ -637,15 +756,15 @@ final class InteractiveInputInjector: @unchecked Sendable {
         var current: [UniChar] = []
         current.reserveCapacity(limit)
 
-        // Chunk on extended grapheme / scalar boundaries so surrogate pairs are never split across events.
+        // Chunk on Unicode scalar boundaries so surrogate pairs are never split across events.
         for scalar in string.unicodeScalars {
-            let units = Array(String(scalar).utf16)
-            if !current.isEmpty, current.count + units.count > limit {
+            let scalarUnits = scalar.utf16
+            if !current.isEmpty, current.count + scalarUnits.count > limit {
                 chunks.append(current)
                 current = []
                 current.reserveCapacity(limit)
             }
-            current.append(contentsOf: units)
+            current.append(contentsOf: scalarUnits)
         }
         if !current.isEmpty {
             chunks.append(current)
@@ -686,16 +805,30 @@ final class InteractiveInputInjector: @unchecked Sendable {
         }
     }
 
-    private func startWatchdog() {
-        let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
-        timer.schedule(deadline: .now() + 0.1, repeating: 0.1, leeway: .milliseconds(25))
-        timer.setEventHandler { [weak self] in
-            self?.checkHeldInputWatchdog()
+    private func syncWatchdogLocked() {
+        let hasHeldInput = leftMouseHeld || !heldModifiers.isEmpty || !heldKeyCodes.isEmpty
+        guard !stopped else { return }
+        if hasHeldInput {
+            guard !watchdogArmed else { return }
+            let timer: DispatchSourceTimer
+            if let existing = watchdogTimer {
+                timer = existing
+            } else {
+                let created = DispatchSource.makeTimerSource(queue: watchdogQueue)
+                created.setEventHandler { [weak self] in
+                    self?.checkHeldInputWatchdog()
+                }
+                created.schedule(deadline: .distantFuture)
+                created.resume()
+                watchdogTimer = created
+                timer = created
+            }
+            timer.schedule(deadline: .now() + 0.1, repeating: 0.1, leeway: .milliseconds(25))
+            watchdogArmed = true
+        } else if watchdogArmed {
+            watchdogTimer?.schedule(deadline: .distantFuture)
+            watchdogArmed = false
         }
-        lock.lock()
-        watchdogTimer = timer
-        lock.unlock()
-        timer.resume()
     }
 
     private func checkHeldInputWatchdog() {
@@ -703,6 +836,7 @@ final class InteractiveInputInjector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard leftMouseHeld || !heldModifiers.isEmpty || !heldKeyCodes.isEmpty else {
+            syncWatchdogLocked()
             return
         }
         if (now - lastClientInputAt) >= Self.modifierWatchdogTimeoutSeconds {
@@ -725,6 +859,7 @@ final class InteractiveInputInjector: @unchecked Sendable {
         heldKeyCodes.removeAll()
         heldModifiers = []
         leftMouseHeld = false
+        syncWatchdogLocked()
     }
 
     private func updateHeldModifiersLocked(to next: ScreenModifierMask) {
@@ -876,28 +1011,14 @@ final class InteractiveInputInjector: @unchecked Sendable {
     }
 
     private static func usANSIKeyCode(for character: Character) -> (CGKeyCode, ScreenModifierMask)? {
-        let lowerMap: [Character: CGKeyCode] = [
-            "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7,
-            "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14, "r": 15,
-            "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22,
-            "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29,
-            "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37,
-            "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44,
-            "n": 45, "m": 46, ".": 47, "`": 50, " ": 49,
-        ]
-        if let code = lowerMap[character] {
+        if let code = lowerANSIKeyMap[character] {
             return (code, [])
         }
         let lower = Character(character.lowercased())
-        if character.isUppercase, let code = lowerMap[lower] {
+        if character.isUppercase, let code = lowerANSIKeyMap[lower] {
             return (code, [.shift])
         }
-        let shiftedSymbols: [Character: CGKeyCode] = [
-            "!": 18, "@": 19, "#": 20, "$": 21, "%": 23, "^": 22, "&": 26,
-            "*": 28, "(": 25, ")": 29, "_": 27, "+": 24, "{": 33, "}": 30,
-            "|": 42, ":": 41, "\"": 39, "<": 43, ">": 47, "?": 44, "~": 50,
-        ]
-        if let code = shiftedSymbols[character] {
+        if let code = shiftedANSISymbolMap[character] {
             return (code, [.shift])
         }
         return nil

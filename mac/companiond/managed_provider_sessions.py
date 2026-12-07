@@ -747,6 +747,11 @@ def _managed_attention_normalize_questions(raw_questions: Any) -> list[dict]:
         }
         if item.get("required") is not None:
             row_out["required"] = bool(item.get("required"))
+        if item.get("custom") is True:
+            row_out["custom"] = True
+            custom_label = _bounded_text(str(item.get("custom_label") or "").strip(), 120)
+            if custom_label:
+                row_out["custom_label"] = custom_label
         normalized.append(row_out)
     return normalized
 

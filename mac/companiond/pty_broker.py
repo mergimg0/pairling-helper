@@ -2080,6 +2080,13 @@ class PTYBrokerSession:
         try:
             self.slave_tty = os.ttyname(slave_fd)
             fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.columns, 0, 0))
+
+            def _attach_controlling_tty() -> None:
+                try:
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                except OSError:
+                    pass
+
             self.process = subprocess.Popen(
                 self.argv,
                 cwd=self.project,
@@ -2088,6 +2095,7 @@ class PTYBrokerSession:
                 stdout=slave_fd,
                 stderr=slave_fd,
                 start_new_session=True,
+                preexec_fn=_attach_controlling_tty,
                 close_fds=True,
             )
             self.pid = int(self.process.pid)

@@ -228,7 +228,10 @@ _QUESTION_TEXT_TAGS = frozenset({"p", "li", "pre", "legend", "td", "th", "option
 _QUESTION_UNASKED_INPUTS = frozenset({"button", "file", "image", "reset", "submit"})
 _QUESTION_LIMITS = ("min", "max", "minlength", "maxlength")
 # A group of choices takes a typed answer too, unless it offers its own.
-_QUESTION_OWN_OTHER = re.compile(r"\s*other\b", re.IGNORECASE)
+_QUESTION_OWN_OTHER = re.compile(
+    r"\s*(?:other|write[\s-]?in|type\s+something)\b",
+    re.IGNORECASE,
+)
 
 
 def _question_text(value) -> str:
@@ -459,7 +462,7 @@ class _QuestionFormReader(HTMLParser):
                 del self.rows[index]
 
 
-def _listed_question(item, index: int = 0) -> dict | None:
+def _listed_question(item, index: int = 0, *, tool_name: str = "") -> dict | None:
     """One question of Claude Code's AskUserQuestion, Codex's
     request_user_input, or Antigravity's ask_question, which list their
     questions instead of drawing a form."""
@@ -474,7 +477,7 @@ def _listed_question(item, index: int = 0) -> dict | None:
         if label:
             options.append({"value": label, "label": f"{label}: {detail}" if detail else label})
     name = str(item.get("id") or item.get("header") or "").strip() or f"q{index}"
-    return {
+    row: dict = {
         "name": name,
         "question": _question_text(item.get("question") or item.get("header")),
         "kind": "text" if not options else (
@@ -482,15 +485,31 @@ def _listed_question(item, index: int = 0) -> dict | None:
         ),
         "options": options[:_QUESTION_OPTIONS_MAX],
     }
+    tool_key = str(tool_name or "").strip().lower()
+    if options and tool_key in ("ask_question", "askuserquestion", "request_user_input"):
+        explicit_other = (
+            item.get("isOther")
+            if "isOther" in item
+            else item.get("allow_other")
+            if "allow_other" in item
+            else item.get("custom")
+        )
+        if explicit_other is not False:
+            row["custom"] = True
+            if tool_key == "ask_question":
+                row["custom_label"] = "Write-in..."
+    return row
 
 
 def agent_questions(name, tool_input) -> list[dict] | None:
     """What a tool call asks the person: notes and questions in the order
     shown, in one shape for every provider. None when it asks nothing."""
-    if str(name or "").lower() not in _QUESTION_TOOLS or not isinstance(tool_input, dict):
+    tool_key = str(name or "").strip().lower()
+    if tool_key not in _QUESTION_TOOLS or not isinstance(tool_input, dict):
         return None
     form = tool_input.get("html")
-    if isinstance(form, str):
+    is_html_form = isinstance(form, str)
+    if is_html_form:
         reader = _QuestionFormReader()
         try:
             reader.feed(form)
@@ -506,7 +525,7 @@ def agent_questions(name, tool_input) -> list[dict] | None:
             except (TypeError, ValueError):
                 listed = None
         rows = [
-            _listed_question(item, index)
+            _listed_question(item, index, tool_name=tool_key)
             for index, item in enumerate(listed)
         ] if isinstance(listed, list) else []
     rows = [
@@ -516,10 +535,11 @@ def agent_questions(name, tool_input) -> list[dict] | None:
     ][:_QUESTION_ROWS_MAX]
     for row in rows:
         if "custom" in row and (
-            len(row["options"]) < 2
+            (is_html_form and len(row["options"]) < 2)
             or any(_QUESTION_OWN_OTHER.match(option["label"]) for option in row["options"])
         ):
             del row["custom"]
+            row.pop("custom_label", None)
     asks = any(row["kind"] in ("single", "multiple", "text") for row in rows)
     return rows if asks else None
 

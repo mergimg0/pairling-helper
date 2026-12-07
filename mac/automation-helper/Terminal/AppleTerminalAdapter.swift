@@ -104,9 +104,17 @@ struct SystemTerminalProcessFinder: TerminalProcessFinding {
     }
 }
 
+private enum SharedTerminalEventSource {
+    nonisolated(unsafe) static let hid: CGEventSource? = CGEventSource(stateID: .hidSystemState)
+
+    static func resolve() -> CGEventSource? {
+        hid ?? CGEventSource(stateID: .hidSystemState)
+    }
+}
+
 struct SystemTerminalKeyPoster: TerminalKeyPosting {
     func post(_ key: TerminalSpecialKey, to processIdentifier: pid_t) throws {
-        guard let source = CGEventSource(stateID: .hidSystemState),
+        guard let source = SharedTerminalEventSource.resolve(),
               let keyDown = CGEvent(
                   keyboardEventSource: source,
                   virtualKey: key.virtualKey,
@@ -131,7 +139,7 @@ struct SystemTerminalKeyPoster: TerminalKeyPosting {
 struct SystemTerminalTextPoster: TerminalTextPosting {
     func post(_ text: String, to processIdentifier: pid_t) throws {
         guard !text.isEmpty,
-              let source = CGEventSource(stateID: .hidSystemState),
+              let source = SharedTerminalEventSource.resolve(),
               let keyDown = CGEvent(
                   keyboardEventSource: source,
                   virtualKey: 0,
@@ -173,6 +181,13 @@ protocol TerminalControlling {
 }
 
 final class AppleTerminalAdapter: TerminalControlling {
+    static let defaultSendTextSubmitDelaySeconds: TimeInterval = 0.45
+
+    private struct TabLocation: Equatable {
+        let windowID: String
+        let tabIndex: Int
+    }
+
     private struct SelectedTabSelection: Equatable {
         let tty: String
         let windowID: String
@@ -188,8 +203,13 @@ final class AppleTerminalAdapter: TerminalControlling {
     private let frontmostChecker: any FrontmostApplicationChecking
     private let now: () -> Date
     private let tabSelectionCacheTTL: TimeInterval
+    private let sendTextSubmitDelaySeconds: TimeInterval
+    private let sleepHandler: (TimeInterval) -> Void
     private let selectionLock = NSLock()
     private var lastSelectedTab: SelectedTabSelection?
+    private var cachedTabLocations: [String: TabLocation] = [:]
+    private let ttyLocksGuard = NSLock()
+    private var ttyLocks: [String: NSLock] = [:]
 
     init(
         scriptExecutor: any TerminalScriptExecuting = SystemTerminalScriptExecutor(),
@@ -198,7 +218,9 @@ final class AppleTerminalAdapter: TerminalControlling {
         textPoster: any TerminalTextPosting = SystemTerminalTextPoster(),
         frontmostChecker: any FrontmostApplicationChecking = SystemFrontmostApplicationChecker(),
         now: @escaping () -> Date = Date.init,
-        tabSelectionCacheTTL: TimeInterval = 2.0
+        tabSelectionCacheTTL: TimeInterval = 2.0,
+        sendTextSubmitDelaySeconds: TimeInterval = AppleTerminalAdapter.defaultSendTextSubmitDelaySeconds,
+        sleepHandler: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     ) {
         self.scriptExecutor = scriptExecutor
         self.processFinder = processFinder
@@ -207,6 +229,25 @@ final class AppleTerminalAdapter: TerminalControlling {
         self.frontmostChecker = frontmostChecker
         self.now = now
         self.tabSelectionCacheTTL = tabSelectionCacheTTL
+        self.sendTextSubmitDelaySeconds = max(0, sendTextSubmitDelaySeconds)
+        self.sleepHandler = sleepHandler
+    }
+
+    private func withTTYLock<T>(for tty: String, _ body: () throws -> T) rethrows -> T {
+        ttyLocksGuard.lock()
+        let lock: NSLock
+        if let existing = ttyLocks[tty] {
+            lock = existing
+        } else {
+            let created = NSLock()
+            ttyLocks[tty] = created
+            lock = created
+        }
+        ttyLocksGuard.unlock()
+
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
     }
 
     func probe() throws {
@@ -216,6 +257,27 @@ final class AppleTerminalAdapter: TerminalControlling {
     }
 
     func readTab(tty: String) throws -> TerminalTabSnapshot {
+        if let loc = cachedTabLocation(for: tty) {
+            let cachedResult = try run(
+                TerminalScriptTemplate.readCachedTerminalTab,
+                arguments: [tty, loc.windowID, String(loc.tabIndex)]
+            )
+            if let values = cachedResult.listValue,
+               values.first == "ok",
+               values.count == 5,
+               let rows = Int(values[1]),
+               let columns = Int(values[2]) {
+                let bounded = boundedHistory(values[3])
+                return TerminalTabSnapshot(
+                    history: bounded.value,
+                    rows: rows,
+                    columns: columns,
+                    truncated: values[4] == "true" || bounded.wasTruncated
+                )
+            }
+            clearCachedTabLocation(for: tty)
+        }
+
         let result = try run(TerminalScriptTemplate.readTerminalTab, arguments: [tty])
         guard let values = result.listValue,
               values.first == "ok",
@@ -223,6 +285,7 @@ final class AppleTerminalAdapter: TerminalControlling {
               let rows = Int(values[1]),
               let columns = Int(values[2])
         else {
+            clearCachedTabLocation(for: tty)
             throw responseError(for: result)
         }
         let bounded = boundedHistory(values[3])
@@ -240,18 +303,53 @@ final class AppleTerminalAdapter: TerminalControlling {
               values.count == 3,
               values[0] == "ok"
         else {
+            clearCachedTabLocation(for: tty)
             throw responseError(for: result)
         }
         return TerminalTabInspection(tty: values[1], ownershipMarker: values[2])
     }
 
     func sendText(tty: String, text: String, bracketedPaste: Bool) throws {
-        let payload = Self.terminalPayload(for: text, bracketedPaste: bracketedPaste)
-        let result = try run(
-            TerminalScriptTemplate.sendTerminalText,
-            arguments: [tty, payload]
-        )
-        try requireOK(result)
+        try withTTYLock(for: tty) {
+            let payload = Self.terminalPayload(for: text, bracketedPaste: bracketedPaste)
+            let result = try run(
+                TerminalScriptTemplate.sendTerminalText,
+                arguments: [tty, payload]
+            )
+            var resolvedWindowID = ""
+            var resolvedTabIndex = 0
+            if result.stringValue == "ok" {
+                if let loc = cachedTabLocation(for: tty) {
+                    resolvedWindowID = loc.windowID
+                    resolvedTabIndex = loc.tabIndex
+                }
+            } else if let values = result.listValue,
+                      values.first == "ok",
+                      values.count == 3 {
+                resolvedWindowID = values[1]
+                resolvedTabIndex = Int(values[2]) ?? 0
+                recordTabLocation(tty: tty, windowID: resolvedWindowID, tabIndex: resolvedTabIndex)
+            } else {
+                clearCachedTabLocation(for: tty)
+                throw responseError(for: result)
+            }
+
+            // Sleep outside `SystemTerminalScriptExecutor.lock` so other tabs and helper queries
+            // are not blocked while Terminal processes the bracketed paste payload.
+            if sendTextSubmitDelaySeconds > 0 {
+                sleepHandler(sendTextSubmitDelaySeconds)
+            }
+            let submitResult = try run(
+                TerminalScriptTemplate.submitTerminalText,
+                arguments: [tty, resolvedWindowID, String(resolvedTabIndex)]
+            )
+            do {
+                try requireOK(submitResult)
+            } catch {
+                clearCachedTabLocation(for: tty)
+                throw error
+            }
+        }
     }
 
     /// Finds and raises the tab once, then posts every segment in order.
@@ -259,55 +357,58 @@ final class AppleTerminalAdapter: TerminalControlling {
     func typeSegments(tty: String, segments: [TerminalInputSegment]) throws {
         // Every segment is checked before the tab is touched.
         let posts = try segments.map(Self.posts(for:))
-        let processIdentifier: pid_t
-        if let cachedPID = reusableFrontmostSelectionPID(for: tty) {
-            processIdentifier = cachedPID
-        } else {
-            let selection: TerminalScriptResult
-            do {
-                selection = try run(
-                    TerminalScriptTemplate.selectTerminalTabForInput,
-                    arguments: [tty]
-                )
-            } catch {
-                invalidateSelectedTabCache()
-                throw error
-            }
-            guard let selected = selection.listValue,
-                  (selected.count == 2 || selected.count == 4),
-                  selected[0] == "ok",
-                  selected[1] == tty else {
-                invalidateSelectedTabCache()
-                throw responseError(for: selection)
-            }
-            guard let pid = processFinder.terminalProcessIdentifier() else {
-                invalidateSelectedTabCache()
-                throw AppleTerminalAdapterError.terminalProcessUnavailable
-            }
-            let windowID = selected.count == 4 ? selected[2] : ""
-            let tabIndex = selected.count == 4 ? (Int(selected[3]) ?? 0) : 0
-            recordSelectedTab(
-                tty: tty,
-                windowID: windowID,
-                tabIndex: tabIndex,
-                processIdentifier: pid
-            )
-            processIdentifier = pid
-        }
-
-        for (completedSegments, segmentPosts) in posts.enumerated() {
-            do {
-                for post in segmentPosts {
-                    switch post {
-                    case .text(let text):
-                        try textPoster.post(text, to: processIdentifier)
-                    case .key(let key):
-                        try keyPoster.post(key, to: processIdentifier)
-                    }
+        try withTTYLock(for: tty) {
+            let processIdentifier: pid_t
+            if let cachedPID = reusableFrontmostSelectionPID(for: tty) {
+                processIdentifier = cachedPID
+            } else {
+                let selection: TerminalScriptResult
+                do {
+                    selection = try run(
+                        TerminalScriptTemplate.selectTerminalTabForInput,
+                        arguments: [tty]
+                    )
+                } catch {
+                    invalidateSelectedTabCache()
+                    throw error
                 }
-            } catch {
-                invalidateSelectedTabCache()
-                throw TerminalSegmentsFailure(completedSegments: completedSegments)
+                guard let selected = selection.listValue,
+                      (selected.count == 2 || selected.count == 4),
+                      selected[0] == "ok",
+                      selected[1] == tty else {
+                    invalidateSelectedTabCache()
+                    clearCachedTabLocation(for: tty)
+                    throw responseError(for: selection)
+                }
+                guard let pid = processFinder.terminalProcessIdentifier() else {
+                    invalidateSelectedTabCache()
+                    throw AppleTerminalAdapterError.terminalProcessUnavailable
+                }
+                let windowID = selected.count == 4 ? selected[2] : ""
+                let tabIndex = selected.count == 4 ? (Int(selected[3]) ?? 0) : 0
+                recordSelectedTab(
+                    tty: tty,
+                    windowID: windowID,
+                    tabIndex: tabIndex,
+                    processIdentifier: pid
+                )
+                processIdentifier = pid
+            }
+
+            for (completedSegments, segmentPosts) in posts.enumerated() {
+                do {
+                    for post in segmentPosts {
+                        switch post {
+                        case .text(let text):
+                            try textPoster.post(text, to: processIdentifier)
+                        case .key(let key):
+                            try keyPoster.post(key, to: processIdentifier)
+                        }
+                    }
+                } catch {
+                    invalidateSelectedTabCache()
+                    throw TerminalSegmentsFailure(completedSegments: completedSegments)
+                }
             }
         }
     }
@@ -348,6 +449,29 @@ final class AppleTerminalAdapter: TerminalControlling {
             processIdentifier: processIdentifier,
             selectedAt: now()
         )
+        if !windowID.isEmpty, tabIndex > 0 {
+            cachedTabLocations[tty] = TabLocation(windowID: windowID, tabIndex: tabIndex)
+        }
+        selectionLock.unlock()
+    }
+
+    private func recordTabLocation(tty: String, windowID: String, tabIndex: Int) {
+        guard !windowID.isEmpty, tabIndex > 0 else { return }
+        selectionLock.lock()
+        cachedTabLocations[tty] = TabLocation(windowID: windowID, tabIndex: tabIndex)
+        selectionLock.unlock()
+    }
+
+    private func cachedTabLocation(for tty: String) -> TabLocation? {
+        selectionLock.lock()
+        let location = cachedTabLocations[tty]
+        selectionLock.unlock()
+        return location
+    }
+
+    private func clearCachedTabLocation(for tty: String) {
+        selectionLock.lock()
+        cachedTabLocations.removeValue(forKey: tty)
         selectionLock.unlock()
     }
 
@@ -406,16 +530,69 @@ final class AppleTerminalAdapter: TerminalControlling {
         guard let specialKey = TerminalSpecialKey(rawValue: key) else {
             throw AppleTerminalAdapterError.unsupportedSpecialKey
         }
-        invalidateSelectedTabCache()
-        let selection = try run(
-            TerminalScriptTemplate.selectTerminalTab,
-            arguments: [tty]
-        )
-        try requireOK(selection)
-        guard let processIdentifier = processFinder.terminalProcessIdentifier() else {
-            throw AppleTerminalAdapterError.terminalProcessUnavailable
+        try withTTYLock(for: tty) {
+            let processIdentifier: pid_t
+            if let cachedPID = reusableFrontmostSelectionPID(for: tty) {
+                processIdentifier = cachedPID
+            } else {
+                var selectedWindowID = ""
+                var selectedTabIndex = 0
+                var selectedViaCache = false
+
+                if let loc = cachedTabLocation(for: tty) {
+                    let cachedSelection = try run(
+                        TerminalScriptTemplate.selectCachedTerminalTab,
+                        arguments: [tty, loc.windowID, String(loc.tabIndex)]
+                    )
+                    if cachedSelection.stringValue == "ok" {
+                        selectedViaCache = true
+                        selectedWindowID = loc.windowID
+                        selectedTabIndex = loc.tabIndex
+                    } else {
+                        clearCachedTabLocation(for: tty)
+                    }
+                }
+
+                if !selectedViaCache {
+                    let selection: TerminalScriptResult
+                    do {
+                        selection = try run(
+                            TerminalScriptTemplate.selectTerminalTab,
+                            arguments: [tty]
+                        )
+                    } catch {
+                        invalidateSelectedTabCache()
+                        throw error
+                    }
+                    do {
+                        try requireOK(selection)
+                    } catch {
+                        invalidateSelectedTabCache()
+                        clearCachedTabLocation(for: tty)
+                        throw error
+                    }
+                }
+
+                guard let pid = processFinder.terminalProcessIdentifier() else {
+                    invalidateSelectedTabCache()
+                    throw AppleTerminalAdapterError.terminalProcessUnavailable
+                }
+                recordSelectedTab(
+                    tty: tty,
+                    windowID: selectedWindowID,
+                    tabIndex: selectedTabIndex,
+                    processIdentifier: pid
+                )
+                processIdentifier = pid
+            }
+
+            do {
+                try keyPoster.post(specialKey, to: processIdentifier)
+            } catch {
+                invalidateSelectedTabCache()
+                throw error
+            }
         }
-        try keyPoster.post(specialKey, to: processIdentifier)
     }
 
     func sendEscape(tty: String) throws {
@@ -439,15 +616,18 @@ final class AppleTerminalAdapter: TerminalControlling {
     }
 
     func closeOwnedSession(tty: String, ownershipMarker: String) throws {
-        invalidateSelectedTabCache()
-        let result = try run(
-            TerminalScriptTemplate.closePairlingSession,
-            arguments: [tty, ownershipMarker]
-        )
-        if result.stringValue == "ownership_mismatch" {
-            throw AppleTerminalAdapterError.ownershipMismatch
+        try withTTYLock(for: tty) {
+            invalidateSelectedTabCache()
+            clearCachedTabLocation(for: tty)
+            let result = try run(
+                TerminalScriptTemplate.closePairlingSession,
+                arguments: [tty, ownershipMarker]
+            )
+            if result.stringValue == "ownership_mismatch" {
+                throw AppleTerminalAdapterError.ownershipMismatch
+            }
+            try requireOK(result)
         }
-        try requireOK(result)
     }
 
     static func terminalPayload(for text: String, bracketedPaste: Bool) -> String {
@@ -488,10 +668,16 @@ final class AppleTerminalAdapter: TerminalControlling {
     }
 
     private func boundedHistory(_ history: String) -> (value: String, wasTruncated: Bool) {
-        guard history.utf8.count > PairlingAutomationConstants.maximumTabContentBytes else {
+        let maxBytes = PairlingAutomationConstants.maximumTabContentBytes
+        let utf8 = history.utf8
+        guard utf8.count > maxBytes else {
             return (history, false)
         }
-        let bytes = Array(history.utf8.suffix(PairlingAutomationConstants.maximumTabContentBytes))
-        return (String(decoding: bytes, as: UTF8.self), true)
+        var start = utf8.index(utf8.endIndex, offsetBy: -maxBytes)
+        // Skip trailing UTF-8 continuation bytes (10xxxxxx) so truncation never splits a scalar.
+        while start < utf8.endIndex && (utf8[start] & 0xC0) == 0x80 {
+            start = utf8.index(after: start)
+        }
+        return (String(decoding: utf8[start..<utf8.endIndex], as: UTF8.self), true)
     }
 }

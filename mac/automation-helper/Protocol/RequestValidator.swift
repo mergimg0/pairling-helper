@@ -1,11 +1,22 @@
 import Darwin
 import Foundation
 
-final class RequestValidator {
+final class RequestValidator: @unchecked Sendable {
+    private static let ttyPrefixBytes: [UInt8] = Array("/dev/ttys".utf8)
+    private static let allowedScreenManageActions: Set<String> = [
+        "start",
+        "upgrade_control",
+        "downgrade_view",
+        "stop",
+        "request_permissions",
+    ]
+
     private let localSecret: Data
     private let ownerUID: uid_t
     private let capabilityStore: any SetupCapabilityStore
     private let now: () -> Date
+    private let decoderLock = NSLock()
+    private let decoder = JSONDecoder()
 
     init(
         localSecret: Data,
@@ -29,7 +40,9 @@ final class RequestValidator {
 
         let request: AutomationRequest
         do {
-            request = try JSONDecoder().decode(AutomationRequest.self, from: data)
+            decoderLock.lock()
+            defer { decoderLock.unlock() }
+            request = try decoder.decode(AutomationRequest.self, from: data)
         } catch let error as AutomationValidationError {
             throw error
         } catch {
@@ -112,14 +125,7 @@ final class RequestValidator {
                 throw AutomationValidationError(code: .invalidRequest)
             }
         case .screenManage(let arguments):
-            let allowedActions: Set<String> = [
-                "start",
-                "upgrade_control",
-                "downgrade_view",
-                "stop",
-                "request_permissions",
-            ]
-            guard allowedActions.contains(arguments.action),
+            guard Self.allowedScreenManageActions.contains(arguments.action),
                   !arguments.deviceID.isEmpty,
                   arguments.deviceID.utf8.count <= 128,
                   !arguments.installID.isEmpty,
@@ -143,8 +149,12 @@ final class RequestValidator {
     }
 
     private func validateTTY(_ tty: String) throws {
-        guard tty.utf8.count <= 32,
-              tty.range(of: "^/dev/ttys[0-9]+$", options: .regularExpression) != nil
+        let utf8 = tty.utf8
+        let prefixCount = Self.ttyPrefixBytes.count
+        guard utf8.count > prefixCount,
+              utf8.count <= 32,
+              utf8.starts(with: Self.ttyPrefixBytes),
+              utf8.dropFirst(prefixCount).allSatisfy({ $0 >= 0x30 && $0 <= 0x39 })
         else {
             throw AutomationValidationError(code: .invalidTTY)
         }

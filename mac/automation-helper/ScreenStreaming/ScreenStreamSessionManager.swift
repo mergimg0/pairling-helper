@@ -264,6 +264,7 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         if let previous {
             teardownSession(previous, finalState: "superseded", finalMessage: "Another screen session started.")
         }
+        lockMonitor.setActiveSessionMonitoring(true)
 
         if startCaptureEnabled {
             prewarmCapturePipeline(for: session)
@@ -389,8 +390,8 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
             initialViewportHeightPx: session.initialViewportHeightPx,
             callbacks: callbacks
         )
-        session.inputInjector.onInjectedPointerMoved = { [weak coordinator] in
-            coordinator?.notifyPointerActivity()
+        session.inputInjector.onInjectedPointerMoved = { [weak coordinator] point in
+            coordinator?.notifyPointerActivity(globalPoint: point)
         }
 
         let orphanCleanup = DispatchWorkItem { [weak self] in
@@ -429,6 +430,24 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
                 let mediaConn = (self.activeSession?.sessionID == sessionID) ? self.activeSession?.mediaConnection : nil
                 self.lock.unlock()
                 mediaConn?.enqueueVideoFrame(wireData)
+            },
+            onPreFramedVideoFrame: { [weak self] framedData, isKeyframe, recyclable in
+                guard let self else {
+                    if recyclable {
+                        var mutable = framedData
+                        VideoFrameBufferPool.shared.recycle(&mutable)
+                    }
+                    return
+                }
+                self.lock.lock()
+                let mediaConn = (self.activeSession?.sessionID == sessionID) ? self.activeSession?.mediaConnection : nil
+                self.lock.unlock()
+                if let mediaConn {
+                    mediaConn.enqueuePreFramedVideoFrame(framedData, isKeyframe: isKeyframe, recyclable: recyclable)
+                } else if recyclable {
+                    var mutable = framedData
+                    VideoFrameBufferPool.shared.recycle(&mutable)
+                }
             },
             onCursorFrame: { [weak self] cursorData in
                 guard let self else { return }
@@ -583,8 +602,8 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
                 initialViewportHeightPx: session.initialViewportHeightPx,
                 callbacks: makeCoordinatorCallbacks(for: session)
             )
-            session.inputInjector.onInjectedPointerMoved = { [weak fresh] in
-                fresh?.notifyPointerActivity()
+            session.inputInjector.onInjectedPointerMoved = { [weak fresh] point in
+                fresh?.notifyPointerActivity(globalPoint: point)
             }
             lock.lock()
             session.captureCoordinator = fresh
@@ -594,7 +613,7 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         }
 
         connection.onVideoFrameDropped = { [weak coordinator] in
-            coordinator?.requestKeyframe()
+            coordinator?.handleVideoFrameDropped()
         }
         connection.onInboundFrame = { [weak self] data in
             self?.handleInboundClientFrame(data, sessionID: sessionID)
@@ -627,6 +646,12 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         }
         indicatorHUD.hide()
         lockMonitor.releaseDisplayWakeAssertion()
+        lock.lock()
+        let hasAnotherActiveSession = (activeSession != nil)
+        lock.unlock()
+        if !hasAnotherActiveSession {
+            lockMonitor.setActiveSessionMonitoring(false)
+        }
         lockMonitor.stop()
     }
 
@@ -649,8 +674,14 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         lock.unlock()
 
         switch tag {
+        case .heartbeat:
+            injector.recordHeartbeat()
+
         case .clientControl:
-            guard let msg = try? JSONDecoder().decode(ScreenClientControlMessage.self, from: data.dropFirst()) else {
+            guard let msg = try? ScreenStreamJSONCodec.decode(
+                ScreenClientControlMessage.self,
+                from: data.dropFirst()
+            ) else {
                 return
             }
             if msg.type == "stop" {
@@ -670,15 +701,27 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
             }
 
         case .keyInput:
-            guard let keyMsg = try? JSONDecoder().decode(ScreenKeyInputMessage.self, from: data.dropFirst()) else {
+            guard let keyMsg = try? ScreenStreamJSONCodec.decode(
+                ScreenKeyInputMessage.self,
+                from: data.dropFirst()
+            ) else {
                 return
             }
             if let notice = injector.handleKeyInput(keyMsg) {
                 emitNotice(notice, coordinator: coordinator, connection: connection, session: session)
             }
 
+        case .binaryKeyInput:
+            guard let keyMsg = ScreenKeyInputMessage.decodeBinary(from: data) else { return }
+            if let notice = injector.handleKeyInput(keyMsg) {
+                emitNotice(notice, coordinator: coordinator, connection: connection, session: session)
+            }
+
         case .clipboardAction:
-            guard let clipMsg = try? JSONDecoder().decode(ScreenClipboardActionMessage.self, from: data.dropFirst()) else {
+            guard let clipMsg = try? ScreenStreamJSONCodec.decode(
+                ScreenClipboardActionMessage.self,
+                from: data.dropFirst()
+            ) else {
                 return
             }
             if let notice = injector.handleClipboardAction(clipMsg) {
@@ -798,6 +841,12 @@ final class ScreenStreamSessionManager: ScreenStreamSessionManaging, @unchecked 
         session.captureCoordinator?.stop()
         indicatorHUD.hide()
         lockMonitor.releaseDisplayWakeAssertion()
+        lock.lock()
+        let hasAnotherActiveSession = (activeSession != nil)
+        lock.unlock()
+        if !hasAnotherActiveSession {
+            lockMonitor.setActiveSessionMonitoring(false)
+        }
 
         let controlConn = session.controlConnection
         session.controlConnection = nil

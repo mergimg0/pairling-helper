@@ -54,6 +54,88 @@ struct AdaptiveStreamTarget: Equatable, Sendable {
     var fps: Int
     var bitrateBps: Int
     var use444: Bool
+    var isDERP: Bool = false
+    var hardBitrateCapBps: Int? = nil
+}
+
+struct StreamSettlingRateConfig: Equatable, Sendable {
+    var bitrateBps: Int
+    var peakMultiplier: Double
+    var quality: Double
+}
+
+/// Lightweight AIMD (additive increase / multiplicative decrease) controller driven by
+/// socket frame-drop backpressure so congestion lowers bitrate/FPS/4:4:4 instead of amplifying
+/// drops with larger keyframes.
+struct StreamCongestionController: Equatable, Sendable {
+    static let dropStepCooldownSeconds: TimeInterval = 1.0
+    static let recoveryGraceSeconds: TimeInterval = 4.0
+    static let recoveryStepIntervalSeconds: TimeInterval = 3.0
+    static let minimumBitrateScale: Double = 0.35
+
+    private(set) var bitrateScale: Double = 1.0
+    private(set) var maxFPSOverride: Int?
+    private(set) var disable444: Bool = false
+    private var lastDropAt: TimeInterval?
+    private var lastDecreaseAt: TimeInterval?
+    private var lastIncreaseAt: TimeInterval?
+
+    mutating func recordDrop(now: TimeInterval) -> Bool {
+        lastDropAt = now
+        if let lastDecreaseAt, (now - lastDecreaseAt) < Self.dropStepCooldownSeconds {
+            return false
+        }
+        lastDecreaseAt = now
+        lastIncreaseAt = nil
+        let previous = (bitrateScale, maxFPSOverride, disable444)
+        bitrateScale = max(Self.minimumBitrateScale, (bitrateScale * 0.75 * 100.0).rounded() / 100.0)
+        disable444 = true
+        if bitrateScale <= 0.42 {
+            maxFPSOverride = 15
+        } else if bitrateScale <= 0.60 {
+            maxFPSOverride = 30
+        }
+        return previous.0 != bitrateScale || previous.1 != maxFPSOverride || previous.2 != disable444
+    }
+
+    mutating func recordHealthyTick(now: TimeInterval) -> Bool {
+        guard bitrateScale < 1.0 || maxFPSOverride != nil || disable444 else {
+            return false
+        }
+        if let lastDropAt, (now - lastDropAt) < Self.recoveryGraceSeconds {
+            return false
+        }
+        if let lastIncreaseAt, (now - lastIncreaseAt) < Self.recoveryStepIntervalSeconds {
+            return false
+        }
+        lastIncreaseAt = now
+        let previous = (bitrateScale, maxFPSOverride, disable444)
+        bitrateScale = min(1.0, ((bitrateScale + 0.10) * 100.0).rounded() / 100.0)
+        if bitrateScale >= 0.90 {
+            maxFPSOverride = nil
+            disable444 = false
+        } else if bitrateScale > 0.60 {
+            maxFPSOverride = nil
+        } else if bitrateScale > 0.42 {
+            maxFPSOverride = 30
+        }
+        return previous.0 != bitrateScale || previous.1 != maxFPSOverride || previous.2 != disable444
+    }
+
+    func apply(to target: AdaptiveStreamTarget) -> AdaptiveStreamTarget {
+        guard bitrateScale < 1.0 || maxFPSOverride != nil || disable444 else {
+            return target
+        }
+        var adjusted = target
+        adjusted.bitrateBps = max(300_000, Int((Double(target.bitrateBps) * bitrateScale).rounded()))
+        if let fpsCap = maxFPSOverride {
+            adjusted.fps = AdaptiveStreamPolicy.snapFPS(min(target.fps, fpsCap))
+        }
+        if disable444 {
+            adjusted.use444 = false
+        }
+        return adjusted
+    }
 }
 
 enum AdaptiveStreamPolicy {
@@ -153,11 +235,15 @@ enum AdaptiveStreamPolicy {
         var bitrate = Int(Double(scaledW * scaledH) * bitsPerPixelPerFrame * fpsMultiplier)
         bitrate = max(450_000, min(20_000_000, bitrate))
 
+        var hardCap: Int?
         if isDERP {
             bitrate = min(bitrate, 1_500_000)
+            hardCap = 1_500_000
         }
         if let clientCap = input.clientMaxBitrateBps, clientCap > 0 {
-            bitrate = min(bitrate, max(300_000, clientCap))
+            let safeCap = max(300_000, clientCap)
+            bitrate = min(bitrate, safeCap)
+            hardCap = hardCap.map { min($0, safeCap) } ?? safeCap
         }
 
         let allow444 = input.highSharpness444 && !isDERP && worstThermal < 2 && !lowPower
@@ -166,8 +252,28 @@ enum AdaptiveStreamPolicy {
             heightPx: scaledH,
             fps: snappedFPS,
             bitrateBps: bitrate,
-            use444: allow444
+            use444: allow444,
+            isDERP: isDERP,
+            hardBitrateCapBps: hardCap
         )
+    }
+
+    /// Computes bounded settling-frame rate properties that respect DERP relays and explicit
+    /// client bitrate caps instead of bursting uncapped spikes.
+    static func settlingConfiguration(for target: AdaptiveStreamTarget) -> StreamSettlingRateConfig {
+        let base = max(300_000, target.bitrateBps)
+        if target.isDERP {
+            let cap = min(1_500_000, target.hardBitrateCapBps ?? 1_500_000)
+            let boosted = max(300_000, min(cap, Int(Double(base) * 1.15)))
+            return StreamSettlingRateConfig(bitrateBps: boosted, peakMultiplier: 1.25, quality: 0.78)
+        }
+        if let cap = target.hardBitrateCapBps {
+            let safeCap = max(300_000, cap)
+            let boosted = max(300_000, min(safeCap, Int(Double(base) * 1.5)))
+            return StreamSettlingRateConfig(bitrateBps: boosted, peakMultiplier: 1.50, quality: 0.85)
+        }
+        let boosted = min(28_000_000, Int(Double(base) * 2.0))
+        return StreamSettlingRateConfig(bitrateBps: boosted, peakMultiplier: 1.85, quality: 0.90)
     }
 
     static func snapFPS(_ raw: Int) -> Int {
@@ -216,24 +322,47 @@ private final class PendingEncodeTicket: @unchecked Sendable {
 /// - Live `VTSessionSetProperty` bitrate/FPS updates without tearing down `VTCompressionSession`
 final class HardwareScreenEncoder: @unchecked Sendable {
     typealias EncodedFrameHandler = @Sendable (Data) -> Void
+    typealias PreFramedVideoHandler = @Sendable (Data, Bool, Bool) -> Void
+
+    private static let fallbackBaselineQuality: Double = 0.72
+    static let defaultRecoveryCooldownSeconds: TimeInterval = 0.75
 
     private let queue = DispatchQueue(label: "dev.pairling.automation.vt-encoder", qos: .userInteractive)
     private let outputLock = NSLock()
-    private let onEncodedFrame: EncodedFrameHandler
+    private let pendingLock = NSLock()
+    private let onEncodedFrame: EncodedFrameHandler?
+    private let onPreFramedVideoFrame: PreFramedVideoHandler?
 
     private var session: VTCompressionSession?
     private var settlingTimer: DispatchSourceTimer?
+    private var settlingTimerArmed = false
     private(set) var codec: ScreenVideoCodecKind
     private(set) var widthPx: Int = 0
     private(set) var heightPx: Int = 0
     private(set) var targetFPS: Int = 30
     private(set) var targetBitrateBps: Int = 4_000_000
     private(set) var active444: Bool = false
+    private var currentTarget = AdaptiveStreamTarget(
+        widthPx: 0,
+        heightPx: 0,
+        fps: 30,
+        bitrateBps: 4_000_000,
+        use444: false
+    )
+    private var baselineQuality: CFTypeRef?
+    private var qualityIsBoosted = false
 
     private var nextFrameSeq: UInt64 = 1
     private var forceNextKeyframe = true
     private var lastEncodedPTSNs: Int64?
     private var latestEncodedKeyframePacket: Data?
+    private var latestPreFramedKeyframePacket: Data?
+    private var lastRecoveryKeyframeUptime: TimeInterval = -.infinity
+    private var lastThrottledPLIUptime: TimeInterval = -.infinity
+
+    // Single-slot newest-frame-only capture handoff so un-encoded IOSurfaces never pile up in GCD.
+    nonisolated(unsafe) private var pendingCapture: (pixelBuffer: CVPixelBuffer, geometry: CapturedFrameGeometry)?
+    private var captureDrainScheduled = false
 
     // Retained latest IOSurface-backed pixel buffer for on-demand PLI/IDR re-encode on static screens.
     // Never wiped during live bitrate/FPS updates.
@@ -246,9 +375,21 @@ final class HardwareScreenEncoder: @unchecked Sendable {
     ) {
         self.codec = preferredCodec
         self.onEncodedFrame = onEncodedFrame
+        self.onPreFramedVideoFrame = nil
+    }
+
+    init(
+        preferredCodec: ScreenVideoCodecKind = .hevc,
+        onPreFramedVideoFrame: @escaping PreFramedVideoHandler
+    ) {
+        self.codec = preferredCodec
+        self.onEncodedFrame = nil
+        self.onPreFramedVideoFrame = onPreFramedVideoFrame
     }
 
     deinit {
+        settlingTimer?.cancel()
+        settlingTimer = nil
         invalidateSessionOnCurrentContext()
     }
 
@@ -261,10 +402,20 @@ final class HardwareScreenEncoder: @unchecked Sendable {
 
             targetFPS = max(1, target.fps)
             targetBitrateBps = max(300_000, target.bitrateBps)
+            currentTarget = AdaptiveStreamTarget(
+                widthPx: target.widthPx,
+                heightPx: target.heightPx,
+                fps: targetFPS,
+                bitrateBps: targetBitrateBps,
+                use444: target.use444,
+                isDERP: target.isDERP,
+                hardBitrateCapBps: target.hardBitrateCapBps
+            )
 
             if needsSessionCreate {
                 outputLock.lock()
                 latestEncodedKeyframePacket = nil
+                latestPreFramedKeyframePacket = nil
                 outputLock.unlock()
                 recreateSessionLocked(
                     width: target.widthPx,
@@ -283,16 +434,32 @@ final class HardwareScreenEncoder: @unchecked Sendable {
     /// the client WebSocket was dialing, otherwise forces an immediate IDR on the next/retained frame.
     func replayCachedKeyframeOrRequestNew() {
         outputLock.lock()
-        let cached = latestEncodedKeyframePacket
+        let cachedPreFramed = latestPreFramedKeyframePacket
+        let cachedRaw = latestEncodedKeyframePacket
         outputLock.unlock()
-        if let cached {
-            onEncodedFrame(cached)
+        if let onPreFramedVideoFrame, let cachedPreFramed {
+            onPreFramedVideoFrame(cachedPreFramed, true, false)
+        } else if let onEncodedFrame, let cachedRaw {
+            onEncodedFrame(cachedRaw)
         } else {
             requestKeyframe()
         }
     }
 
-    func requestKeyframe() {
+    func requestKeyframe(
+        throttledCooldown: TimeInterval? = nil,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        if let cooldown = throttledCooldown, cooldown > 0 {
+            outputLock.lock()
+            let elapsed = now - lastThrottledPLIUptime
+            if elapsed >= 0, elapsed < cooldown {
+                outputLock.unlock()
+                return
+            }
+            lastThrottledPLIUptime = now
+            outputLock.unlock()
+        }
         queue.async { [weak self] in
             guard let self else { return }
             self.forceNextKeyframe = true
@@ -305,73 +472,165 @@ final class HardwareScreenEncoder: @unchecked Sendable {
         }
     }
 
-    func submitCapturedFrame(pixelBuffer: CVPixelBuffer, geometry: CapturedFrameGeometry) {
-        // CVPixelBuffer is backed by an IOSurface; retain reference safely across the encoder queue.
-        nonisolated(unsafe) let retainedBuffer = pixelBuffer
+    /// Throttled drop-recovery keyframe request: marks the next newly captured frame as an IDR
+    /// without immediately double-encoding `lastCapturedPixelBuffer` while the socket is congested.
+    /// Arms the reusable settling timer so static screens still recover after 130 ms if motion stops.
+    @discardableResult
+    func requestRecoveryKeyframe(
+        cooldownSeconds: TimeInterval = HardwareScreenEncoder.defaultRecoveryCooldownSeconds,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        outputLock.lock()
+        let elapsed = now - lastRecoveryKeyframeUptime
+        if elapsed >= 0, elapsed < cooldownSeconds {
+            outputLock.unlock()
+            return false
+        }
+        lastRecoveryKeyframeUptime = now
+        outputLock.unlock()
+
         queue.async { [weak self] in
             guard let self else { return }
-            self.lastCapturedPixelBuffer = retainedBuffer
-            self.lastCapturedGeometry = geometry
+            self.forceNextKeyframe = true
+            if !self.settlingTimerArmed, self.lastCapturedPixelBuffer != nil {
+                self.scheduleSettlingRefinementFrameLocked()
+            }
+        }
+        return true
+    }
 
-            let forceIDR = self.forceNextKeyframe
-            guard AdaptiveStreamPolicy.shouldAcceptFrame(
-                ptsNanoseconds: geometry.ptsNanoseconds,
-                lastEncodedPTSNanoseconds: self.lastEncodedPTSNs,
-                targetFPS: self.targetFPS,
-                forceKeyframe: forceIDR
-            ) else {
+    /// Marks the next newly captured `SCStream` frame as an IDR keyframe without
+    /// immediately re-encoding the previous retained `CVPixelBuffer`, which may
+    /// still contain pixels from an older `sourceRect` ROI.
+    func markNextCapturedFrameAsKeyframe() {
+        queue.async { [weak self] in
+            self?.forceNextKeyframe = true
+        }
+    }
+
+    var isNextFrameForcedKeyframeForTesting: Bool {
+        queue.sync { forceNextKeyframe }
+    }
+
+    func submitCapturedFrame(pixelBuffer: CVPixelBuffer, geometry: CapturedFrameGeometry) {
+        // Keep only the single newest waiting IOSurface-backed CVPixelBuffer before VideoToolbox.
+        pendingLock.lock()
+        pendingCapture = (pixelBuffer, geometry)
+        let shouldSchedule = !captureDrainScheduled
+        if shouldSchedule {
+            captureDrainScheduled = true
+        }
+        pendingLock.unlock()
+
+        if shouldSchedule {
+            queue.async { [weak self] in
+                self?.drainPendingCaptureLocked()
+            }
+        }
+    }
+
+    private func drainPendingCaptureLocked() {
+        while true {
+            pendingLock.lock()
+            guard let next = pendingCapture else {
+                captureDrainScheduled = false
+                pendingLock.unlock()
                 return
             }
+            pendingCapture = nil
+            pendingLock.unlock()
 
-            self.encodePixelBufferLocked(retainedBuffer, geometry: geometry, forceIDR: forceIDR)
-            self.scheduleSettlingRefinementFrameLocked()
+            lastCapturedPixelBuffer = next.pixelBuffer
+            lastCapturedGeometry = next.geometry
+
+            let forceIDR = forceNextKeyframe
+            guard AdaptiveStreamPolicy.shouldAcceptFrame(
+                ptsNanoseconds: next.geometry.ptsNanoseconds,
+                lastEncodedPTSNanoseconds: lastEncodedPTSNs,
+                targetFPS: targetFPS,
+                forceKeyframe: forceIDR
+            ) else {
+                continue
+            }
+
+            encodePixelBufferLocked(next.pixelBuffer, geometry: next.geometry, forceIDR: forceIDR)
+            scheduleSettlingRefinementFrameLocked()
         }
     }
 
     func stop() {
+        pendingLock.lock()
+        pendingCapture = nil
+        pendingLock.unlock()
+
         queue.sync {
             settlingTimer?.cancel()
             settlingTimer = nil
+            settlingTimerArmed = false
             lastCapturedPixelBuffer = nil
             lastCapturedGeometry = nil
             lastEncodedPTSNs = nil
+            baselineQuality = nil
+            qualityIsBoosted = false
             outputLock.lock()
             latestEncodedKeyframePacket = nil
+            latestPreFramedKeyframePacket = nil
             outputLock.unlock()
             invalidateSessionOnCurrentContext()
         }
     }
 
-    /// Schedules a single high-detail settling frame 130 ms after screen motion stops so
-    /// resting terminal & code glyphs snap to clean sharpness while using 0 bps afterward.
+    /// Schedules a single bounded settling frame 130 ms after screen motion stops using one
+    /// reusable `DispatchSourceTimer` so resting code glyphs sharpen without per-frame kernel timer churn.
     private func scheduleSettlingRefinementFrameLocked() {
-        settlingTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(130), leeway: .milliseconds(15))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.settlingTimer?.cancel()
-            self.settlingTimer = nil
-            guard let vtSession = self.session,
-                  let buffer = self.lastCapturedPixelBuffer,
-                  var geom = self.lastCapturedGeometry else {
-                return
+        let timer: DispatchSourceTimer
+        if let existing = settlingTimer {
+            timer = existing
+        } else {
+            let created = DispatchSource.makeTimerSource(queue: queue)
+            created.setEventHandler { [weak self] in
+                self?.handleSettlingTimerFiredLocked()
             }
-            let boostedBitrate = min(28_000_000, Int(Double(self.targetBitrateBps) * 2.6))
-            self.applyLiveRateProperties(
-                session: vtSession,
-                fps: self.targetFPS,
-                bitrateBps: boostedBitrate,
-                peakMultiplier: 2.4
-            )
-            VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_Quality, value: 0.92 as CFNumber)
-            let bumpNs = max(geom.ptsNanoseconds + 2_000_000, (self.lastEncodedPTSNs ?? 0) + 2_000_000)
-            geom.ptsNanoseconds = bumpNs
-            self.encodePixelBufferLocked(buffer, geometry: geom, forceIDR: false)
-            self.applyLiveRateProperties(session: vtSession, fps: self.targetFPS, bitrateBps: self.targetBitrateBps)
+            settlingTimer = created
+            created.schedule(deadline: .distantFuture)
+            created.resume()
+            timer = created
         }
-        settlingTimer = timer
-        timer.resume()
+        settlingTimerArmed = true
+        timer.schedule(deadline: .now() + .milliseconds(130), leeway: .milliseconds(15))
+    }
+
+    private func handleSettlingTimerFiredLocked() {
+        settlingTimerArmed = false
+        settlingTimer?.schedule(deadline: .distantFuture)
+        guard let vtSession = session,
+              let buffer = lastCapturedPixelBuffer,
+              var geom = lastCapturedGeometry else {
+            return
+        }
+        let bumpNs = max(geom.ptsNanoseconds + 2_000_000, (lastEncodedPTSNs ?? 0) + 2_000_000)
+        geom.ptsNanoseconds = bumpNs
+
+        // If a drop-recovery keyframe is still pending after motion stopped, emit it at the normal
+        // rate limit rather than applying a settling bitrate boost.
+        if forceNextKeyframe {
+            resetQualityIfBoostedLocked(session: vtSession)
+            encodePixelBufferLocked(buffer, geometry: geom, forceIDR: true)
+            return
+        }
+
+        let settling = AdaptiveStreamPolicy.settlingConfiguration(for: currentTarget)
+        applyLiveRateProperties(
+            session: vtSession,
+            fps: targetFPS,
+            bitrateBps: settling.bitrateBps,
+            peakMultiplier: settling.peakMultiplier,
+            resetQuality: false
+        )
+        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_Quality, value: settling.quality as CFNumber)
+        qualityIsBoosted = true
+        encodePixelBufferLocked(buffer, geometry: geom, forceIDR: false)
+        applyLiveRateProperties(session: vtSession, fps: targetFPS, bitrateBps: targetBitrateBps, resetQuality: true)
     }
 
     private func recreateSessionLocked(
@@ -530,6 +789,16 @@ final class HardwareScreenEncoder: @unchecked Sendable {
             value: 45.0 as CFNumber
         )
 
+        var initialQuality: CFTypeRef?
+        let copyStatus = VTSessionCopyProperty(
+            vtSession,
+            key: kVTCompressionPropertyKey_Quality,
+            allocator: kCFAllocatorDefault,
+            valueOut: &initialQuality
+        )
+        baselineQuality = (copyStatus == noErr) ? initialQuality : nil
+        qualityIsBoosted = false
+
         applyLiveRateProperties(session: vtSession, fps: fps, bitrateBps: bitrateBps)
 
         guard VTCompressionSessionPrepareToEncodeFrames(vtSession) == noErr else {
@@ -539,12 +808,30 @@ final class HardwareScreenEncoder: @unchecked Sendable {
         return vtSession
     }
 
+    private func resetQualityIfBoostedLocked(session: VTCompressionSession) {
+        guard qualityIsBoosted else { return }
+        let restored: CFTypeRef = baselineQuality ?? (Self.fallbackBaselineQuality as CFNumber)
+        let status = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: restored)
+        if status != noErr {
+            VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_Quality,
+                value: Self.fallbackBaselineQuality as CFNumber
+            )
+        }
+        qualityIsBoosted = false
+    }
+
     private func applyLiveRateProperties(
         session: VTCompressionSession,
         fps: Int,
         bitrateBps: Int,
-        peakMultiplier: Double = 1.65
+        peakMultiplier: Double = 1.65,
+        resetQuality: Bool = true
     ) {
+        if resetQuality {
+            resetQualityIfBoostedLocked(session: session)
+        }
         let clampedFPS = max(1, min(120, fps))
         let clampedBitrate = max(300_000, bitrateBps)
         VTSessionSetProperty(
@@ -678,15 +965,34 @@ final class HardwareScreenEncoder: @unchecked Sendable {
             sourceROINorm: ticket.geometry.sourceROINorm,
             parameterSets: paramSets
         )
-        guard let wireFrame = header.encodeDirectly(from: blockBuffer, payloadLength: totalLength) else {
-            return
+        if let onPreFramedVideoFrame {
+            // Keyframes are cached for instant replay, so allocate dedicated storage for them;
+            // P-frames are owned solely by the socket writer and recycled through the pool.
+            let pool: VideoFrameBufferPool? = isKeyframe ? nil : .shared
+            guard let preFramed = header.encodeLengthPrefixedDirectly(
+                from: blockBuffer,
+                payloadLength: totalLength,
+                pool: pool
+            ) else {
+                return
+            }
+            if isKeyframe {
+                outputLock.lock()
+                latestPreFramedKeyframePacket = preFramed
+                outputLock.unlock()
+            }
+            onPreFramedVideoFrame(preFramed, isKeyframe, !isKeyframe)
+        } else if let onEncodedFrame {
+            guard let wireFrame = header.encodeDirectly(from: blockBuffer, payloadLength: totalLength) else {
+                return
+            }
+            if isKeyframe {
+                outputLock.lock()
+                latestEncodedKeyframePacket = wireFrame
+                outputLock.unlock()
+            }
+            onEncodedFrame(wireFrame)
         }
-        if isKeyframe {
-            outputLock.lock()
-            latestEncodedKeyframePacket = wireFrame
-            outputLock.unlock()
-        }
-        onEncodedFrame(wireFrame)
     }
 
     private static func sampleBufferIsKeyframe(_ sampleBuffer: CMSampleBuffer) -> Bool {

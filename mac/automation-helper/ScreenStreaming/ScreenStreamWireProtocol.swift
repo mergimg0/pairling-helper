@@ -12,6 +12,97 @@ enum ScreenStreamMessageTag: UInt8, Sendable {
     case pointerInput = 0x11
     case keyInput = 0x12
     case clipboardAction = 0x13
+    case heartbeat = 0x14
+    case binaryKeyInput = 0x15
+}
+
+/// Lock-guarded shared JSON codecs to avoid per-packet `JSONEncoder`/`JSONDecoder` allocations.
+enum ScreenStreamJSONCodec {
+    private static let encodeLock = NSLock()
+    private static let decodeLock = NSLock()
+    nonisolated(unsafe) private static let encoder = JSONEncoder()
+    nonisolated(unsafe) private static let decoder = JSONDecoder()
+
+    static func encode<T: Encodable>(_ value: T) throws -> Data {
+        encodeLock.lock()
+        defer { encodeLock.unlock() }
+        return try encoder.encode(value)
+    }
+
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        decodeLock.lock()
+        defer { decodeLock.unlock() }
+        return try decoder.decode(type, from: data)
+    }
+}
+
+/// Small pool of reusable `Data` buffers for non-keyframe encoded video frames so steady-state
+/// streaming avoids repeated multi-hundred-KB heap allocations.
+final class VideoFrameBufferPool: @unchecked Sendable {
+    static let shared = VideoFrameBufferPool()
+
+    private let lock = NSLock()
+    private let maxCount: Int
+    private let minRetainedBytes: Int
+    private let maxRetainedBytes: Int
+    private var freeBuffers: [Data] = []
+
+    init(
+        maxCount: Int = 3,
+        minRetainedBytes: Int = 4 * 1024,
+        maxRetainedBytes: Int = 2 * 1024 * 1024
+    ) {
+        self.maxCount = max(1, maxCount)
+        self.minRetainedBytes = max(0, minRetainedBytes)
+        self.maxRetainedBytes = max(minRetainedBytes, maxRetainedBytes)
+        self.freeBuffers.reserveCapacity(self.maxCount)
+    }
+
+    func checkout(minimumCapacity: Int) -> Data {
+        lock.lock()
+        var chosenIndex: Int?
+        for index in freeBuffers.indices {
+            if freeBuffers[index].count >= minimumCapacity {
+                chosenIndex = index
+                break
+            }
+        }
+        var buffer: Data
+        if let idx = chosenIndex {
+            buffer = freeBuffers.remove(at: idx)
+        } else if !freeBuffers.isEmpty {
+            buffer = freeBuffers.removeLast()
+        } else {
+            lock.unlock()
+            return Data(capacity: minimumCapacity)
+        }
+        lock.unlock()
+        buffer.removeAll(keepingCapacity: true)
+        if minimumCapacity > 0 {
+            buffer.reserveCapacity(minimumCapacity)
+        }
+        return buffer
+    }
+
+    func recycle(_ buffer: inout Data) {
+        let currentCount = buffer.count
+        var candidate = Data()
+        swap(&candidate, &buffer)
+        guard currentCount >= minRetainedBytes, currentCount <= maxRetainedBytes else {
+            return
+        }
+        lock.lock()
+        if freeBuffers.count < maxCount {
+            freeBuffers.append(candidate)
+        }
+        lock.unlock()
+    }
+
+    var countForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return freeBuffers.count
+    }
 }
 
 struct ScreenStreamHandshake: Codable, Equatable, Sendable {
@@ -133,6 +224,55 @@ struct ScreenVideoFrameHeader: Equatable, Sendable {
             )
         }
         return status == kCMBlockBufferNoErr ? out : nil
+    }
+
+    /// Writes `[4-byte big-endian payload length][wire header][AVCC payload]` directly into a
+    /// contiguous (optionally pooled) `Data` buffer so the socket writer can transmit the entire
+    /// frame in a single `send()` call with zero intermediate copies.
+    func encodeLengthPrefixedDirectly(
+        from blockBuffer: CMBlockBuffer,
+        payloadLength: Int,
+        pool: VideoFrameBufferPool? = nil
+    ) -> Data? {
+        guard payloadLength > 0 else { return nil }
+        let headerLen = serializedHeaderByteCount
+        let wirePayloadLen = headerLen + payloadLength
+        guard wirePayloadLen <= Int(UInt32.max) else { return nil }
+        let totalLen = 4 + wirePayloadLen
+        var out = pool?.checkout(minimumCapacity: totalLen) ?? Data(capacity: totalLen)
+        out.appendUInt32BE(UInt32(wirePayloadLen))
+        writeHeaderPrefix(into: &out)
+        out.count = totalLen
+        let status = out.withUnsafeMutableBytes { rawBuffer -> OSStatus in
+            guard let base = rawBuffer.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(
+                blockBuffer,
+                atOffset: 0,
+                dataLength: payloadLength,
+                destination: base.advanced(by: 4 + headerLen)
+            )
+        }
+        if status == kCMBlockBufferNoErr {
+            return out
+        }
+        if let pool {
+            pool.recycle(&out)
+        }
+        return nil
+    }
+
+    static func isKeyframe(inPayload payload: Data) -> Bool {
+        guard payload.count >= 2 else { return false }
+        let start = payload.startIndex
+        return payload[start] == ScreenStreamMessageTag.videoFrame.rawValue
+            && (payload[start + 1] & 0x01) != 0
+    }
+
+    static func isKeyframe(inLengthPrefixedFrame framed: Data) -> Bool {
+        guard framed.count >= 6 else { return false }
+        let start = framed.startIndex
+        return framed[start + 4] == ScreenStreamMessageTag.videoFrame.rawValue
+            && (framed[start + 5] & 0x01) != 0
     }
 
     static func decode(from data: Data) -> (header: ScreenVideoFrameHeader, avccPayload: Data)? {
@@ -270,6 +410,7 @@ struct ScreenStreamStatusMessage: Codable, Equatable, Sendable {
     var encodedHeight: Int
     var routeMode: String
     var clipboardText: String?
+    var binaryInputSupported: Bool? = true
 
     enum CodingKeys: String, CodingKey {
         case state
@@ -284,11 +425,12 @@ struct ScreenStreamStatusMessage: Codable, Equatable, Sendable {
         case encodedHeight = "encoded_height"
         case routeMode = "route_mode"
         case clipboardText = "clipboard_text"
+        case binaryInputSupported = "binary_input_supported"
     }
 
     func encodeFrame() -> Data {
         var out = Data([ScreenStreamMessageTag.streamStatus.rawValue])
-        if let encoded = try? JSONEncoder().encode(self) {
+        if let encoded = try? ScreenStreamJSONCodec.encode(self) {
             out.append(encoded)
         } else {
             out.append(Data("{}".utf8))
@@ -446,12 +588,45 @@ struct ScreenPointerInputEvent: Equatable, Sendable {
     }
 }
 
+enum ScreenBinaryKeyKind: UInt8, Sendable {
+    case releaseAll = 0
+    case modifiersSet = 1
+    case keyPress = 2
+    case keyDown = 3
+    case keyUp = 4
+    case unicodeText = 5
+
+    var wireKind: String {
+        switch self {
+        case .releaseAll: "release_all"
+        case .modifiersSet: "modifiers_set"
+        case .keyPress: "key_press"
+        case .keyDown: "key_down"
+        case .keyUp: "key_up"
+        case .unicodeText: "unicode_text"
+        }
+    }
+
+    init?(wireKind: String) {
+        switch wireKind {
+        case "release_all": self = .releaseAll
+        case "modifiers_set": self = .modifiersSet
+        case "key_press": self = .keyPress
+        case "key_down": self = .keyDown
+        case "key_up": self = .keyUp
+        case "unicode_text": self = .unicodeText
+        default: return nil
+        }
+    }
+}
+
 struct ScreenKeyInputMessage: Codable, Equatable, Sendable {
     var kind: String
     var key: String?
     var keyCode: UInt16?
     var modifiers: [String]?
     var text: String?
+    var binaryModifierMask: ScreenModifierMask?
 
     enum CodingKeys: String, CodingKey {
         case kind
@@ -459,6 +634,112 @@ struct ScreenKeyInputMessage: Codable, Equatable, Sendable {
         case keyCode = "key_code"
         case modifiers
         case text
+    }
+
+    init(
+        kind: String,
+        key: String? = nil,
+        keyCode: UInt16? = nil,
+        modifiers: [String]? = nil,
+        text: String? = nil,
+        binaryModifierMask: ScreenModifierMask? = nil
+    ) {
+        self.kind = kind
+        self.key = key
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+        self.text = text
+        self.binaryModifierMask = binaryModifierMask
+    }
+
+    var resolvedModifiers: ScreenModifierMask {
+        if let binaryModifierMask {
+            return binaryModifierMask
+        }
+        return ScreenModifierMask.from(names: modifiers ?? [])
+    }
+
+    /// Compact binary layout for tag `0x15` (`binaryKeyInput`):
+    /// - `releaseAll` (0): `[0x15, 0x00]`
+    /// - `modifiersSet` (1): `[0x15, 0x01, modMask]`
+    /// - `keyPress`/`keyDown`/`keyUp` (2..4): `[0x15, kind, modMask, keyCodeHi, keyCodeLo, utf8Key...]`
+    ///   where `0xFFFF` means resolve from `utf8Key`.
+    /// - `unicodeText` (5): `[0x15, 0x05, utf8Text...]`
+    static func decodeBinary(from data: Data) -> ScreenKeyInputMessage? {
+        guard data.count >= 2 else { return nil }
+        let s = data.startIndex
+        guard data[s] == ScreenStreamMessageTag.binaryKeyInput.rawValue,
+              let binKind = ScreenBinaryKeyKind(rawValue: data[s + 1]) else {
+            return nil
+        }
+        switch binKind {
+        case .releaseAll:
+            return ScreenKeyInputMessage(kind: binKind.wireKind)
+        case .modifiersSet:
+            guard data.count >= 3 else { return nil }
+            return ScreenKeyInputMessage(
+                kind: binKind.wireKind,
+                binaryModifierMask: ScreenModifierMask(rawValue: data[s + 2] & 0x0F)
+            )
+        case .keyPress, .keyDown, .keyUp:
+            guard data.count >= 5 else { return nil }
+            let mask = ScreenModifierMask(rawValue: data[s + 2] & 0x0F)
+            let rawCode = data.readUInt16BE(at: s + 3)
+            let explicitCode: UInt16? = (rawCode == UInt16.max) ? nil : rawCode
+            let keyString: String?
+            if data.count > 5 {
+                guard let decoded = String(bytes: data[(s + 5)..<data.endIndex], encoding: .utf8),
+                      !decoded.isEmpty else {
+                    return nil
+                }
+                keyString = decoded
+            } else {
+                keyString = nil
+            }
+            return ScreenKeyInputMessage(
+                kind: binKind.wireKind,
+                key: keyString,
+                keyCode: explicitCode,
+                binaryModifierMask: mask
+            )
+        case .unicodeText:
+            guard data.count > 2,
+                  let text = String(bytes: data[(s + 2)..<data.endIndex], encoding: .utf8),
+                  !text.isEmpty else {
+                return nil
+            }
+            return ScreenKeyInputMessage(kind: binKind.wireKind, text: text)
+        }
+    }
+
+    func encodeBinary() -> Data? {
+        guard let binKind = ScreenBinaryKeyKind(wireKind: kind) else { return nil }
+        let mask = resolvedModifiers.rawValue & 0x0F
+        switch binKind {
+        case .releaseAll:
+            return Data([ScreenStreamMessageTag.binaryKeyInput.rawValue, binKind.rawValue])
+        case .modifiersSet:
+            return Data([ScreenStreamMessageTag.binaryKeyInput.rawValue, binKind.rawValue, mask])
+        case .keyPress, .keyDown, .keyUp:
+            let keyBytes = key.map { Array($0.utf8) } ?? []
+            var out = Data(capacity: 5 + keyBytes.count)
+            out.append(ScreenStreamMessageTag.binaryKeyInput.rawValue)
+            out.append(binKind.rawValue)
+            out.append(mask)
+            out.appendUInt16BE(keyCode ?? UInt16.max)
+            if !keyBytes.isEmpty {
+                out.append(contentsOf: keyBytes)
+            }
+            return out
+        case .unicodeText:
+            guard let text, !text.isEmpty else { return nil }
+            let utf8 = text.utf8
+            var out = Data(capacity: 2 + utf8.count)
+            out.append(ScreenStreamMessageTag.binaryKeyInput.rawValue)
+            out.append(binKind.rawValue)
+            out.append(contentsOf: utf8)
+            return out
+        }
     }
 }
 

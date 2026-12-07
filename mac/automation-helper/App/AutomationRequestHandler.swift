@@ -1,7 +1,7 @@
 import Foundation
 
 final class AutomationRequestHandler: @unchecked Sendable {
-    private static let defaultTerminalControlCacheTTL: TimeInterval = 15.0
+    private static let defaultTerminalControlCacheTTL: TimeInterval = 60.0
 
     private let validator: RequestValidator
     private let identity: HelperIdentity
@@ -35,14 +35,21 @@ final class AutomationRequestHandler: @unchecked Sendable {
     }
 
     func handle(data: Data, peerUID: uid_t) -> AutomationResponse {
-        let requestID = AutomationRequest.requestID(in: data)
         do {
             let request = try validator.validate(data, peerUID: peerUID)
             return handle(request)
         } catch let error as AutomationValidationError {
-            return .failure(requestID: requestID, helper: identity, code: error.code)
+            return .failure(
+                requestID: AutomationRequest.requestID(in: data),
+                helper: identity,
+                code: error.code
+            )
         } catch {
-            return .failure(requestID: requestID, helper: identity, code: .internalError)
+            return .failure(
+                requestID: AutomationRequest.requestID(in: data),
+                helper: identity,
+                code: .internalError
+            )
         }
     }
 
@@ -210,6 +217,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
                 text: text,
                 bracketedPaste: bracketedPaste
             )
+            recordVerifiedTerminalControl(at: now())
             return .success(
                 requestID: request.requestID,
                 helper: identity,
@@ -230,6 +238,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
         }
         do {
             try terminal.typeSegments(tty: tty, segments: segments)
+            recordVerifiedTerminalControl(at: now())
             return .success(
                 requestID: request.requestID,
                 helper: identity,
@@ -262,6 +271,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
         }
         do {
             try terminal.sendSpecialKey(tty: tty, key: key)
+            recordVerifiedTerminalControl(at: now())
             return .success(
                 requestID: request.requestID,
                 helper: identity,
@@ -285,6 +295,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
                 command: command,
                 ownershipMarker: ownershipMarker
             )
+            recordVerifiedTerminalControl(at: now())
             return .success(
                 requestID: request.requestID,
                 helper: identity,
@@ -306,6 +317,7 @@ final class AutomationRequestHandler: @unchecked Sendable {
         }
         do {
             try terminal.closeOwnedSession(tty: tty, ownershipMarker: ownershipMarker)
+            recordVerifiedTerminalControl(at: now())
             return .success(
                 requestID: request.requestID,
                 helper: identity,
@@ -505,14 +517,10 @@ final class AutomationRequestHandler: @unchecked Sendable {
             return .failure(requestID: request.requestID, helper: identity, code: .helperUnavailable)
         }
         let catalog = screenSessions.listSources()
-        guard let encoded = try? JSONEncoder().encode(catalog),
-              let jsonVal = try? JSONDecoder().decode(JSONValue.self, from: encoded) else {
-            return .failure(requestID: request.requestID, helper: identity, code: .internalError)
-        }
         return .success(
             requestID: request.requestID,
             helper: identity,
-            result: ["screen_sources": jsonVal]
+            result: ["screen_sources": catalog.jsonValue()]
         )
     }
 
@@ -527,14 +535,10 @@ final class AutomationRequestHandler: @unchecked Sendable {
             switch arguments.action {
             case "start":
                 let receipt = try screenSessions.startSession(request: arguments)
-                guard let data = try? JSONEncoder().encode(receipt),
-                      let val = try? JSONDecoder().decode(JSONValue.self, from: data) else {
-                    return .failure(requestID: request.requestID, helper: identity, code: .internalError)
-                }
                 return .success(
                     requestID: request.requestID,
                     helper: identity,
-                    result: ["screen_session": val],
+                    result: ["screen_session": receipt.jsonValue()],
                     mutationOutcome: .confirmed
                 )
             case "upgrade_control":
@@ -547,14 +551,10 @@ final class AutomationRequestHandler: @unchecked Sendable {
                     installID: arguments.installID,
                     promptPermissions: arguments.promptPermissions ?? false
                 )
-                guard let data = try? JSONEncoder().encode(receipt),
-                      let val = try? JSONDecoder().decode(JSONValue.self, from: data) else {
-                    return .failure(requestID: request.requestID, helper: identity, code: .internalError)
-                }
                 return .success(
                     requestID: request.requestID,
                     helper: identity,
-                    result: ["screen_control": val],
+                    result: ["screen_control": receipt.jsonValue()],
                     mutationOutcome: .confirmed
                 )
             case "downgrade_view":
@@ -566,14 +566,10 @@ final class AutomationRequestHandler: @unchecked Sendable {
                     deviceID: arguments.deviceID,
                     installID: arguments.installID
                 )
-                guard let data = try? JSONEncoder().encode(receipt),
-                      let val = try? JSONDecoder().decode(JSONValue.self, from: data) else {
-                    return .failure(requestID: request.requestID, helper: identity, code: .internalError)
-                }
                 return .success(
                     requestID: request.requestID,
                     helper: identity,
-                    result: ["screen_control": val],
+                    result: ["screen_control": receipt.jsonValue()],
                     mutationOutcome: .confirmed
                 )
             case "stop":
@@ -591,14 +587,10 @@ final class AutomationRequestHandler: @unchecked Sendable {
                 let catalog = screenSessions.requestScreenPermissions(
                     openSettings: arguments.promptPermissions ?? true
                 )
-                guard let data = try? JSONEncoder().encode(catalog),
-                      let val = try? JSONDecoder().decode(JSONValue.self, from: data) else {
-                    return .failure(requestID: request.requestID, helper: identity, code: .internalError)
-                }
                 return .success(
                     requestID: request.requestID,
                     helper: identity,
-                    result: ["screen_sources": val],
+                    result: ["screen_sources": catalog.jsonValue()],
                     mutationOutcome: .confirmed
                 )
             default:
@@ -619,6 +611,74 @@ final class AutomationRequestHandler: @unchecked Sendable {
                 mutationOutcome: .failedBeforeMutation
             )
         }
+    }
+}
+
+private extension ShareableDisplayDescriptor {
+    func jsonValue() -> JSONValue {
+        .object([
+            "display_id": .number(Double(displayID)),
+            "title": .string(title),
+            "width_pt": .number(Double(widthPt)),
+            "height_pt": .number(Double(heightPt)),
+            "backing_scale": .number(backingScale),
+            "is_main": .bool(isMain),
+        ])
+    }
+}
+
+private extension ShareableWindowDescriptor {
+    func jsonValue() -> JSONValue {
+        .object([
+            "window_id": .number(Double(windowID)),
+            "title": .string(title),
+            "app_name": .string(appName),
+            "bundle_id": .string(bundleID),
+            "width_pt": .number(Double(widthPt)),
+            "height_pt": .number(Double(heightPt)),
+            "owner_pid": .number(Double(ownerPID)),
+            "is_on_screen": .bool(isOnScreen),
+        ])
+    }
+}
+
+private extension ScreenSourcesCatalog {
+    func jsonValue() -> JSONValue {
+        .object([
+            "screen_recording_state": .string(screenRecordingState),
+            "accessibility_state": .string(accessibilityState),
+            "post_event_state": .string(postEventState),
+            "mac_locked": .bool(macLocked),
+            "displays": .array(displays.map { $0.jsonValue() }),
+            "windows": .array(windows.map { $0.jsonValue() }),
+        ])
+    }
+}
+
+private extension ScreenSessionStartReceipt {
+    func jsonValue() -> JSONValue {
+        var dict: [String: JSONValue] = [
+            "session_id": .string(sessionID),
+            "ticket": .string(ticket),
+            "expires_at_ms": .number(Double(expiresAtEpochMs)),
+            "media_socket_path": .string(mediaSocketPath),
+            "control_mode": .string(controlMode),
+        ]
+        if let inputTicket {
+            dict["input_ticket"] = .string(inputTicket)
+        }
+        return .object(dict)
+    }
+}
+
+private extension ScreenSessionControlReceipt {
+    func jsonValue() -> JSONValue {
+        .object([
+            "session_id": .string(sessionID),
+            "control_mode": .string(controlMode),
+            "accessibility_state": .string(accessibilityState),
+            "post_event_state": .string(postEventState),
+        ])
     }
 }
 

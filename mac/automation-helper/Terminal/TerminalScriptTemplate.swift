@@ -20,21 +20,29 @@ struct TerminalScriptTemplate: Sendable {
     // macOS gives that tty to the next tab that opens. So a tab is a session's
     // only while a process runs in it. Measured on macOS 26.4: the finished
     // tab reports no processes, the live one four.
+    // All scanning templates fetch `tty of every tab of every window` in a single
+    // bulk Apple Event instead of issuing per-tab IPC queries.
     static let readTerminalTab = TerminalScriptTemplate(
         handler: "readTerminalTab",
         source: """
         on readTerminalTab(targetTTY)
             tell application id "com.apple.Terminal"
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        if (tty of t as text) is targetTTY and (count of (processes of t)) is greater than 0 then
-                            set terminalHistory to (history of t as text)
-                            set wasTruncated to false
-                            if (length of terminalHistory) > 65536 then
-                                set terminalHistory to text -65536 thru -1 of terminalHistory
-                                set wasTruncated to true
+                if (count of windows) is 0 then return {"no_window"}
+                set allTTYs to tty of every tab of every window
+                repeat with wi from 1 to count of allTTYs
+                    set winTTYs to item wi of allTTYs
+                    repeat with ti from 1 to count of winTTYs
+                        if (item ti of winTTYs as text) is targetTTY then
+                            set t to tab ti of window wi
+                            if (count of (processes of t)) is greater than 0 then
+                                set terminalHistory to (history of t as text)
+                                set wasTruncated to false
+                                if (length of terminalHistory) > 65536 then
+                                    set terminalHistory to text -65536 thru -1 of terminalHistory
+                                    set wasTruncated to true
+                                end if
+                                return {"ok", (number of rows of t as text), (number of columns of t as text), terminalHistory, (wasTruncated as text)}
                             end if
-                            return {"ok", (number of rows of t as text), (number of columns of t as text), terminalHistory, (wasTruncated as text)}
                         end if
                     end repeat
                 end repeat
@@ -44,15 +52,45 @@ struct TerminalScriptTemplate: Sendable {
         """
     )
 
+    static let readCachedTerminalTab = TerminalScriptTemplate(
+        handler: "readCachedTerminalTab",
+        source: """
+        on readCachedTerminalTab(targetTTY, windowIDText, tabIndexText)
+            tell application id "com.apple.Terminal"
+                try
+                    set w to window id (windowIDText as integer)
+                    set t to tab (tabIndexText as integer) of w
+                    if (tty of t as text) is targetTTY and (count of (processes of t)) is greater than 0 then
+                        set terminalHistory to (history of t as text)
+                        set wasTruncated to false
+                        if (length of terminalHistory) > 65536 then
+                            set terminalHistory to text -65536 thru -1 of terminalHistory
+                            set wasTruncated to true
+                        end if
+                        return {"ok", (number of rows of t as text), (number of columns of t as text), terminalHistory, (wasTruncated as text)}
+                    end if
+                end try
+            end tell
+            return {"miss"}
+        end readCachedTerminalTab
+        """
+    )
+
     static let inspectTerminalTab = TerminalScriptTemplate(
         handler: "inspectTerminalTab",
         source: """
         on inspectTerminalTab(targetTTY)
             tell application id "com.apple.Terminal"
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        if (tty of t as text) is targetTTY and (count of (processes of t)) is greater than 0 then
-                            return {"ok", (tty of t as text), (custom title of t as text)}
+                if (count of windows) is 0 then return {"no_window"}
+                set allTTYs to tty of every tab of every window
+                repeat with wi from 1 to count of allTTYs
+                    set winTTYs to item wi of allTTYs
+                    repeat with ti from 1 to count of winTTYs
+                        if (item ti of winTTYs as text) is targetTTY then
+                            set t to tab ti of window wi
+                            if (count of (processes of t)) is greater than 0 then
+                                return {"ok", (tty of t as text), (custom title of t as text)}
+                            end if
                         end if
                     end repeat
                 end repeat
@@ -67,23 +105,80 @@ struct TerminalScriptTemplate: Sendable {
         source: """
         on sendTerminalText(targetTTY, payload)
             tell application id "com.apple.Terminal"
-                set targetTab to missing value
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        if (tty of t as text) is targetTTY and (count of (processes of t)) is greater than 0 then
-                            set targetTab to t
-                            exit repeat
+                if (count of windows) is 0 then return {"no_window"}
+                set allTTYs to tty of every tab of every window
+                repeat with wi from 1 to count of allTTYs
+                    set winTTYs to item wi of allTTYs
+                    repeat with ti from 1 to count of winTTYs
+                        if (item ti of winTTYs as text) is targetTTY then
+                            set w to window wi
+                            set t to tab ti of w
+                            if (count of (processes of t)) is greater than 0 then
+                                do script payload in t
+                                return {"ok", (id of w as text), (ti as text)}
+                            end if
                         end if
                     end repeat
-                    if targetTab is not missing value then exit repeat
                 end repeat
-                if targetTab is missing value then return "no_window"
-                do script payload in targetTab
-                delay 0.45
-                do script "" in targetTab
-                return "ok"
             end tell
+            return {"no_window"}
         end sendTerminalText
+        """
+    )
+
+    static let submitTerminalText = TerminalScriptTemplate(
+        handler: "submitTerminalText",
+        source: """
+        on submitTerminalText(targetTTY, windowIDText, tabIndexText)
+            tell application id "com.apple.Terminal"
+                if windowIDText is not "" and tabIndexText is not "" and tabIndexText is not "0" then
+                    try
+                        set w to window id (windowIDText as integer)
+                        set t to tab (tabIndexText as integer) of w
+                        if (tty of t as text) is targetTTY and (count of (processes of t)) is greater than 0 then
+                            do script "" in t
+                            return "ok"
+                        end if
+                    end try
+                end if
+                if (count of windows) is 0 then return "no_window"
+                set allTTYs to tty of every tab of every window
+                repeat with wi from 1 to count of allTTYs
+                    set winTTYs to item wi of allTTYs
+                    repeat with ti from 1 to count of winTTYs
+                        if (item ti of winTTYs as text) is targetTTY then
+                            set t to tab ti of window wi
+                            if (count of (processes of t)) is greater than 0 then
+                                do script "" in t
+                                return "ok"
+                            end if
+                        end if
+                    end repeat
+                end repeat
+            end tell
+            return "no_window"
+        end submitTerminalText
+        """
+    )
+
+    static let selectCachedTerminalTab = TerminalScriptTemplate(
+        handler: "selectCachedTerminalTab",
+        source: """
+        on selectCachedTerminalTab(targetTTY, windowIDText, tabIndexText)
+            tell application id "com.apple.Terminal"
+                try
+                    set w to window id (windowIDText as integer)
+                    set t to tab (tabIndexText as integer) of w
+                    if (tty of t as text) is targetTTY and (count of (processes of t)) is greater than 0 then
+                        activate
+                        set index of w to 1
+                        set selected tab of w to t
+                        return "ok"
+                    end if
+                end try
+            end tell
+            return "miss"
+        end selectCachedTerminalTab
         """
     )
 
@@ -92,13 +187,20 @@ struct TerminalScriptTemplate: Sendable {
         source: """
         on selectTerminalTab(targetTTY)
             tell application id "com.apple.Terminal"
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        if (tty of t as text) is targetTTY and (count of (processes of t)) is greater than 0 then
-                            activate
-                            set index of w to 1
-                            set selected tab of w to t
-                            return "ok"
+                if (count of windows) is 0 then return "no_window"
+                set allTTYs to tty of every tab of every window
+                repeat with wi from 1 to count of allTTYs
+                    set winTTYs to item wi of allTTYs
+                    repeat with ti from 1 to count of winTTYs
+                        if (item ti of winTTYs as text) is targetTTY then
+                            set w to window wi
+                            set t to tab ti of w
+                            if (count of (processes of t)) is greater than 0 then
+                                activate
+                                set index of w to 1
+                                set selected tab of w to t
+                                return "ok"
+                            end if
                         end if
                     end repeat
                 end repeat
@@ -113,26 +215,31 @@ struct TerminalScriptTemplate: Sendable {
         source: """
         on selectTerminalTabForInput(targetTTY)
             tell application id "com.apple.Terminal"
+                if (count of windows) is 0 then return {"no_window"}
                 set matchCount to 0
                 set targetWindow to missing value
                 set targetTab to missing value
                 set targetWindowID to ""
                 set targetTabIndex to 0
-                repeat with w in windows
-                    set currentTabIndex to 0
-                    repeat with t in tabs of w
-                        set currentTabIndex to currentTabIndex + 1
-                        if (tty of t as text) is targetTTY and (count of (processes of t)) is greater than 0 then
-                            set matchCount to matchCount + 1
-                            set targetWindow to w
-                            set targetTab to t
-                            set targetWindowID to (id of w as text)
-                            set targetTabIndex to currentTabIndex
+                set allTTYs to tty of every tab of every window
+                repeat with wi from 1 to count of allTTYs
+                    set winTTYs to item wi of allTTYs
+                    repeat with ti from 1 to count of winTTYs
+                        if (item ti of winTTYs as text) is targetTTY then
+                            set w to window wi
+                            set t to tab ti of w
+                            if (count of (processes of t)) is greater than 0 then
+                                set matchCount to matchCount + 1
+                                if matchCount is greater than 1 then return {"ambiguous_window"}
+                                set targetWindow to w
+                                set targetTab to t
+                                set targetWindowID to (id of w as text)
+                                set targetTabIndex to ti
+                            end if
                         end if
                     end repeat
                 end repeat
                 if matchCount is 0 then return {"no_window"}
-                if matchCount is greater than 1 then return {"ambiguous_window"}
                 activate
                 set index of targetWindow to 1
                 set selected tab of targetWindow to targetTab
@@ -150,8 +257,15 @@ struct TerminalScriptTemplate: Sendable {
                 activate
                 set newTab to do script commandText
                 set custom title of newTab to ownershipMarker
-                delay 0.25
-                return {"ok", (tty of newTab as text)}
+                set tabTTY to ""
+                repeat 6 times
+                    try
+                        set tabTTY to (tty of newTab as text)
+                    end try
+                    if tabTTY starts with "/dev/ttys" then exit repeat
+                    delay 0.05
+                end repeat
+                return {"ok", tabTTY}
             end tell
         end startPairlingSession
         """
@@ -162,9 +276,13 @@ struct TerminalScriptTemplate: Sendable {
         source: """
         on closePairlingSession(targetTTY, ownershipMarker)
             tell application id "com.apple.Terminal"
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        if (tty of t as text) is targetTTY then
+                if (count of windows) is 0 then return "no_window"
+                set allTTYs to tty of every tab of every window
+                repeat with wi from 1 to count of allTTYs
+                    set winTTYs to item wi of allTTYs
+                    repeat with ti from 1 to count of winTTYs
+                        if (item ti of winTTYs as text) is targetTTY then
+                            set t to tab ti of window wi
                             if (custom title of t as text) is not ownershipMarker then
                                 return "ownership_mismatch"
                             end if
@@ -203,7 +321,7 @@ protocol TerminalScriptExecuting {
 }
 
 final class SystemTerminalScriptExecutor: TerminalScriptExecuting {
-    private static let maxCachedScripts = 16
+    private static let maxCachedScripts = 24
     private let lock = NSLock()
     private var compiledScripts: [String: NSAppleScript] = [:]
     private var cacheOrder: [String] = []

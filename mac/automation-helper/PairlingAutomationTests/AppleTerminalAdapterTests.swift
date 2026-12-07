@@ -84,7 +84,9 @@ final class AppleTerminalAdapterTests: XCTestCase {
 
     func testSendTextUsesBracketedPasteForOrdinaryInput() throws {
         let executor = FakeTerminalScriptExecutor()
-        let adapter = makeAdapter(executor: executor)
+        executor.results["sendTerminalText"] = .list(["ok", "101", "2"])
+        var observedDelays: [TimeInterval] = []
+        let adapter = makeAdapter(executor: executor, sleepHandler: { observedDelays.append($0) })
 
         try adapter.sendText(
             tty: "/dev/ttys001",
@@ -92,10 +94,15 @@ final class AppleTerminalAdapterTests: XCTestCase {
             bracketedPaste: true
         )
 
+        XCTAssertEqual(observedDelays, [AppleTerminalAdapter.defaultSendTextSubmitDelaySeconds])
         XCTAssertEqual(executor.invocations, [
             .init(
                 handler: "sendTerminalText",
                 arguments: ["/dev/ttys001", "\u{1B}[200~hello\nworld\u{1B}[201~"]
+            ),
+            .init(
+                handler: "submitTerminalText",
+                arguments: ["/dev/ttys001", "101", "2"]
             ),
         ])
     }
@@ -110,10 +117,16 @@ final class AppleTerminalAdapterTests: XCTestCase {
             bracketedPaste: false
         )
 
-        XCTAssertEqual(executor.invocations.last, .init(
-            handler: "sendTerminalText",
-            arguments: ["/dev/ttys001", "/model"]
-        ))
+        XCTAssertEqual(executor.invocations, [
+            .init(
+                handler: "sendTerminalText",
+                arguments: ["/dev/ttys001", "/model"]
+            ),
+            .init(
+                handler: "submitTerminalText",
+                arguments: ["/dev/ttys001", "", "0"]
+            ),
+        ])
     }
 
     func testSendTextHonorsDaemonBracketingDecisionForSlashPrefixedPath() throws {
@@ -126,12 +139,16 @@ final class AppleTerminalAdapterTests: XCTestCase {
             bracketedPaste: true
         )
 
-        XCTAssertEqual(executor.invocations.last, .init(
+        XCTAssertEqual(executor.invocations.first, .init(
             handler: "sendTerminalText",
             arguments: [
                 "/dev/ttys001",
                 "\u{1B}[200~/tmp/pairling.png - feedback\u{1B}[201~",
             ]
+        ))
+        XCTAssertEqual(executor.invocations.last, .init(
+            handler: "submitTerminalText",
+            arguments: ["/dev/ttys001", "", "0"]
         ))
     }
 
@@ -366,11 +383,107 @@ final class AppleTerminalAdapterTests: XCTestCase {
         XCTAssertEqual(snapshot.columns, 80)
     }
 
-    private func makeAdapter(executor: FakeTerminalScriptExecutor) -> AppleTerminalAdapter {
+    func testSendSpecialKeyReusesFrontmostCacheAndCachedWindowLocation() throws {
+        final class FakeFrontmostChecker: FrontmostApplicationChecking {
+            var isFrontmost = true
+            func isTerminalFrontmost(processIdentifier _: pid_t) -> Bool { isFrontmost }
+        }
+
+        let executor = FakeTerminalScriptExecutor()
+        executor.results["selectTerminalTabForInput"] = .list(["ok", "/dev/ttys001", "77", "3"])
+        executor.results["selectCachedTerminalTab"] = .string("ok")
+        let keyPoster = FakeTerminalKeyPoster()
+        let frontmost = FakeFrontmostChecker()
+        var currentTime = Date(timeIntervalSince1970: 1_000)
+        let adapter = AppleTerminalAdapter(
+            scriptExecutor: executor,
+            processFinder: FakeTerminalProcessFinder(processIdentifier: 42),
+            keyPoster: keyPoster,
+            textPoster: FakeTerminalTextPoster(),
+            frontmostChecker: frontmost,
+            now: { currentTime },
+            tabSelectionCacheTTL: 2.0,
+            sleepHandler: { _ in }
+        )
+
+        // Populate cached windowID/tabIndex via typeSegments.
+        try adapter.typeSegments(tty: "/dev/ttys001", segments: [.key("down")])
+        XCTAssertEqual(executor.invocations.count, 1)
+
+        // Repeated special key while Terminal stays frontmost skips AppleScript entirely.
+        currentTime = currentTime.addingTimeInterval(0.5)
+        try adapter.sendSpecialKey(tty: "/dev/ttys001", key: "enter")
+        XCTAssertEqual(executor.invocations.count, 1)
+
+        // After Terminal loses focus, sendSpecialKey tries O(1) selectCachedTerminalTab first.
+        frontmost.isFrontmost = false
+        try adapter.sendSpecialKey(tty: "/dev/ttys001", key: "up")
+        XCTAssertEqual(executor.invocations.last, .init(
+            handler: "selectCachedTerminalTab",
+            arguments: ["/dev/ttys001", "77", "3"]
+        ))
+
+        // If cached tab reports "miss", it falls back cleanly to selectTerminalTab.
+        executor.results["selectCachedTerminalTab"] = .string("miss")
+        try adapter.sendSpecialKey(tty: "/dev/ttys001", key: "escape")
+        XCTAssertEqual(executor.invocations.suffix(2), [
+            .init(handler: "selectCachedTerminalTab", arguments: ["/dev/ttys001", "77", "3"]),
+            .init(handler: "selectTerminalTab", arguments: ["/dev/ttys001"]),
+        ])
+    }
+
+    func testReadTabTruncatesUTF8OnScalarBoundaryWithoutReplacementChars() throws {
+        let executor = FakeTerminalScriptExecutor()
+        // 4-byte emoji repeated across the 64 KiB boundary (16,384 * 4 = 65,536; prefix 1 ASCII byte
+        // so naive byte-suffix slicing would land inside a 4-byte UTF-8 sequence).
+        let emoji = "🚀"
+        let repeated = "a" + String(repeating: emoji, count: PairlingAutomationConstants.maximumTabContentBytes / 4 + 2)
+        executor.results["readTerminalTab"] = .list(["ok", "24", "80", repeated, "false"])
+        let adapter = makeAdapter(executor: executor)
+
+        let snapshot = try adapter.readTab(tty: "/dev/ttys001")
+
+        XCTAssertTrue(snapshot.truncated)
+        XCTAssertLessThanOrEqual(snapshot.history.utf8.count, PairlingAutomationConstants.maximumTabContentBytes)
+        XCTAssertFalse(snapshot.history.contains("\u{FFFD}"))
+        XCTAssertTrue(snapshot.history.hasPrefix(emoji))
+    }
+
+    func testSendTextAllowsAnotherTabToRunDuringSubmitDelay() throws {
+        let executor = FakeTerminalScriptExecutor()
+        executor.results["sendTerminalText"] = .list(["ok", "55", "1"])
+        executor.results["readTerminalTab"] = .list(["ok", "24", "80", "other", "false"])
+        var nestedSnapshot: TerminalTabSnapshot?
+        var adapterRef: AppleTerminalAdapter?
+        let adapter = AppleTerminalAdapter(
+            scriptExecutor: executor,
+            processFinder: FakeTerminalProcessFinder(processIdentifier: 42),
+            keyPoster: FakeTerminalKeyPoster(),
+            sleepHandler: { _ in
+                nestedSnapshot = try? adapterRef?.readTab(tty: "/dev/ttys002")
+            }
+        )
+        adapterRef = adapter
+
+        try adapter.sendText(tty: "/dev/ttys001", text: "ls", bracketedPaste: false)
+
+        XCTAssertEqual(nestedSnapshot?.history, "other")
+        XCTAssertEqual(executor.invocations.map(\.handler), [
+            "sendTerminalText",
+            "readTerminalTab",
+            "submitTerminalText",
+        ])
+    }
+
+    private func makeAdapter(
+        executor: FakeTerminalScriptExecutor,
+        sleepHandler: @escaping (TimeInterval) -> Void = { _ in }
+    ) -> AppleTerminalAdapter {
         AppleTerminalAdapter(
             scriptExecutor: executor,
             processFinder: FakeTerminalProcessFinder(processIdentifier: 42),
-            keyPoster: FakeTerminalKeyPoster()
+            keyPoster: FakeTerminalKeyPoster(),
+            sleepHandler: sleepHandler
         )
     }
 }

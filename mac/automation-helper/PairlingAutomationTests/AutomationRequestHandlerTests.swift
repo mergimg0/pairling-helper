@@ -346,6 +346,113 @@ final class AutomationRequestHandlerTests: XCTestCase {
         XCTAssertEqual(terminal.probeCalls, 1)
     }
 
+    func testActiveTerminalMutationsRefreshControlCacheWithoutReprobing() throws {
+        let permissions = HandlerPermissionService(readiness: makeReadiness(granted: true))
+        let terminal = HandlerTerminal()
+        let probeStore = HandlerProbeEvidenceStore()
+        var currentTime = timestamp
+        let handler = AutomationRequestHandler(
+            validator: RequestValidator(
+                localSecret: localSecret,
+                ownerUID: ownerUID,
+                capabilityStore: HandlerCapabilityStore(result: .missing),
+                now: { currentTime }
+            ),
+            identity: HelperIdentity(
+                bundleID: PairlingAutomationConstants.expectedBundleID,
+                version: "test",
+                executablePath: "/test/PairlingAutomation"
+            ),
+            permissions: permissions,
+            terminal: terminal,
+            probeEvidence: probeStore,
+            now: { currentTime },
+            terminalControlCacheTTL: 10.0
+        )
+
+        let payload = try request(
+            operation: .sendSpecialKey,
+            arguments: .specialKey(SpecialKeyArguments(tty: "/dev/ttys8", key: "enter"))
+        )
+        XCTAssertTrue(handler.handle(data: payload, peerUID: ownerUID).ok)
+        XCTAssertEqual(terminal.probeCalls, 1)
+
+        // Advance 7s twice (14s > 10s TTL from start, but each step < 10s since last verified mutation).
+        currentTime = currentTime.addingTimeInterval(7.0)
+        XCTAssertTrue(handler.handle(data: payload, peerUID: ownerUID).ok)
+        currentTime = currentTime.addingTimeInterval(7.0)
+        XCTAssertTrue(handler.handle(data: payload, peerUID: ownerUID).ok)
+        XCTAssertEqual(terminal.probeCalls, 1)
+
+        // Going idle past TTL triggers a fresh probe.
+        currentTime = currentTime.addingTimeInterval(11.0)
+        XCTAssertTrue(handler.handle(data: payload, peerUID: ownerUID).ok)
+        XCTAssertEqual(terminal.probeCalls, 2)
+    }
+
+    func testScreenCatalogDirectJSONValueMatchesExpectedSchema() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pairling-handler-screen-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let sessionManager = ScreenStreamSessionManager(
+            root: tempRoot,
+            lockMonitor: MacSessionLockMonitor(startMonitoring: false, evaluateSnapshot: { false }),
+            startCaptureEnabled: false,
+            sourceEnumerator: { _ in
+                ScreenSourcesCatalog(
+                    screenRecordingState: "granted",
+                    accessibilityState: "granted",
+                    postEventState: "not_granted",
+                    macLocked: false,
+                    displays: [
+                        ShareableDisplayDescriptor(
+                            displayID: 7,
+                            title: "Studio Display",
+                            widthPt: 2560,
+                            heightPt: 1440,
+                            backingScale: 2.0,
+                            isMain: true
+                        ),
+                    ],
+                    windows: []
+                )
+            }
+        )
+        let handler = AutomationRequestHandler(
+            validator: RequestValidator(
+                localSecret: localSecret,
+                ownerUID: ownerUID,
+                capabilityStore: HandlerCapabilityStore(result: .missing),
+                now: { self.timestamp }
+            ),
+            identity: HelperIdentity(
+                bundleID: PairlingAutomationConstants.expectedBundleID,
+                version: "test",
+                executablePath: "/test/PairlingAutomation"
+            ),
+            permissions: HandlerPermissionService(readiness: makeReadiness(granted: true)),
+            terminal: HandlerTerminal(),
+            probeEvidence: HandlerProbeEvidenceStore(),
+            screenSessions: sessionManager,
+            now: { self.timestamp }
+        )
+
+        let resp = handler.handle(data: try request(operation: .listScreenSources, arguments: .none), peerUID: ownerUID)
+        XCTAssertTrue(resp.ok)
+        guard case let .object(sources)? = resp.result?["screen_sources"],
+              case let .array(displays)? = sources["displays"],
+              case let .object(firstDisplay)? = displays.first else {
+            return XCTFail("Expected structured screen_sources payload.")
+        }
+        XCTAssertEqual(sources["screen_recording_state"], .string("granted"))
+        XCTAssertEqual(sources["post_event_state"], .string("not_granted"))
+        XCTAssertEqual(firstDisplay["display_id"], .number(7))
+        XCTAssertEqual(firstDisplay["title"], .string("Studio Display"))
+        XCTAssertEqual(firstDisplay["is_main"], .bool(true))
+    }
+
     private func makeHandler(
         capabilities: SetupCapabilityValidation,
         permissions: any TerminalPermissionServicing,

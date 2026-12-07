@@ -559,4 +559,435 @@ final class ScreenStreamingHelperTests: XCTestCase {
         XCTAssertEqual(receipt.inputTicket?.hasPrefix("scr_"), true)
         XCTAssertNotEqual(receipt.ticket, receipt.inputTicket)
     }
+
+    func testCaptureConfigTrackerDefersAppliedROIUntilAsyncCompletion() throws {
+        var tracker = ScreenCaptureConfigTracker()
+        let initial = ScreenCaptureConfigTracker.Snapshot(
+            widthPx: 1512,
+            heightPx: 982,
+            fps: 30,
+            use444: false,
+            sourceROINorm: .full
+        )
+        tracker.reset(to: initial)
+
+        let leftROI = NormalizedRect(x: 0.0, y: 0.0, width: 0.5, height: 1.0)
+        var leftSnap = initial
+        leftSnap.sourceROINorm = leftROI
+
+        let gen1 = try XCTUnwrap(tracker.beginUpdate(to: leftSnap))
+        // In-flight frames before completion must still see `.full`, not `leftROI`.
+        XCTAssertEqual(tracker.applied.sourceROINorm, .full)
+        // Duplicate request while in flight is suppressed.
+        XCTAssertNil(tracker.beginUpdate(to: leftSnap))
+
+        let rightROI = NormalizedRect(x: 0.5, y: 0.0, width: 0.5, height: 1.0)
+        var rightSnap = initial
+        rightSnap.sourceROINorm = rightROI
+        let gen2 = try XCTUnwrap(tracker.beginUpdate(to: rightSnap))
+        XCTAssertEqual(tracker.applied.sourceROINorm, .full)
+
+        // Newer completion wins; stale out-of-order completion is ignored.
+        XCTAssertTrue(tracker.completeUpdate(generation: gen2, snapshot: rightSnap, succeeded: true))
+        XCTAssertEqual(tracker.applied.sourceROINorm, rightROI)
+        XCTAssertFalse(tracker.completeUpdate(generation: gen1, snapshot: leftSnap, succeeded: true))
+        XCTAssertEqual(tracker.applied.sourceROINorm, rightROI)
+
+        // Failed latest update reverts `pending` so retries are accepted.
+        let gen3 = try XCTUnwrap(tracker.beginUpdate(to: leftSnap))
+        XCTAssertFalse(tracker.completeUpdate(generation: gen3, snapshot: leftSnap, succeeded: false))
+        XCTAssertEqual(tracker.applied.sourceROINorm, rightROI)
+        XCTAssertNotNil(tracker.beginUpdate(to: leftSnap))
+    }
+
+    func testMarkNextCapturedFrameAsKeyframeDoesNotEmitStaleFrame() {
+        let lock = NSLock()
+        nonisolated(unsafe) var emittedCount = 0
+        let encoder = HardwareScreenEncoder(preferredCodec: .hevc) { _ in
+            lock.lock()
+            emittedCount += 1
+            lock.unlock()
+        }
+        encoder.markNextCapturedFrameAsKeyframe()
+        XCTAssertTrue(encoder.isNextFrameForcedKeyframeForTesting)
+        lock.lock()
+        let count = emittedCount
+        lock.unlock()
+        XCTAssertEqual(count, 0)
+    }
+
+    func testVideoSlotProtectsQueuedKeyframeAndFramedReaderHandlesCoalescedBurst() throws {
+        // 1. Slot replacement truth table: P-frame must never overwrite a queued IDR keyframe.
+        let pOverI = LatestOnlyMediaConnection.resolveVideoSlotReplacement(
+            existingIsKeyframe: true,
+            incomingIsKeyframe: false
+        )
+        XCTAssertTrue(pOverI.keepExisting)
+        XCTAssertTrue(pOverI.triggerRecovery)
+
+        let iOverP = LatestOnlyMediaConnection.resolveVideoSlotReplacement(
+            existingIsKeyframe: false,
+            incomingIsKeyframe: true
+        )
+        XCTAssertFalse(iOverP.keepExisting)
+        XCTAssertFalse(iOverP.triggerRecovery)
+
+        let iOverI = LatestOnlyMediaConnection.resolveVideoSlotReplacement(
+            existingIsKeyframe: true,
+            incomingIsKeyframe: true
+        )
+        XCTAssertFalse(iOverI.keepExisting)
+        XCTAssertFalse(iOverI.triggerRecovery)
+
+        let pOverP = LatestOnlyMediaConnection.resolveVideoSlotReplacement(
+            existingIsKeyframe: false,
+            incomingIsKeyframe: false
+        )
+        XCTAssertFalse(pOverP.keepExisting)
+        XCTAssertTrue(pOverP.triggerRecovery)
+
+        // 2. Buffered reader decodes multiple length-prefixed frames delivered in one socket send().
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let conn = LatestOnlyMediaConnection(fileDescriptor: fds[0])
+        defer {
+            conn.close()
+            _ = Darwin.close(fds[1])
+        }
+
+        let expectedCount = 8
+        let allReceived = expectation(description: "all coalesced frames received")
+        let lock = NSLock()
+        nonisolated(unsafe) var received: [Data] = []
+        conn.onInboundFrame = { payload in
+            lock.lock()
+            received.append(payload)
+            let done = (received.count == expectedCount)
+            lock.unlock()
+            if done { allReceived.fulfill() }
+        }
+        conn.startReading()
+
+        var coalesced = Data()
+        for idx in 0..<expectedCount {
+            let body = Data([ScreenStreamMessageTag.pointerInput.rawValue, UInt8(idx), 0xAA, 0xBB])
+            coalesced.appendUInt32BE(UInt32(body.count))
+            coalesced.append(body)
+        }
+        let sent = coalesced.withUnsafeBytes { Darwin.send(fds[1], $0.baseAddress, coalesced.count, 0) }
+        XCTAssertEqual(sent, coalesced.count)
+
+        wait(for: [allReceived], timeout: 2.0)
+        lock.lock()
+        let snapshot = received
+        lock.unlock()
+        XCTAssertEqual(snapshot.count, expectedCount)
+        XCTAssertEqual(snapshot.first?[1], 0)
+        XCTAssertEqual(snapshot.last?[1], UInt8(expectedCount - 1))
+    }
+
+    func testPreFramedPooledVideoBufferEncodingAndRecycling() throws {
+        let avcc = Data(repeating: 0xAB, count: 6 * 1024)
+        let header = ScreenVideoFrameHeader(
+            isKeyframe: false,
+            isHEVC: true,
+            is444: false,
+            frameSeq: 12,
+            ptsNanoseconds: 16_666_667,
+            frameRevision: 1,
+            encodedWidthPx: 1280,
+            encodedHeightPx: 720,
+            sourceOriginXPt: 0,
+            sourceOriginYPt: 0,
+            sourceWidthPt: 640,
+            sourceHeightPt: 360,
+            backingScale: 2.0,
+            contentRectNorm: .full,
+            parameterSets: []
+        )
+        var blockBuffer: CMBlockBuffer?
+        XCTAssertEqual(CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: avcc.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: avcc.count,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockBuffer
+        ), kCMBlockBufferNoErr)
+        let block = try XCTUnwrap(blockBuffer)
+        _ = avcc.withUnsafeBytes { ptr in
+            CMBlockBufferReplaceDataBytes(
+                with: ptr.baseAddress!,
+                blockBuffer: block,
+                offsetIntoDestination: 0,
+                dataLength: avcc.count
+            )
+        }
+
+        let pool = VideoFrameBufferPool(maxCount: 2, minRetainedBytes: 1024, maxRetainedBytes: 64 * 1024)
+        var framed = try XCTUnwrap(header.encodeLengthPrefixedDirectly(from: block, payloadLength: avcc.count, pool: pool))
+        let raw = try XCTUnwrap(header.encodeDirectly(from: block, payloadLength: avcc.count))
+        XCTAssertEqual(Int(framed.readUInt32BE(at: 0)), raw.count)
+        XCTAssertEqual(framed.dropFirst(4), raw)
+        XCTAssertFalse(ScreenVideoFrameHeader.isKeyframe(inLengthPrefixedFrame: framed))
+
+        pool.recycle(&framed)
+        XCTAssertTrue(framed.isEmpty)
+        XCTAssertEqual(pool.countForTesting, 1)
+
+        // Checking out reuses the pooled entry.
+        var second = pool.checkout(minimumCapacity: 4096)
+        XCTAssertEqual(pool.countForTesting, 0)
+        second.append(Data(repeating: 0xCD, count: 100 * 1024))
+        // Oversized buffer above maxRetainedBytes is dropped instead of pinned in the pool.
+        pool.recycle(&second)
+        XCTAssertEqual(pool.countForTesting, 0)
+    }
+
+    func testSettlingCapsRespectDERPAndAIMDCongestionControllerRecovers() {
+        let derpTarget = AdaptiveStreamTarget(
+            widthPx: 1440,
+            heightPx: 900,
+            fps: 15,
+            bitrateBps: 1_500_000,
+            use444: false,
+            isDERP: true,
+            hardBitrateCapBps: 1_500_000
+        )
+        let derpSettling = AdaptiveStreamPolicy.settlingConfiguration(for: derpTarget)
+        XCTAssertLessThanOrEqual(derpSettling.bitrateBps, 1_500_000)
+        XCTAssertLessThanOrEqual(derpSettling.peakMultiplier, 1.3)
+
+        let cappedDirect = AdaptiveStreamTarget(
+            widthPx: 1920,
+            heightPx: 1080,
+            fps: 60,
+            bitrateBps: 2_500_000,
+            use444: true,
+            isDERP: false,
+            hardBitrateCapBps: 3_000_000
+        )
+        let cappedSettling = AdaptiveStreamPolicy.settlingConfiguration(for: cappedDirect)
+        XCTAssertLessThanOrEqual(cappedSettling.bitrateBps, 3_000_000)
+
+        var controller = StreamCongestionController()
+        XCTAssertTrue(controller.recordDrop(now: 10.0))
+        XCTAssertFalse(controller.recordDrop(now: 10.3)) // inside 1s drop step cooldown
+        XCTAssertTrue(controller.disable444)
+        XCTAssertEqual(controller.bitrateScale, 0.75, accuracy: 0.001)
+
+        XCTAssertTrue(controller.recordDrop(now: 11.1))
+        let throttled = controller.apply(to: cappedDirect)
+        XCTAssertLessThan(throttled.bitrateBps, cappedDirect.bitrateBps)
+        XCTAssertLessThanOrEqual(throttled.fps, 30)
+        XCTAssertFalse(throttled.use444)
+
+        // No recovery before grace period elapses.
+        XCTAssertFalse(controller.recordHealthyTick(now: 13.0))
+        XCTAssertTrue(controller.recordHealthyTick(now: 15.5))
+        XCTAssertGreaterThan(controller.bitrateScale, 0.56)
+    }
+
+    func testRecoveryKeyframeCooldownPreventsStorm() {
+        let encoder = HardwareScreenEncoder(preferredCodec: .hevc) { _ in }
+        XCTAssertTrue(encoder.requestRecoveryKeyframe(cooldownSeconds: 0.75, now: 100.0))
+        XCTAssertFalse(encoder.requestRecoveryKeyframe(cooldownSeconds: 0.75, now: 100.2))
+        XCTAssertFalse(encoder.requestRecoveryKeyframe(cooldownSeconds: 0.75, now: 100.74))
+        XCTAssertTrue(encoder.requestRecoveryKeyframe(cooldownSeconds: 0.75, now: 100.80))
+        XCTAssertTrue(encoder.isNextFrameForcedKeyframeForTesting)
+    }
+
+    func testInputInjectorCachesPermissionsGatesWatchdogAndRingLimiterWraps() {
+        let clock = TestClock()
+        let evalLock = NSLock()
+        nonisolated(unsafe) var evalCount = 0
+        let injector = InteractiveInputInjector(
+            occlusionChecker: StubOcclusionChecker(unobstructed: true),
+            postEventEnabled: false,
+            nowProvider: { clock.now },
+            permissionCacheTTL: 3.0,
+            permissionEvaluator: {
+                evalLock.lock()
+                evalCount += 1
+                evalLock.unlock()
+                return (true, true, true)
+            }
+        )
+        defer { injector.stop() }
+
+        // Watchdog stays disarmed at rest.
+        XCTAssertFalse(injector.isWatchdogArmedForTesting)
+
+        injector.setControlAuthorized(true)
+        let geometry = CapturedFrameGeometry(
+            frameRevision: 1,
+            sourceOriginXPt: 0,
+            sourceOriginYPt: 0,
+            sourceWidthPt: 1000,
+            sourceHeightPt: 800,
+            backingScale: 2.0,
+            contentRectNorm: .full,
+            ptsNanoseconds: 1
+        )
+        injector.updateShareTarget(ShareTargetContext(kind: .display(1), geometry: geometry))
+
+        // Arm on leftDown, disarm on leftUp.
+        let down = ScreenPointerInputEvent(
+            action: .leftDown, modifiers: [], inputMode: .directNormalized,
+            frameRevision: 1, normX: 0.5, normY: 0.5, deltaXPt: 0, deltaYPt: 0, timestampMs: 1
+        )
+        let up = ScreenPointerInputEvent(
+            action: .leftUp, modifiers: [], inputMode: .directNormalized,
+            frameRevision: 1, normX: 0.5, normY: 0.5, deltaXPt: 0, deltaYPt: 0, timestampMs: 2
+        )
+        XCTAssertNil(injector.handlePointerInput(down))
+        XCTAssertTrue(injector.isWatchdogArmedForTesting)
+        XCTAssertNil(injector.handlePointerInput(up))
+        XCTAssertFalse(injector.isWatchdogArmedForTesting)
+
+        // Arm on held modifier via binary key input, disarm on release_all.
+        XCTAssertNil(injector.handleKeyInput(ScreenKeyInputMessage(
+            kind: "modifiers_set", binaryModifierMask: [.command]
+        )))
+        XCTAssertTrue(injector.isWatchdogArmedForTesting)
+        XCTAssertNil(injector.handleKeyInput(ScreenKeyInputMessage(kind: "release_all")))
+        XCTAssertFalse(injector.isWatchdogArmedForTesting)
+
+        // Permission cache avoids repeated evaluator calls within TTL (postEventEnabled=true returning denied stops before CGEvent).
+        let gatedInjector = InteractiveInputInjector(
+            occlusionChecker: StubOcclusionChecker(unobstructed: true),
+            postEventEnabled: true,
+            nowProvider: { clock.now },
+            permissionCacheTTL: 3.0,
+            permissionEvaluator: {
+                evalLock.lock()
+                evalCount += 1
+                evalLock.unlock()
+                return (false, false, false)
+            }
+        )
+        defer { gatedInjector.stop() }
+        gatedInjector.setControlAuthorized(true)
+        for _ in 0..<25 {
+            XCTAssertEqual(gatedInjector.handlePointerInput(down), .macPermissionsNeeded)
+            clock.now += 0.05
+        }
+        evalLock.lock()
+        XCTAssertEqual(evalCount, 1)
+        evalLock.unlock()
+        clock.now += 3.1
+        XCTAssertEqual(gatedInjector.handlePointerInput(down), .macPermissionsNeeded)
+        evalLock.lock()
+        XCTAssertEqual(evalCount, 2)
+        evalLock.unlock()
+
+        // Circular SlidingWindowRateLimiter exact wrap-around enforcement.
+        var limiter = SlidingWindowRateLimiter(maxEventsPerSecond: 3)
+        XCTAssertTrue(limiter.allow(now: 1.0))
+        XCTAssertTrue(limiter.allow(now: 1.2))
+        XCTAssertTrue(limiter.allow(now: 1.4))
+        XCTAssertFalse(limiter.allow(now: 1.5))
+        XCTAssertTrue(limiter.allow(now: 2.01))
+        XCTAssertFalse(limiter.allow(now: 2.05))
+        XCTAssertTrue(limiter.allow(now: 2.25))
+    }
+
+    func testBinaryKeyInputRoundTripAndLockMonitorIdleBackoff() throws {
+        let samples: [ScreenKeyInputMessage] = [
+            ScreenKeyInputMessage(kind: "release_all"),
+            ScreenKeyInputMessage(kind: "modifiers_set", binaryModifierMask: [.command, .shift]),
+            ScreenKeyInputMessage(kind: "key_press", key: "tab", binaryModifierMask: [.command]),
+            ScreenKeyInputMessage(kind: "key_down", keyCode: 36, binaryModifierMask: [.control]),
+            ScreenKeyInputMessage(kind: "key_up", key: "c", binaryModifierMask: []),
+            ScreenKeyInputMessage(kind: "unicode_text", text: "Hello 🚀"),
+        ]
+        for sample in samples {
+            let encoded = try XCTUnwrap(sample.encodeBinary())
+            XCTAssertEqual(encoded.first, ScreenStreamMessageTag.binaryKeyInput.rawValue)
+            let decoded = try XCTUnwrap(ScreenKeyInputMessage.decodeBinary(from: encoded))
+            XCTAssertEqual(decoded.kind, sample.kind)
+            XCTAssertEqual(decoded.key, sample.key)
+            XCTAssertEqual(decoded.keyCode, sample.keyCode)
+            XCTAssertEqual(decoded.text, sample.text)
+            XCTAssertEqual(decoded.resolvedModifiers, sample.resolvedModifiers)
+        }
+
+        // MacSessionLockMonitor starts at idle 30s interval and switches to 1.5s while active.
+        let monitor = MacSessionLockMonitor(
+            pollInterval: 1.5,
+            idlePollInterval: 30.0,
+            startMonitoring: false,
+            evaluateSnapshot: { false }
+        )
+        defer { monitor.stop() }
+        XCTAssertEqual(monitor.currentPollIntervalForTesting, 30.0, accuracy: 0.001)
+        monitor.setActiveSessionMonitoring(true)
+        XCTAssertEqual(monitor.currentPollIntervalForTesting, 1.5, accuracy: 0.001)
+        monitor.setActiveSessionMonitoring(false)
+        XCTAssertEqual(monitor.currentPollIntervalForTesting, 30.0, accuracy: 0.001)
+    }
+
+    func testMediaSocketServerUsesNonBlockingAcceptAndConcurrentHandshakes() throws {
+        // Keep Unix domain socket path well under macOS sockaddr_un.sun_path limit (104 bytes).
+        let shortID = String(UUID().uuidString.prefix(8))
+        let tempRoot = URL(fileURLWithPath: "/tmp/pl-m-\(shortID)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: tempRoot,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o700)]
+        )
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let authenticated = expectation(description: "two concurrent connections authenticated")
+        authenticated.expectedFulfillmentCount = 2
+        let server = ScreenMediaSocketServer(
+            root: tempRoot,
+            peerIdentityVerifier: { _ in true },
+            onAuthenticatedConnection: { conn, _ in
+                authenticated.fulfill()
+                conn.close()
+            }
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let socketPath = server.socketURL.path
+        var openFDs: [Int32] = []
+        defer {
+            for fd in openFDs { _ = Darwin.close(fd) }
+        }
+        for idx in 0..<2 {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            openFDs.append(fd)
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(socketPath.utf8)
+            withUnsafeMutableBytes(of: &addr.sun_path) { dest in
+                dest.initializeMemory(as: CChar.self, repeating: 0)
+                bytes.withUnsafeBufferPointer { src in
+                    dest.baseAddress?.copyMemory(from: src.baseAddress!, byteCount: src.count)
+                }
+            }
+            let connected = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            XCTAssertEqual(connected, 0)
+            var body = Data([ScreenStreamMessageTag.handshake.rawValue])
+            body.append(try JSONEncoder().encode(ScreenStreamHandshake(
+                ticket: "scr_test_ticket_\(idx)",
+                channel: idx == 0 ? "media" : "control"
+            )))
+            var framed = Data()
+            framed.appendUInt32BE(UInt32(body.count))
+            framed.append(body)
+            _ = framed.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, framed.count, 0) }
+        }
+        wait(for: [authenticated], timeout: 2.0)
+    }
 }

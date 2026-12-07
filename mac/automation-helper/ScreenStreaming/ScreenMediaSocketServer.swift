@@ -56,7 +56,90 @@ struct ScreenMediaPeerIdentityVerifier: @unchecked Sendable {
 /// latest-only video send slot (`queueDepth = 1` before socket write) with
 /// bounded write deadlines.
 final class LatestOnlyMediaConnection: @unchecked Sendable {
+    private struct PendingVideoSlot {
+        var data: Data
+        let isPreFramed: Bool
+        let isKeyframe: Bool
+        let recyclable: Bool
+    }
+
+    private struct FramedSocketReader {
+        private static let initialCapacity = 8 * 1024
+        private static let shrinkThreshold = 64 * 1024
+
+        private var storage: [UInt8]
+        private var readOffset = 0
+        private var writeOffset = 0
+
+        init() {
+            storage = [UInt8](repeating: 0, count: Self.initialCapacity)
+        }
+
+        mutating func nextMessage(from fd: Int32, maxBytes: Int) -> Data? {
+            while true {
+                let available = writeOffset - readOffset
+                if available >= 4 {
+                    let length = (Int(storage[readOffset]) << 24)
+                        | (Int(storage[readOffset + 1]) << 16)
+                        | (Int(storage[readOffset + 2]) << 8)
+                        | Int(storage[readOffset + 3])
+                    guard length > 0, length <= maxBytes else { return nil }
+                    let frameBytes = 4 + length
+                    if available >= frameBytes {
+                        let start = readOffset + 4
+                        let end = start + length
+                        let payload = Data(storage[start..<end])
+                        readOffset = end
+                        if readOffset == writeOffset {
+                            readOffset = 0
+                            writeOffset = 0
+                            if storage.count > Self.shrinkThreshold {
+                                storage = [UInt8](repeating: 0, count: Self.initialCapacity)
+                            }
+                        }
+                        return payload
+                    }
+                    ensureFreeSpace(forTotalBufferedBytes: frameBytes)
+                } else {
+                    ensureFreeSpace(forTotalBufferedBytes: max(4, Self.initialCapacity / 2))
+                }
+
+                let writableCount = storage.count - writeOffset
+                let received = storage.withUnsafeMutableBytes { rawBuf -> Int in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return Darwin.recv(fd, base.advanced(by: writeOffset), writableCount, 0)
+                }
+                if received == 0 { return nil }
+                if received < 0 {
+                    if errno == EINTR { continue }
+                    return nil
+                }
+                writeOffset += received
+            }
+        }
+
+        private mutating func ensureFreeSpace(forTotalBufferedBytes needed: Int) {
+            let available = writeOffset - readOffset
+            if readOffset > 0 && (storage.count - writeOffset) < (needed - available) {
+                if available > 0 {
+                    storage.withUnsafeMutableBytes { rawBuf in
+                        guard let base = rawBuf.baseAddress else { return }
+                        memmove(base, base.advanced(by: readOffset), available)
+                    }
+                }
+                readOffset = 0
+                writeOffset = available
+            }
+            if storage.count < needed {
+                let nextSize = max(needed, storage.count * 2)
+                storage.reserveCapacity(nextSize)
+                storage.append(contentsOf: repeatElement(0, count: nextSize - storage.count))
+            }
+        }
+    }
+
     static let maxFrameBytes = 16 * 1024 * 1024
+    static let mediaSendBufferBytes: Int32 = 2 * 1024 * 1024
 
     private let fd: Int32
     private let writeQueue = DispatchQueue(label: "dev.pairling.automation.media-write", qos: .userInteractive)
@@ -67,11 +150,27 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
     private var drainScheduled = false
     private var pendingControlMessages: [Data] = []
     private var latestCursorFrame: Data?
-    private var latestVideoFrame: Data?
+    private var latestVideoFrame: PendingVideoSlot?
 
     var onInboundFrame: (@Sendable (Data) -> Void)?
     var onVideoFrameDropped: (@Sendable () -> Void)?
     var onDisconnected: (@Sendable () -> Void)?
+
+    /// Determines slot replacement policy when a new video frame arrives while one is still queued.
+    /// Protects queued IDR keyframes from being overwritten by smaller P-frames, and avoids firing
+    /// redundant keyframe recovery signals when the incoming frame itself is a fresh IDR keyframe.
+    static func resolveVideoSlotReplacement(
+        existingIsKeyframe: Bool,
+        incomingIsKeyframe: Bool
+    ) -> (keepExisting: Bool, triggerRecovery: Bool) {
+        if existingIsKeyframe && !incomingIsKeyframe {
+            return (keepExisting: true, triggerRecovery: true)
+        }
+        if incomingIsKeyframe {
+            return (keepExisting: false, triggerRecovery: false)
+        }
+        return (keepExisting: false, triggerRecovery: true)
+    }
 
     init(fileDescriptor: Int32) {
         self.fd = fileDescriptor
@@ -127,21 +226,85 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
 
     func enqueueVideoFrame(_ payload: Data) {
         guard !payload.isEmpty, payload.count <= Self.maxFrameBytes else { return }
-        var droppedStaleFrame = false
+        enqueueVideoSlot(
+            data: payload,
+            isPreFramed: false,
+            isKeyframe: ScreenVideoFrameHeader.isKeyframe(inPayload: payload),
+            recyclable: false
+        )
+    }
+
+    func enqueuePreFramedVideoFrame(_ framed: Data, isKeyframe: Bool, recyclable: Bool) {
+        guard framed.count > 4, framed.count <= 4 + Self.maxFrameBytes else {
+            if recyclable {
+                var mutable = framed
+                VideoFrameBufferPool.shared.recycle(&mutable)
+            }
+            return
+        }
+        enqueueVideoSlot(
+            data: framed,
+            isPreFramed: true,
+            isKeyframe: isKeyframe,
+            recyclable: recyclable
+        )
+    }
+
+    private func enqueueVideoSlot(
+        data: Data,
+        isPreFramed: Bool,
+        isKeyframe: Bool,
+        recyclable: Bool
+    ) {
+        var triggerRecovery = false
+        var toRecycle: Data?
+
         lock.lock()
         guard !closed else {
             lock.unlock()
+            if recyclable {
+                var mutable = data
+                VideoFrameBufferPool.shared.recycle(&mutable)
+            }
             return
         }
-        if latestVideoFrame != nil {
-            droppedStaleFrame = true
+        if let existing = latestVideoFrame {
+            let decision = Self.resolveVideoSlotReplacement(
+                existingIsKeyframe: existing.isKeyframe,
+                incomingIsKeyframe: isKeyframe
+            )
+            triggerRecovery = decision.triggerRecovery
+            if decision.keepExisting {
+                if recyclable {
+                    toRecycle = data
+                }
+            } else {
+                if existing.recyclable {
+                    toRecycle = existing.data
+                }
+                latestVideoFrame = PendingVideoSlot(
+                    data: data,
+                    isPreFramed: isPreFramed,
+                    isKeyframe: isKeyframe,
+                    recyclable: recyclable
+                )
+            }
+        } else {
+            latestVideoFrame = PendingVideoSlot(
+                data: data,
+                isPreFramed: isPreFramed,
+                isKeyframe: isKeyframe,
+                recyclable: recyclable
+            )
         }
-        latestVideoFrame = payload
         let shouldSchedule = !drainScheduled
         if shouldSchedule { drainScheduled = true }
         lock.unlock()
 
-        if droppedStaleFrame {
+        if var recycled = toRecycle {
+            VideoFrameBufferPool.shared.recycle(&recycled)
+        }
+        if triggerRecovery {
             onVideoFrameDropped?()
         }
         if shouldSchedule {
@@ -151,11 +314,15 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
 
     func close() {
         var shouldNotify = false
+        var toRecycle: Data?
         lock.lock()
         if !closed {
             closed = true
             pendingControlMessages.removeAll()
             latestCursorFrame = nil
+            if let pendingVideo = latestVideoFrame, pendingVideo.recyclable {
+                toRecycle = pendingVideo.data
+            }
             latestVideoFrame = nil
             shouldNotify = true
             _ = Darwin.shutdown(fd, SHUT_RDWR)
@@ -163,6 +330,9 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
         }
         lock.unlock()
 
+        if var recycled = toRecycle {
+            VideoFrameBufferPool.shared.recycle(&recycled)
+        }
         if shouldNotify {
             onDisconnected?()
         }
@@ -176,7 +346,8 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
 
     private func drainLoop() {
         while true {
-            let nextFrame: Data?
+            let nextControlOrCursor: Data?
+            var nextVideo: PendingVideoSlot?
             lock.lock()
             if closed {
                 drainScheduled = false
@@ -184,13 +355,14 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
                 return
             }
             if !pendingControlMessages.isEmpty {
-                nextFrame = pendingControlMessages.removeFirst()
+                nextControlOrCursor = pendingControlMessages.removeFirst()
             } else if let cursor = latestCursorFrame {
                 latestCursorFrame = nil
-                nextFrame = cursor
+                nextControlOrCursor = cursor
             } else if let video = latestVideoFrame {
                 latestVideoFrame = nil
-                nextFrame = video
+                nextControlOrCursor = nil
+                nextVideo = video
             } else {
                 drainScheduled = false
                 lock.unlock()
@@ -198,20 +370,44 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
             }
             lock.unlock()
 
-            if let nextFrame, !writeFramed(nextFrame) {
-                close()
-                return
+            if let frame = nextControlOrCursor {
+                if !writeFramed(frame) {
+                    close()
+                    return
+                }
+            } else if var video = nextVideo {
+                let ok: Bool
+                if video.isPreFramed {
+                    ok = writePreFramed(video.data)
+                } else {
+                    ok = writeFramed(video.data)
+                }
+                if video.recyclable {
+                    VideoFrameBufferPool.shared.recycle(&video.data)
+                }
+                if !ok {
+                    close()
+                    return
+                }
             }
         }
     }
 
     private func readLoop() {
+        var reader = FramedSocketReader()
         while true {
-            guard let payload = Self.readFramedMessage(from: fd, maxBytes: 512 * 1024) else {
+            guard let payload = reader.nextMessage(from: fd, maxBytes: 512 * 1024) else {
                 close()
                 return
             }
             onInboundFrame?(payload)
+        }
+    }
+
+    private func writePreFramed(_ framed: Data) -> Bool {
+        framed.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return true }
+            return Self.writeAllRaw(base: base, count: rawBuf.count, to: fd)
         }
     }
 
@@ -266,12 +462,13 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
     }
 
     static func readFramedMessage(from fd: Int32, maxBytes: Int) -> Data? {
-        var header = [UInt8](repeating: 0, count: 4)
-        guard readExact(into: &header, count: 4, from: fd) else { return nil }
-        let length = (Int(header[0]) << 24)
-            | (Int(header[1]) << 16)
-            | (Int(header[2]) << 8)
-            | Int(header[3])
+        var lenBE: UInt32 = 0
+        let headerOK = withUnsafeMutableBytes(of: &lenBE) { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return false }
+            return readExactRaw(into: base, count: 4, from: fd)
+        }
+        guard headerOK else { return nil }
+        let length = Int(UInt32(bigEndian: lenBE))
         guard length > 0, length <= maxBytes else { return nil }
         var body = Data(count: length)
         let ok = body.withUnsafeMutableBytes { rawBuf -> Bool in
@@ -288,7 +485,7 @@ final class LatestOnlyMediaConnection: @unchecked Sendable {
         _ = withUnsafePointer(to: &sndTimeout) {
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
         }
-        var sndBuf: Int32 = 192 * 1024
+        var sndBuf: Int32 = Self.mediaSendBufferBytes
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
     }
 
@@ -347,7 +544,11 @@ final class ScreenMediaSocketServer: @unchecked Sendable {
     private let peerIdentityVerifier: PeerIdentityVerifier
     private let onAuthenticatedConnection: ConnectionHandler
     private let acceptQueue = DispatchQueue(label: "dev.pairling.automation.media-accept")
-    private let handshakeQueue = DispatchQueue(label: "dev.pairling.automation.media-handshake", qos: .userInitiated)
+    private let handshakeQueue = DispatchQueue(
+        label: "dev.pairling.automation.media-handshake",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private let stateLock = NSLock()
     private var listener: Int32 = -1
     private var acceptSource: DispatchSourceRead?
@@ -388,6 +589,10 @@ final class ScreenMediaSocketServer: @unchecked Sendable {
         do {
             var noSigPipe: Int32 = 1
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            let flags = fcntl(fd, F_GETFL, 0)
+            guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+                throw AutomationValidationError(code: .helperUnavailable)
+            }
             try bindSocket(fd: fd)
             guard listen(fd, SOMAXCONN) == 0 else {
                 throw AutomationValidationError(code: .helperUnavailable)
@@ -406,7 +611,9 @@ final class ScreenMediaSocketServer: @unchecked Sendable {
         source.setEventHandler { [weak self] in
             self?.acceptPendingConnections()
         }
-        source.setCancelHandler {}
+        source.setCancelHandler {
+            _ = Darwin.close(fd)
+        }
         acceptSource = source
         source.resume()
     }
@@ -419,8 +626,9 @@ final class ScreenMediaSocketServer: @unchecked Sendable {
         listener = -1
         stateLock.unlock()
 
-        source?.cancel()
-        if fd >= 0 {
+        if let source {
+            source.cancel()
+        } else if fd >= 0 {
             _ = Darwin.close(fd)
         }
         try? removeExistingSocketIfOwned()
@@ -436,7 +644,14 @@ final class ScreenMediaSocketServer: @unchecked Sendable {
             let conn = accept(fd, nil, nil)
             if conn < 0 {
                 if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { return }
                 return
+            }
+
+            // Accepted sockets on macOS can inherit O_NONBLOCK from the listener.
+            let connFlags = fcntl(conn, F_GETFL, 0)
+            if connFlags >= 0 && (connFlags & O_NONBLOCK) != 0 {
+                _ = fcntl(conn, F_SETFL, connFlags & ~O_NONBLOCK)
             }
 
             var peerUID: uid_t = 0
@@ -466,7 +681,7 @@ final class ScreenMediaSocketServer: @unchecked Sendable {
 
         guard let frame = LatestOnlyMediaConnection.readFramedMessage(from: connectionFD, maxBytes: 16 * 1024),
               frame.first == ScreenStreamMessageTag.handshake.rawValue,
-              let handshake = try? JSONDecoder().decode(
+              let handshake = try? ScreenStreamJSONCodec.decode(
                 ScreenStreamHandshake.self,
                 from: frame.dropFirst()
               ) else {
