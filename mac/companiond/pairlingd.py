@@ -58853,20 +58853,27 @@ class Handler(BaseHTTPRequestHandler):
                 ComposeRecordingStoreError("bad_json"), status=400
             )
             return
+        if "pairdrop_file_id" not in payload:
+            self._send_compose_recording_error(
+                ComposeRecordingStoreError("bad_pairdrop_file_id"), status=400
+            )
+            return
         pairdrop_file_id = payload.get("pairdrop_file_id")
-        if not isinstance(pairdrop_file_id, str):
+        if pairdrop_file_id is not None and not isinstance(pairdrop_file_id, str):
             self._send_compose_recording_error(
                 ComposeRecordingStoreError("bad_pairdrop_file_id"), status=400
             )
             return
         try:
-            source_device_id, source_install_id = self._pairdrop_source()
-            descriptor = self._pairdrop_store().verified_read_descriptor(
-                pairdrop_file_id,
-                source_device_id=source_device_id,
-                source_install_id=source_install_id,
-                required_source_route="pairling-connectd",
-            )
+            descriptor = None
+            if pairdrop_file_id is not None:
+                source_device_id, source_install_id = self._pairdrop_source()
+                descriptor = self._pairdrop_store().verified_read_descriptor(
+                    pairdrop_file_id,
+                    source_device_id=source_device_id,
+                    source_install_id=source_install_id,
+                    required_source_route="pairling-connectd",
+                )
             receipt = self._compose_recording_store().sync(
                 item_id=payload.get("item_id"),
                 audio_descriptor=descriptor,

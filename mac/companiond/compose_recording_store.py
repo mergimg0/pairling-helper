@@ -128,7 +128,7 @@ class ComposeRecordingStore:
         self,
         *,
         item_id: str,
-        audio_descriptor: dict[str, Any],
+        audio_descriptor: dict[str, Any] | None,
         transcript: str,
         synthesis: str | list[str],
         prompt: str,
@@ -140,9 +140,10 @@ class ComposeRecordingStore:
         )
         synthesis_bytes = self._validated_synthesis(synthesis)
         prompt_bytes = self._validated_text(prompt, "prompt", self.prompt_max_bytes)
-        user_metadata = self._validated_metadata(metadata)
-        audio = self._validated_audio_descriptor(audio_descriptor)
-        audio_name = f"audio.{audio['extension']}"
+        has_audio = audio_descriptor is not None
+        user_metadata = self._validated_metadata(metadata, has_audio=has_audio)
+        audio = self._validated_audio_descriptor(audio_descriptor) if has_audio else None
+        audio_name = f"audio.{audio['extension']}" if audio is not None else None
         library_path = f"{self.display_root}/{item_id}"
         text_payloads = {
             "transcript.txt": transcript_bytes,
@@ -156,15 +157,13 @@ class ComposeRecordingStore:
             }
             for name, data in text_payloads.items()
         }
-        content_files[audio_name] = {
-            "byte_size": audio["byte_size"],
-            "sha256": audio["sha256"],
-        }
-        metadata_identity = {
-            "schema_version": self.schema_version,
-            "item_id": item_id,
-            "library_path": library_path,
-            "audio": {
+        audio_metadata: dict[str, Any] | None = None
+        if audio is not None and audio_name is not None:
+            content_files[audio_name] = {
+                "byte_size": audio["byte_size"],
+                "sha256": audio["sha256"],
+            }
+            audio_metadata = {
                 "file_name": audio_name,
                 "pairdrop_file_id": audio["file_id"],
                 "content_type": audio["content_type"],
@@ -173,7 +172,12 @@ class ComposeRecordingStore:
                 "source_device_id": audio["source_device_id"],
                 "source_install_id": audio["source_install_id"],
                 "source_route": audio["source_route"],
-            },
+            }
+        metadata_identity = {
+            "schema_version": self.schema_version,
+            "item_id": item_id,
+            "library_path": library_path,
+            "audio": audio_metadata,
             "files": content_files,
             "metadata": user_metadata,
         }
@@ -287,7 +291,7 @@ class ComposeRecordingStore:
             value = "\n\n".join(value)
         return self._validated_text(value, "synthesis", self.synthesis_max_bytes)
 
-    def _validated_metadata(self, value: Any) -> dict[str, Any]:
+    def _validated_metadata(self, value: Any, *, has_audio: bool = True) -> dict[str, Any]:
         if not isinstance(value, dict):
             raise ComposeRecordingStoreError("bad_metadata")
         self._validate_json_value(value, depth=0)
@@ -310,6 +314,8 @@ class ComposeRecordingStore:
             raise ComposeRecordingStoreError("bad_metadata_schema")
         if normalized["source"] not in {"recorded", "imported"}:
             raise ComposeRecordingStoreError("bad_metadata_source")
+        if not has_audio and normalized["source"] != "recorded":
+            raise ComposeRecordingStoreError("bad_metadata_source")
         created_at = normalized["created_at"]
         if not isinstance(created_at, str) or re.fullmatch(
             r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", created_at
@@ -324,13 +330,16 @@ class ComposeRecordingStore:
         ):
             raise ComposeRecordingStoreError("bad_metadata_duration")
         original_name = normalized["original_audio_name"]
-        if (
-            not isinstance(original_name, str)
-            or not original_name
-            or len(original_name.encode("utf-8")) > 255
-            or os.path.basename(original_name) != original_name
-            or "\x00" in original_name
-        ):
+        if has_audio:
+            if (
+                not isinstance(original_name, str)
+                or not original_name
+                or len(original_name.encode("utf-8")) > 255
+                or os.path.basename(original_name) != original_name
+                or "\x00" in original_name
+            ):
+                raise ComposeRecordingStoreError("bad_metadata_original_audio_name")
+        elif original_name is not None:
             raise ComposeRecordingStoreError("bad_metadata_original_audio_name")
         if normalized["item_state"] != "ready":
             raise ComposeRecordingStoreError("bad_metadata_item_state")
@@ -553,15 +562,16 @@ class ComposeRecordingStore:
         self,
         *,
         item_dir: Path,
-        audio_name: str,
-        audio: dict[str, Any],
+        audio_name: str | None,
+        audio: dict[str, Any] | None,
         text_payloads: dict[str, bytes],
         metadata_bytes: bytes,
     ) -> None:
         stage = self.root / f".{item_dir.name}.{secrets.token_hex(8)}.partial"
         try:
             os.mkdir(stage, 0o700)
-            self._copy_verified_audio(audio, stage / audio_name)
+            if audio is not None and audio_name is not None:
+                self._copy_verified_audio(audio, stage / audio_name)
             for name, data in text_payloads.items():
                 self._write_stage_file(stage, name, data)
             self._write_stage_file(stage, "metadata.json", metadata_bytes)
@@ -774,10 +784,19 @@ class ComposeRecordingStore:
         *,
         item_dir: Path,
         existing: dict[str, Any],
-        audio_name: str,
-        audio: dict[str, Any],
+        audio_name: str | None,
+        audio: dict[str, Any] | None,
     ) -> None:
         expected = existing.get("audio")
+        if audio is None or audio_name is None:
+            existing_files = existing.get("files")
+            has_existing_audio_file = isinstance(existing_files, dict) and any(
+                isinstance(name, str) and name.startswith("audio.")
+                for name in existing_files
+            )
+            if expected is not None or has_existing_audio_file:
+                raise ComposeRecordingStoreError("compose_audio_identity_conflict", status=409)
+            return
         current = {
             "file_name": audio_name,
             "pairdrop_file_id": audio["file_id"],
@@ -908,7 +927,7 @@ class ComposeRecordingStore:
         *,
         item_id: str,
         library_path: str,
-        audio_name: str,
+        audio_name: str | None,
         metadata: dict[str, Any],
         metadata_bytes: bytes | None = None,
         idempotent: bool,
@@ -929,7 +948,7 @@ class ComposeRecordingStore:
             "schema_version": self.schema_version,
             "item_id": item_id,
             "library_path": library_path,
-            "audio_path": f"{library_path}/{audio_name}",
+            "audio_path": f"{library_path}/{audio_name}" if audio_name is not None else None,
             "sync_receipt": metadata["sync_receipt"],
             "files": files,
             "idempotent": idempotent,
