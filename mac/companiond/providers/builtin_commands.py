@@ -71,6 +71,7 @@ def entries(provider: str) -> list[dict]:
             "name": name,
             "description": str(item.get("description") or ""),
             "args": item.get("args"),
+            "execution_kind": str(item.get("execution_kind") or "structured_control"),
         })
     return out
 

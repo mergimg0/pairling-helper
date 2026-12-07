@@ -661,6 +661,7 @@ _AMBIENT_SESSION_CAPABILITIES = frozenset({
     "spawn",
     "send_text",
     "upload",
+    "commands",
     "interrupt",
     "terminate",
     "terminal_output",
@@ -3770,7 +3771,7 @@ def _device_catalog_session(
             "live_state",
             "send_text",
             "upload",
-            *(["commands"] if provider == "omp" else []),
+            "commands",
             "interrupt",
             "terminate",
             "terminal_output",
@@ -3783,6 +3784,7 @@ def _device_catalog_session(
             "live_state",
             "send_text",
             "upload",
+            "commands",
             "interrupt",
             "terminate",
             "terminal_output",
@@ -4125,6 +4127,99 @@ def _normalize_terminal_tty(raw_tty: str) -> str:
     return f"/dev/{tty}" if not tty.startswith("/") else tty
 
 
+def _scan_antigravity_process_rows() -> tuple[bool, list[dict], dict[int, dict] | None]:
+    result = _scan_provider_process_rows("antigravity", include_snapshot=True)
+    if isinstance(result, tuple) and len(result) == 3:
+        scan_ok, processes, process_snapshot = result
+        return (
+            bool(scan_ok),
+            list(processes or []),
+            process_snapshot if isinstance(process_snapshot, dict) else None,
+        )
+    scan_ok, processes = result
+    return bool(scan_ok), list(processes or []), None
+
+
+def _antigravity_terminal_binding(
+    pid: int,
+    provider_tty: str,
+    process_snapshot: dict[int, dict] | None,
+    *fallback_rows: dict | None,
+    broker_owned: bool = False,
+) -> tuple[str, int, float]:
+    """Resolve the outer Terminal.app tab TTY and `/usr/bin/script` owner for `agy`.
+
+    `provider_tty` is `agy`'s own slave PTY (used for process verification and
+    stand-in `terminal-*` IDs). Visible Pairling spawns run below
+    `/usr/bin/script`, so Terminal.app exposes only the outer `script` tab TTY.
+    """
+    if broker_owned:
+        return provider_tty, 0, 0.0
+    if process_snapshot is not None:
+        owner = _snapshot_terminal_script_owner(process_snapshot, pid)
+        if owner is not None:
+            owner_tty = _normalize_terminal_tty(str(owner.get("tty") or ""))
+            try:
+                owner_pid = int(owner.get("pid") or 0)
+                owner_started_at = float(owner.get("started_at") or 0)
+            except (TypeError, ValueError):
+                owner_pid, owner_started_at = 0, 0.0
+            if (
+                re.fullmatch(r"/dev/ttys[0-9]{3,}", owner_tty) is not None
+                and owner_pid > 0
+                and owner_started_at > 0
+                and owner_tty != provider_tty
+            ):
+                return owner_tty, owner_pid, owner_started_at
+        return provider_tty, 0, 0.0
+    for row in fallback_rows:
+        if not isinstance(row, dict):
+            continue
+        meta = _registry_metadata_from_row(row)
+        stored_tty = _normalize_terminal_tty(str(row.get("terminal_tty") or ""))
+        stored_provider_tty = _normalize_terminal_tty(
+            str(meta.get("provider_tty") or "")
+        )
+        try:
+            stored_pid = int(row.get("pid") or 0)
+            stored_owner_pid = int(meta.get("terminal_owner_pid") or 0)
+            stored_owner_started_at = float(
+                meta.get("terminal_owner_process_started_at") or 0
+            )
+        except (TypeError, ValueError):
+            continue
+        if (
+            stored_pid == pid
+            and stored_provider_tty == provider_tty
+            and stored_tty
+            and stored_tty != provider_tty
+            and re.fullmatch(r"/dev/ttys[0-9]{3,}", stored_tty) is not None
+            and stored_owner_pid > 0
+            and stored_owner_started_at > 0
+        ):
+            return stored_tty, stored_owner_pid, stored_owner_started_at
+    return provider_tty, 0, 0.0
+
+
+def _antigravity_owner_metadata_matches(
+    metadata: dict, owner_pid: int, owner_started_at: float
+) -> bool:
+    try:
+        stored_owner_pid = int(metadata.get("terminal_owner_pid") or 0)
+        stored_owner_started_at = float(
+            metadata.get("terminal_owner_process_started_at") or 0
+        )
+    except (TypeError, ValueError):
+        return False
+    if owner_pid <= 0:
+        return stored_owner_pid <= 0 and stored_owner_started_at <= 0
+    return (
+        stored_owner_pid == owner_pid
+        and stored_owner_started_at > 0
+        and abs(stored_owner_started_at - owner_started_at) <= 2
+    )
+
+
 def _antigravity_live_terminal_rows(*, force_refresh: bool = False) -> list[dict]:
     """Exact live interactive `agy` terminal rows for process identity proof."""
     if _antigravity_open_conversations is None:
@@ -4147,7 +4242,7 @@ def _antigravity_live_terminal_rows(*, force_refresh: bool = False) -> list[dict
                 and now - cached_ts < _ANTIGRAVITY_TERMINAL_SCAN_CACHE_TTL_SECONDS
             ):
                 return [dict(r) for r in cached_rows]
-    scan_ok, processes = _scan_provider_process_rows("antigravity")
+    scan_ok, processes, process_snapshot = _scan_antigravity_process_rows()
     if not scan_ok:
         return []
     held = _antigravity_open_conversations(
@@ -4163,6 +4258,9 @@ def _antigravity_live_terminal_rows(*, force_refresh: bool = False) -> list[dict
         pid = int(process["pid"])
         started_at = _process_start_epoch(pid) or float(process.get("started_at") or 0)
         tty = _normalize_terminal_tty(str(process.get("tty") or ""))
+        terminal_tty, owner_pid, owner_started_at = _antigravity_terminal_binding(
+            pid, tty, process_snapshot
+        )
         project = str(process.get("project") or "")
         native_id = held.get(pid)
         if not native_id and _antigravity_resumed_conversation_from_argv is not None:
@@ -4178,6 +4276,10 @@ def _antigravity_live_terminal_rows(*, force_refresh: bool = False) -> list[dict
         rows.append({
             "pid": pid,
             "tty": tty,
+            "provider_tty": tty,
+            "terminal_tty": terminal_tty,
+            "terminal_owner_pid": owner_pid,
+            "terminal_owner_process_started_at": owner_started_at,
             "project": project,
             "started_at": started_at,
             "native_id": native_id,
@@ -4201,7 +4303,7 @@ def _antigravity_reconcile_sessions() -> None:
     stand-in `terminal-*` rows seamlessly once a conversation lock is held."""
     if _antigravity_open_conversations is None:
         return
-    scan_ok, processes = _scan_provider_process_rows("antigravity")
+    scan_ok, processes, process_snapshot = _scan_antigravity_process_rows()
     if not scan_ok:
         return
     held = _antigravity_open_conversations(
@@ -4217,11 +4319,16 @@ def _antigravity_reconcile_sessions() -> None:
         if not old_native.startswith("terminal-"):
             continue
         old_pid = int(old_row.get("pid") or 0)
-        old_tty = str(old_row.get("terminal_tty") or "")
+        old_tty = _normalize_terminal_tty(str(old_row.get("terminal_tty") or ""))
+        old_provider_tty = _normalize_terminal_tty(
+            str(_registry_metadata_from_row(old_row).get("provider_tty") or "")
+        )
         if old_pid > 0:
             standin_by_pid[old_pid] = old_row
         if old_tty:
             standin_by_tty[old_tty] = old_row
+        if old_provider_tty:
+            standin_by_tty[old_provider_tty] = old_row
 
     configured_model = (
         _antigravity_default_model(home=HOME)
@@ -4254,17 +4361,33 @@ def _antigravity_reconcile_sessions() -> None:
                 continue
             native_id = _antigravity_terminal_native_id(tty, project, started_at)
             live_ids.add(native_id)
+            default_scope = f"antigravity-proc:{pid}:{int(started_at or 0)}"
+            existing = _agent_registry_get("antigravity", native_id)
+            existing_meta = _registry_metadata_from_row(existing) if existing else {}
+            standin_broker_id = str(
+                (existing or {}).get("broker_id")
+                or existing_meta.get("broker_id")
+                or ""
+            )
+            terminal_tty, owner_pid, owner_started_at = _antigravity_terminal_binding(
+                pid,
+                tty,
+                process_snapshot,
+                existing,
+                broker_owned=bool(standin_broker_id),
+            )
             scanned_rows.append({
                 "pid": pid,
                 "tty": tty,
+                "provider_tty": tty,
+                "terminal_tty": terminal_tty,
+                "terminal_owner_pid": owner_pid,
+                "terminal_owner_process_started_at": owner_started_at,
                 "project": project,
                 "started_at": started_at,
                 "native_id": native_id,
                 "identity_probe_state": "exact",
             })
-            default_scope = f"antigravity-proc:{pid}:{int(started_at or 0)}"
-            existing = _agent_registry_get("antigravity", native_id)
-            existing_meta = _registry_metadata_from_row(existing) if existing else {}
             if existing is not None and existing.get("closed_at") is None:
                 send_scope_id = str(
                     existing.get("send_scope_id")
@@ -4279,7 +4402,11 @@ def _antigravity_reconcile_sessions() -> None:
                 existing is not None
                 and existing.get("closed_at") is None
                 and int(existing.get("pid") or 0) == pid
-                and str(existing.get("terminal_tty") or "") == tty
+                and str(existing.get("terminal_tty") or "") == terminal_tty
+                and str(existing_meta.get("provider_tty") or "") == tty
+                and _antigravity_owner_metadata_matches(
+                    existing_meta, owner_pid, owner_started_at
+                )
                 and str(existing.get("state") or "") == "idle"
                 and existing_meta.get("terminal_only") is True
             ):
@@ -4309,27 +4436,34 @@ def _antigravity_reconcile_sessions() -> None:
                 )
                 if k in existing_meta and existing_meta[k] is not None
             }
+            standin_metadata = {
+                **preserved_standin_meta,
+                "terminal_only": True,
+                "process_started_at": started_at,
+                "provider_tty": tty,
+                "send_scope_id": send_scope_id,
+                "source": "antigravity_terminal_process",
+                "discovered_by": "process_scan",
+                **(
+                    {"model": configured_model}
+                    if configured_model and "model" not in preserved_standin_meta
+                    else {}
+                ),
+            }
+            if terminal_tty != tty and owner_pid > 0 and owner_started_at > 0:
+                standin_metadata["terminal_owner_pid"] = owner_pid
+                standin_metadata["terminal_owner_process_started_at"] = owner_started_at
+            else:
+                standin_metadata.pop("terminal_owner_pid", None)
+                standin_metadata.pop("terminal_owner_process_started_at", None)
             _agent_registry_upsert(
                 "antigravity",
                 native_id,
                 project,
                 pid=pid,
-                terminal_tty=tty,
+                terminal_tty=terminal_tty,
                 state="idle",
-                metadata={
-                    **preserved_standin_meta,
-                    "terminal_only": True,
-                    "process_started_at": started_at,
-                    "provider_tty": tty,
-                    "send_scope_id": send_scope_id,
-                    "source": "antigravity_terminal_process",
-                    "discovered_by": "process_scan",
-                    **(
-                        {"model": configured_model}
-                        if configured_model and "model" not in preserved_standin_meta
-                        else {}
-                    ),
-                },
+                metadata=standin_metadata,
                 working_on=str((existing or {}).get("working_on") or ""),
             )
             continue
@@ -4342,14 +4476,6 @@ def _antigravity_reconcile_sessions() -> None:
         )
         if not project:
             project = str(facts.get("project") or "")
-        scanned_rows.append({
-            "pid": pid,
-            "tty": tty,
-            "project": project,
-            "started_at": started_at,
-            "native_id": native_id,
-            "identity_probe_state": "exact",
-        })
         title = str(facts.get("title") or "")
         state = "thinking" if facts.get("state") == "thinking" else "idle"
         resolved_transcript = (
@@ -4378,11 +4504,35 @@ def _antigravity_reconcile_sessions() -> None:
             or standin_meta.get("broker_id")
             or ""
         )
+        terminal_tty, owner_pid, owner_started_at = _antigravity_terminal_binding(
+            pid,
+            tty,
+            process_snapshot,
+            existing,
+            prior_standin,
+            broker_owned=bool(broker_id),
+        )
+        scanned_rows.append({
+            "pid": pid,
+            "tty": tty,
+            "provider_tty": tty,
+            "terminal_tty": terminal_tty,
+            "terminal_owner_pid": owner_pid,
+            "terminal_owner_process_started_at": owner_started_at,
+            "project": project,
+            "started_at": started_at,
+            "native_id": native_id,
+            "identity_probe_state": "exact",
+        })
         if (
             existing is not None
             and existing.get("closed_at") is None
             and int(existing.get("pid") or 0) == pid
-            and str(existing.get("terminal_tty") or "") == tty
+            and str(existing.get("terminal_tty") or "") == terminal_tty
+            and (not tty or str(existing_meta.get("provider_tty") or "") == tty)
+            and _antigravity_owner_metadata_matches(
+                existing_meta, owner_pid, owner_started_at
+            )
             and str(existing.get("state") or "") == state
             and str(existing.get("working_on") or "") == title
             and str(existing_meta.get("session_path") or "") == session_path_str
@@ -4423,6 +4573,12 @@ def _antigravity_reconcile_sessions() -> None:
         }
         if tty:
             merged_metadata["provider_tty"] = tty
+        if terminal_tty != tty and owner_pid > 0 and owner_started_at > 0:
+            merged_metadata["terminal_owner_pid"] = owner_pid
+            merged_metadata["terminal_owner_process_started_at"] = owner_started_at
+        else:
+            merged_metadata.pop("terminal_owner_pid", None)
+            merged_metadata.pop("terminal_owner_process_started_at", None)
         if broker_id:
             merged_metadata["broker_id"] = broker_id
         if session_path_str:
@@ -4436,7 +4592,7 @@ def _antigravity_reconcile_sessions() -> None:
             native_id,
             project,
             pid=pid,
-            terminal_tty=tty,
+            terminal_tty=terminal_tty,
             state=state,
             metadata=merged_metadata,
             working_on=title,
@@ -7648,6 +7804,7 @@ GET_OR_POST_ENDPOINTS = {
     "/pickers/permissions",
     "/pickers/hooks",
     "/pickers/memory",
+    "/session-btw",
 }
 
 HIGH_RISK_ENDPOINTS = {
@@ -7688,6 +7845,7 @@ HIGH_RISK_ENDPOINTS = {
     "/screen-stream/session",
     "/session-driver",
     "/answer-question",
+    "/session-btw",
     "/terminal-control",
     "/provider-controls/execute",
     "/session-control/v1/execute",
@@ -8250,6 +8408,8 @@ def _required_scopes_for_request(path: str, method: str) -> set[str]:
         return {"pair:admin"}
     if path == "/aperture-cli/open":
         return {"pair:admin"}
+    if path == "/session-btw":
+        return {"transcript:read"} if method == "GET" else {"session:send"}
     if path in {"/send-text", "/session-driver", "/answer-question", "/terminal-control", "/terminal-input", "/screen-stream/session"}:
         return {"session:send"}
     if path in {"/sigint", "/sigterm"}:
@@ -19948,6 +20108,41 @@ _INVOCATION_MAX_TRAVERSAL_DEPTH = 8
 _INVOCATION_MAX_SCAN_ENTRIES = 10_000
 
 
+def _allowed_invocation_symlink_roots() -> tuple[Path, ...]:
+    candidates = (
+        HOME / ".claude" / "skills",
+        HOME / ".claude" / "commands",
+        HOME / ".claude" / "plugins",
+        HOME / ".agents" / "skills",
+        HOME / ".omp" / "agent" / "skills",
+        HOME / ".omp" / "agent" / "managed-skills",
+        HOME / ".omp" / "agent" / "commands",
+        HOME / ".codex" / "skills",
+        HOME / ".codex" / "commands",
+        HOME / ".codex" / "plugins",
+        HOME / ".gemini" / "antigravity-cli" / "builtin" / "skills",
+    )
+    resolved_roots: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            resolved_roots.append(resolved)
+    return tuple(resolved_roots)
+
+
+def _match_allowed_invocation_root(resolved_path: Path, allowed_roots: tuple[Path, ...]) -> Path | None:
+    for allowed in allowed_roots:
+        if _path_is_relative_to(resolved_path, allowed):
+            return allowed
+    return None
+
+
 def _bounded_invocation_scan(
     root: Path,
     *,
@@ -19956,13 +20151,25 @@ def _bounded_invocation_scan(
     directory_name: str | None = None,
     max_depth: int = _INVOCATION_MAX_TRAVERSAL_DEPTH,
     max_results: int = _INVOCATION_MAX_SKILL_FILES,
+    allow_cross_root_symlinks: bool = False,
 ) -> list[Path]:
-    """Enumerate invocation metadata without following links or unbounded trees."""
+    """Enumerate invocation metadata within allowlisted roots and bounded depth."""
     try:
         root_resolved = root.resolve(strict=True)
     except (OSError, RuntimeError):
         return []
+    allowed_roots = (
+        _allowed_invocation_symlink_roots()
+        if allow_cross_root_symlinks
+        else ()
+    )
     results: list[Path] = []
+    seen_dirs: set[tuple[int, int]] = set()
+    try:
+        st_root = os.stat(root_resolved)
+        seen_dirs.add((int(st_root.st_dev), int(st_root.st_ino)))
+    except OSError:
+        return []
     pending: list[tuple[Path, int]] = [(root_resolved, 0)]
     entries_seen = 0
     while pending and entries_seen < _INVOCATION_MAX_SCAN_ENTRIES:
@@ -19974,25 +20181,53 @@ def _bounded_invocation_scan(
                     if entries_seen > _INVOCATION_MAX_SCAN_ENTRIES:
                         break
                     try:
-                        if entry.is_symlink():
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            if directory_name is not None and entry.name == directory_name:
-                                results.append(Path(entry.path))
-                                if len(results) >= max_results:
-                                    return sorted(results, key=lambda path: str(path))
-                            if depth < max_depth:
-                                pending.append((Path(entry.path), depth + 1))
-                            continue
-                        if not entry.is_file(follow_symlinks=False):
-                            continue
+                        entry_path = Path(entry.path)
+                        is_link = entry.is_symlink()
+                        if is_link:
+                            if not allowed_roots:
+                                continue
+                            resolved_target = entry_path.resolve(strict=True)
+                            if (
+                                not _path_is_relative_to(resolved_target, root_resolved)
+                                and _match_allowed_invocation_root(resolved_target, allowed_roots) is None
+                            ):
+                                continue
+                            target_stat = os.stat(resolved_target)
+                            if stat.S_ISDIR(target_stat.st_mode):
+                                dir_key = (int(target_stat.st_dev), int(target_stat.st_ino))
+                                if directory_name is not None and entry.name == directory_name:
+                                    results.append(resolved_target)
+                                    if len(results) >= max_results:
+                                        return sorted(results, key=lambda path: str(path))
+                                if depth < max_depth and dir_key not in seen_dirs:
+                                    seen_dirs.add(dir_key)
+                                    pending.append((resolved_target, depth + 1))
+                                continue
+                            if not stat.S_ISREG(target_stat.st_mode):
+                                continue
+                            candidate_path = resolved_target
+                        else:
+                            if entry.is_dir(follow_symlinks=False):
+                                dir_stat = entry.stat(follow_symlinks=False)
+                                dir_key = (int(dir_stat.st_dev), int(dir_stat.st_ino))
+                                if directory_name is not None and entry.name == directory_name:
+                                    results.append(entry_path)
+                                    if len(results) >= max_results:
+                                        return sorted(results, key=lambda path: str(path))
+                                if depth < max_depth and dir_key not in seen_dirs:
+                                    seen_dirs.add(dir_key)
+                                    pending.append((entry_path, depth + 1))
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            candidate_path = entry_path
                     except OSError:
                         continue
-                    if file_name is not None and entry.name != file_name:
+                    if file_name is not None and candidate_path.name != file_name:
                         continue
-                    if suffix is not None and not entry.name.endswith(suffix):
+                    if suffix is not None and not candidate_path.name.endswith(suffix):
                         continue
-                    results.append(Path(entry.path))
+                    results.append(candidate_path)
                     if len(results) >= max_results:
                         return sorted(results, key=lambda path: str(path))
         except OSError:
@@ -20036,6 +20271,48 @@ def _read_invocation_file_nofollow(
         os.close(directory_fd)
 
 
+def _read_invocation_file_allowlisted(
+    primary_root: Path,
+    path: Path,
+) -> tuple[str, os.stat_result]:
+    """Read an invocation file using strict no-follow descriptors under primary_root or an allowlisted skill root."""
+    try:
+        return _read_invocation_file_nofollow(primary_root, path)
+    except (OSError, ValueError):
+        resolved = path.resolve(strict=True)
+        matched_root = _match_allowed_invocation_root(
+            resolved,
+            _allowed_invocation_symlink_roots(),
+        )
+        if matched_root is None:
+            raise
+        return _read_invocation_file_nofollow(matched_root, resolved)
+
+
+def _default_invocation_execution_kind(kind: str, clean_name: str) -> str:
+    if kind in {"command", "skill", "plugin"}:
+        return "prompt_turn"
+    lowered = clean_name.strip().lower()
+    if lowered == "btw":
+        return "side_question"
+    if lowered in {
+        "model",
+        "effort",
+        "thinking",
+        "rename",
+        "name",
+        "resume",
+        "permissions",
+        "hooks",
+        "memory",
+        "mcp",
+    }:
+        return "structured_control"
+    if lowered in {"review", "security-review", "pr-comments", "init"}:
+        return "prompt_turn"
+    return "terminal_modal"
+
+
 def _title_from_invocation_name(name: str) -> str:
     parts = re.split(r"[-_\s]+", name.strip())
     return " ".join(p[:1].upper() + p[1:] for p in parts if p) or name
@@ -20055,8 +20332,10 @@ def _make_invocation(*, provider: str, trigger: str, name: str, description: str
                      source: str, kind: str, namespace: str, args=None,
                      insert_text: str | None = None, display_name: str | None = None,
                      source_path: Path | str | None = None, trust: dict | None = None,
-                     visibility: dict | None = None) -> dict:
+                     visibility: dict | None = None,
+                     execution_kind: str | None = None) -> dict:
     clean_name = name.lstrip("/$")
+    resolved_execution_kind = execution_kind or _default_invocation_execution_kind(kind, clean_name)
     return {
         "id": _invocation_id(provider, trigger, kind, namespace, clean_name),
         "provider": provider,
@@ -20070,6 +20349,7 @@ def _make_invocation(*, provider: str, trigger: str, name: str, description: str
         "source_path": str(Path(source_path).resolve()) if source_path else None,
         "description": description or "",
         "args": args,
+        "execution_kind": resolved_execution_kind,
         "trust": trust,
         "visibility": visibility or {"user_invocable": True, "hidden": False},
     }
@@ -20126,6 +20406,7 @@ def _builtin_invocations(provider: str) -> list[dict]:
             insert_text=str(cmd.get("name") or ""),
             source_path=None,
             trust={"local": True, "allowlisted_root": True, "signed": False},
+            execution_kind=str(cmd.get("execution_kind") or "").strip() or None,
         )
         for cmd in raw
     ]
@@ -20220,11 +20501,10 @@ def _scan_omp_skill_root(
         skills_dir,
         file_name="SKILL.md",
         max_depth=1,
+        allow_cross_root_symlinks=True,
     ):
         try:
-            if skill_md.parent.parent != skills_dir.resolve():
-                continue
-            text, stat_result = _read_invocation_file_nofollow(skills_dir, skill_md)
+            text, stat_result = _read_invocation_file_allowlisted(skills_dir, skill_md)
             if stat_result.st_size > _INVOCATION_MAX_SKILL_FILE_SIZE:
                 continue
             if total_bytes + stat_result.st_size > _INVOCATION_MAX_TOTAL_BYTES:
@@ -20236,19 +20516,23 @@ def _scan_omp_skill_root(
         if not _bool_frontmatter(frontmatter.get("user-invocable"), True):
             continue
         name = frontmatter.get("name") or skill_md.parent.name
+        clean_skill_name = name.lstrip("/")
+        if clean_skill_name.startswith("skill:"):
+            clean_skill_name = clean_skill_name[len("skill:"):]
         items.append(_make_invocation(
             provider="omp",
             trigger="/",
-            name=name,
+            name=clean_skill_name,
             description=frontmatter.get("description") or _first_prose_line(text),
             source=source,
             kind="skill",
             namespace=namespace,
             args=frontmatter.get("args"),
-            insert_text=f"/{name.lstrip('/')}",
+            insert_text=f"/skill:{clean_skill_name}",
             source_path=skill_md,
             trust={"local": True, "allowlisted_root": True, "signed": False},
             visibility={"user_invocable": True, "hidden": False},
+            execution_kind="prompt_turn",
         ))
     return items
 
@@ -20261,11 +20545,10 @@ def _scan_claude_skill_invocations() -> list:
         skills_dir,
         file_name="SKILL.md",
         max_depth=1,
+        allow_cross_root_symlinks=True,
     ):
-        if skill_md.parent.parent != skills_dir.resolve():
-            continue
         try:
-            text, stat_result = _read_invocation_file_nofollow(skills_dir, skill_md)
+            text, stat_result = _read_invocation_file_allowlisted(skills_dir, skill_md)
             if stat_result.st_size > _INVOCATION_MAX_SKILL_FILE_SIZE:
                 continue
             if total_bytes + stat_result.st_size > _INVOCATION_MAX_TOTAL_BYTES:
@@ -20290,7 +20573,156 @@ def _scan_claude_skill_invocations() -> list:
             source_path=skill_md,
             trust={"local": True, "allowlisted_root": True, "signed": False},
             visibility={"user_invocable": True, "hidden": False},
+            execution_kind="prompt_turn",
         ))
+    return items
+
+
+def _scan_antigravity_skill_invocations(cwd: str = "") -> list:
+    items: list = []
+    seen_names: set[str] = set()
+    roots: list[tuple[Path, str, str]] = []
+    if cwd and os.path.isdir(cwd):
+        roots.append((Path(cwd) / ".agents" / "skills", "project-skill", "project-skill"))
+    roots.extend([
+        (HOME / ".agents" / "skills", "skill", "skill"),
+        (HOME / ".gemini" / "antigravity-cli" / "builtin" / "skills", "builtin-skill", "builtin-skill"),
+    ])
+    total_bytes = 0
+    for skills_dir, source, namespace in roots:
+        for skill_md in _bounded_invocation_scan(
+            skills_dir,
+            file_name="SKILL.md",
+            max_depth=1,
+            allow_cross_root_symlinks=True,
+        ):
+            try:
+                text, stat_result = _read_invocation_file_allowlisted(skills_dir, skill_md)
+                if stat_result.st_size > _INVOCATION_MAX_SKILL_FILE_SIZE:
+                    continue
+                if total_bytes + stat_result.st_size > _INVOCATION_MAX_TOTAL_BYTES:
+                    return items
+            except OSError:
+                continue
+            total_bytes += stat_result.st_size
+            fm = _parse_md_frontmatter(text)
+            if not _bool_frontmatter(fm.get("user-invocable"), True):
+                continue
+            name = (fm.get("name") or skill_md.parent.name).lstrip("/")
+            if not name or name.lower() in seen_names:
+                continue
+            seen_names.add(name.lower())
+            items.append(_make_invocation(
+                provider="antigravity",
+                trigger="/",
+                name=name,
+                description=fm.get("description") or _first_prose_line(text),
+                source=source,
+                kind="skill",
+                namespace=namespace,
+                args=fm.get("args"),
+                insert_text=f"/{name}",
+                source_path=skill_md,
+                trust={"local": True, "allowlisted_root": True, "signed": False},
+                visibility={"user_invocable": True, "hidden": False},
+                execution_kind="prompt_turn",
+            ))
+    return items
+
+
+def _omp_live_snapshot_path(session_id: str = "") -> Path | None:
+    companion_root = HOME / ".claude" / "companion"
+    if session_id:
+        provider, native_id = _parse_agent_session_ref(session_id)
+        if provider == "omp" and native_id and _safe_agent_native_id(native_id):
+            resolved_native = _agent_registry_resolve_native_alias("omp", native_id)
+            for candidate_id in (resolved_native, native_id):
+                if candidate_id and _safe_agent_native_id(candidate_id):
+                    candidate = companion_root / "omp-sessions" / f"{candidate_id}.json"
+                    if candidate.is_file():
+                        return candidate
+    latest = companion_root / "omp-commands" / "latest.json"
+    if latest.is_file():
+        return latest
+    return None
+
+
+def _read_omp_live_snapshot(session_id: str = "") -> dict | None:
+    path = _omp_live_snapshot_path(session_id)
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+        if st.st_size <= 0 or st.st_size > 2 * 1024 * 1024:
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return payload if isinstance(payload, dict) else None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
+def _scan_omp_live_snapshot_invocations(
+    session_id: str = "",
+    *,
+    seen_skill_names: set[str] | None = None,
+    seen_command_names: set[str] | None = None,
+) -> list[dict]:
+    snapshot = _read_omp_live_snapshot(session_id)
+    if not snapshot:
+        return []
+    raw_commands = snapshot.get("commands")
+    if not isinstance(raw_commands, list):
+        return []
+    seen_skills = seen_skill_names if seen_skill_names is not None else set()
+    seen_cmds = seen_command_names if seen_command_names is not None else set()
+    items: list[dict] = []
+    for raw in raw_commands[:512]:
+        if not isinstance(raw, dict):
+            continue
+        raw_name = str(raw.get("name") or "").strip().lstrip("/")
+        if not raw_name:
+            continue
+        raw_source = str(raw.get("source") or "").strip().lower()
+        description = str(raw.get("description") or "").strip()
+        raw_path = str(raw.get("path") or "").strip() or None
+        if raw_source == "skill" or raw_name.startswith("skill:"):
+            skill_name = raw_name[len("skill:"):] if raw_name.startswith("skill:") else raw_name
+            if not skill_name or skill_name.lower() in seen_skills:
+                continue
+            seen_skills.add(skill_name.lower())
+            items.append(_make_invocation(
+                provider="omp",
+                trigger="/",
+                name=skill_name,
+                description=description,
+                source="skill",
+                kind="skill",
+                namespace="skill",
+                insert_text=f"/skill:{skill_name}",
+                source_path=raw_path if raw_path and os.path.exists(raw_path) else None,
+                trust={"local": True, "allowlisted_root": True, "signed": False},
+                visibility={"user_invocable": True, "hidden": False},
+                execution_kind="prompt_turn",
+            ))
+        else:
+            if raw_name.lower() in seen_cmds:
+                continue
+            seen_cmds.add(raw_name.lower())
+            source_label = "extension" if raw_source == "extension" else "user"
+            items.append(_make_invocation(
+                provider="omp",
+                trigger="/",
+                name=raw_name,
+                description=description,
+                source=source_label,
+                kind="command",
+                namespace=source_label,
+                insert_text=f"/{raw_name}",
+                source_path=raw_path if raw_path and os.path.exists(raw_path) else None,
+                trust={"local": True, "allowlisted_root": True, "signed": False},
+                visibility={"user_invocable": True, "hidden": False},
+                execution_kind="prompt_turn",
+            ))
     return items
 
 
@@ -20512,14 +20944,16 @@ def _provider_command_dir_name(provider: str) -> str | None:
 
 
 def _build_invocation_catalog(cwd: str = "", provider: str = "claude",
-                              trigger: str | None = None) -> list:
+                              trigger: str | None = None,
+                              session_id: str = "") -> list:
     provider = (provider or "claude").strip().lower()
     if not _provider_supports(provider, "commands"):
         return []
     items: list = []
     cmd_dir = _provider_command_dir_name(provider)
     if trigger in (None, "/"):
-        items.extend(_builtin_invocations(provider))
+        builtins = _builtin_invocations(provider)
+        items.extend(builtins)
         if provider == "omp":
             user_root = HOME / ".omp" / "agent" / "commands"
         elif cmd_dir:
@@ -20555,22 +20989,38 @@ def _build_invocation_catalog(cwd: str = "", provider: str = "claude",
             items.extend(_scan_claude_plugin_invocations())
             items.extend(_scan_claude_skill_invocations())
         elif provider == "omp":
-            items.extend(_scan_omp_skill_root(
-                HOME / ".omp" / "agent" / "skills",
-                source="skill",
-                namespace="skill",
-            ))
-            items.extend(_scan_omp_skill_root(
-                HOME / ".omp" / "agent" / "managed-skills",
-                source="managed-skill",
-                namespace="managed-skill",
-            ))
+            seen_omp_skills: set[str] = set()
+            seen_omp_commands: set[str] = {
+                str(item.get("name") or "").lower()
+                for item in items
+                if item.get("kind") in {"builtin", "command"}
+            }
+            omp_skill_roots: list[tuple[Path, str, str]] = []
             if cwd and os.path.isdir(cwd):
-                items.extend(_scan_omp_skill_root(
-                    Path(cwd) / ".omp" / "skills",
-                    source="project-skill",
-                    namespace="project-skill",
-                ))
+                omp_skill_roots.append((Path(cwd) / ".omp" / "skills", "project-skill", "project-skill"))
+            omp_skill_roots.extend([
+                (HOME / ".omp" / "agent" / "skills", "skill", "skill"),
+                (HOME / ".omp" / "agent" / "managed-skills", "managed-skill", "managed-skill"),
+                (HOME / ".agents" / "skills", "agents-skill", "agents-skill"),
+                (HOME / ".claude" / "skills", "claude-skill", "claude-skill"),
+            ])
+            for skill_dir, src_label, ns_label in omp_skill_roots:
+                for skill_item in _scan_omp_skill_root(
+                    skill_dir,
+                    source=src_label,
+                    namespace=ns_label,
+                ):
+                    key = str(skill_item.get("name") or "").lower()
+                    if key and key not in seen_omp_skills:
+                        seen_omp_skills.add(key)
+                        items.append(skill_item)
+            items.extend(_scan_omp_live_snapshot_invocations(
+                session_id,
+                seen_skill_names=seen_omp_skills,
+                seen_command_names=seen_omp_commands,
+            ))
+        elif provider == "antigravity":
+            items.extend(_scan_antigravity_skill_invocations(cwd=cwd))
     if provider == "codex" and trigger in (None, "$"):
         items.extend(_scan_codex_dollar_skill_invocations())
     return _dedupe_invocations(items)
@@ -20633,6 +21083,7 @@ def _collect_markdown_signature_entries(
     root: Path,
     *,
     resolved_root: Path | None = None,
+    allowed_symlink_roots: tuple[Path, ...] = (),
 ) -> list[tuple[str, float, int]]:
     entries: list[tuple[str, float, int]] = []
     seen_dirs: set[tuple[int, int]] = set()
@@ -20654,7 +21105,10 @@ def _collect_markdown_signature_entries(
             try:
                 if resolved_root is not None:
                     resolved = Path(md_raw).resolve()
-                    if not _path_is_relative_to(resolved, resolved_root):
+                    if (
+                        not _path_is_relative_to(resolved, resolved_root)
+                        and _match_allowed_invocation_root(resolved, allowed_symlink_roots) is None
+                    ):
                         continue
                     st = resolved.stat()
                     entries.append((str(resolved), st.st_mtime, st.st_size))
@@ -20667,14 +21121,69 @@ def _collect_markdown_signature_entries(
     return entries
 
 
+_INVOCATION_CATALOG_CACHE_LOCK = threading.Lock()
+_INVOCATION_CATALOG_CACHE_MAX = 64
+_INVOCATION_CATALOG_CACHE: OrderedDict[
+    tuple[str, str, str, str, str, str],
+    tuple[list[dict], dict],
+] = OrderedDict()
+
+
+def _cached_annotated_invocation_catalog(
+    *,
+    cwd: str = "",
+    provider: str = "claude",
+    trigger: str | None = None,
+    session_id: str = "",
+) -> tuple[str, list[dict], dict]:
+    provider_norm = (provider or "claude").strip().lower()
+    sig = _invocations_signature(
+        cwd=cwd,
+        provider=provider_norm,
+        trigger=trigger,
+        session_id=session_id,
+    )
+    if provider_norm not in _visible_agent_provider_ids():
+        items, extras = _catalog_payload_extras(provider_norm, [], sig)
+        return sig, items, extras
+    cache_key = (
+        str(HOME),
+        provider_norm,
+        cwd,
+        session_id,
+        trigger or "",
+        sig,
+    )
+    with _INVOCATION_CATALOG_CACHE_LOCK:
+        cached = _INVOCATION_CATALOG_CACHE.get(cache_key)
+        if cached is not None:
+            _INVOCATION_CATALOG_CACHE.move_to_end(cache_key)
+            return sig, cached[0], cached[1]
+    built = _build_invocation_catalog(
+        cwd=cwd,
+        provider=provider_norm,
+        trigger=trigger,
+        session_id=session_id,
+    )
+    annotated, extras = _catalog_payload_extras(provider_norm, built, sig)
+    with _INVOCATION_CATALOG_CACHE_LOCK:
+        _INVOCATION_CATALOG_CACHE[cache_key] = (annotated, extras)
+        _INVOCATION_CATALOG_CACHE.move_to_end(cache_key)
+        while len(_INVOCATION_CATALOG_CACHE) > _INVOCATION_CATALOG_CACHE_MAX:
+            _INVOCATION_CATALOG_CACHE.popitem(last=False)
+    return sig, annotated, extras
+
+
 def _invocations_signature(cwd: str = "", provider: str = "claude",
-                           trigger: str | None = None) -> str:
+                           trigger: str | None = None,
+                           session_id: str = "") -> str:
     provider = (provider or "claude").strip().lower()
     if not _provider_supports(provider, "commands"):
         return f"unsupported:{provider}:{trigger or ''}"
     h = hashlib.sha256()
     h.update(f"epoch:{_CATALOG_EPOCH}\n".encode())
     h.update(json.dumps(_builtin_catalog_meta_for(provider), sort_keys=True).encode())
+    allowed_symlink_roots = _allowed_invocation_symlink_roots()
     roots: list[Path] = []
     if trigger in (None, "/"):
         cmd_dir = _provider_command_dir_name(provider)
@@ -20688,12 +21197,31 @@ def _invocations_signature(cwd: str = "", provider: str = "claude",
             roots.extend([
                 HOME / ".omp" / "agent" / "skills",
                 HOME / ".omp" / "agent" / "managed-skills",
+                HOME / ".agents" / "skills",
+                HOME / ".claude" / "skills",
+            ])
+            snap_path = _omp_live_snapshot_path(session_id)
+            if snap_path is not None:
+                try:
+                    snap_st = snap_path.stat()
+                    h.update(f"OMP_SNAP:{snap_path}|{snap_st.st_mtime_ns}|{snap_st.st_size}\n".encode())
+                except OSError:
+                    pass
+        elif provider == "antigravity":
+            roots.extend([
+                HOME / ".agents" / "skills",
+                HOME / ".gemini" / "antigravity-cli" / "builtin" / "skills",
             ])
         if cwd and os.path.isdir(cwd):
             if provider == "omp":
                 roots.extend([
                     Path(cwd) / ".omp" / "commands",
                     Path(cwd) / ".omp" / "skills",
+                ])
+            elif provider == "antigravity":
+                roots.extend([
+                    Path(cwd) / ".gemini" / "commands",
+                    Path(cwd) / ".agents" / "skills",
                 ])
             elif cmd_dir:
                 roots.append(Path(cwd) / cmd_dir / "commands")
@@ -20707,7 +21235,15 @@ def _invocations_signature(cwd: str = "", provider: str = "claude",
         if not root.is_dir():
             h.update(b"M:" + str(resolved_root).encode() + b"\n")
             continue
-        entries = _collect_markdown_signature_entries(root, resolved_root=resolved_root)
+        entries = _collect_markdown_signature_entries(
+            root,
+            resolved_root=resolved_root,
+            allowed_symlink_roots=(
+                allowed_symlink_roots
+                if provider in {"claude", "omp", "antigravity"}
+                else ()
+            ),
+        )
         for path, mtime, size in entries:
             h.update(f"{path}|{mtime}|{size}\n".encode())
     return h.hexdigest()
@@ -28545,6 +29081,710 @@ def _answer_question(
     return dispatch_result
 
 
+_BTW_INJECT_TAG_RE = re.compile(r"<inject>([\s\S]*?)</inject>", re.IGNORECASE)
+_BTW_SAFE_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_BTW_SYSTEM_PROMPT = (
+    "You are answering a side question (/btw) alongside an active coding session. "
+    "Answer concisely, accurately, and directly using the conversation context. "
+    "Do not attempt to invoke tools or modify files. "
+    "If the user asks you to draft a prompt or instruction to send into the main coding session, "
+    "wrap that exact prompt inside <inject>...</inject> tags at the end of your reply."
+)
+_CLAUDE_BTW_LOCK = threading.Lock()
+_CLAUDE_BTW_PROCS: dict[tuple[str, str], subprocess.Popen] = {}
+
+
+def _extract_btw_inject_prompt(text: str | None) -> str | None:
+    if not text:
+        return None
+    matches = _BTW_INJECT_TAG_RE.findall(str(text))
+    if not matches:
+        return None
+    candidate = str(matches[-1] or "").strip()
+    return candidate or None
+
+
+def _normalize_btw_status(raw: object) -> str:
+    value = str(raw or "").strip().lower()
+    if value in {"running", "complete", "cancelled", "error", "interrupted"}:
+        return value
+    return "complete"
+
+
+def _annotate_btw_record_for_client(
+    raw: dict,
+    *,
+    provider: str,
+    session_id: str,
+) -> dict:
+    record_id = str(raw.get("id") or "").strip()
+    answer = str(raw.get("answer") or "")
+    follow_ups_raw = raw.get("followUps") if isinstance(raw.get("followUps"), list) else []
+    follow_ups: list[dict] = []
+    latest_inject = _extract_btw_inject_prompt(answer)
+    for idx, item in enumerate(follow_ups_raw[:64]):
+        if not isinstance(item, dict):
+            continue
+        fu_answer = str(item.get("answer") or "")
+        fu_inject = _extract_btw_inject_prompt(fu_answer)
+        if fu_inject:
+            latest_inject = fu_inject
+        follow_ups.append({
+            "index": idx,
+            "question": str(item.get("question") or ""),
+            "answer": fu_answer,
+            "status": _normalize_btw_status(item.get("status")),
+            "created_at": int(item.get("createdAt") or 0),
+            "updated_at": int(item.get("updatedAt") or 0),
+            "error": str(item.get("error") or "") or None,
+            "inject_prompt": fu_inject,
+        })
+    any_fu_running = any(fu["status"] == "running" for fu in follow_ups)
+    top_status = _normalize_btw_status(raw.get("status"))
+    if any_fu_running:
+        top_status = "running"
+    return {
+        "id": record_id,
+        "session_id": session_id,
+        "provider": provider,
+        "leaf_id": str(raw.get("leafId") or "") or None,
+        "question": str(raw.get("question") or ""),
+        "answer": answer,
+        "status": top_status,
+        "created_at": int(raw.get("createdAt") or 0),
+        "updated_at": int(raw.get("updatedAt") or 0),
+        "error": str(raw.get("error") or "") or None,
+        "follow_ups": follow_ups,
+        "inject_prompt": latest_inject,
+    }
+
+
+def _atomic_write_btw_json(file_path: Path, payload: dict) -> None:
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = file_path.with_name(f".{file_path.name}.{secrets.token_hex(6)}.tmp")
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    fd = os.open(
+        tmp_path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.write(fd, body)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, file_path)
+
+
+def _append_btw_stream_event(stream_dir: Path, record_id: str, event: dict) -> None:
+    try:
+        stream_dir.mkdir(parents=True, exist_ok=True)
+        stream_file = stream_dir / f"stream-{record_id}.jsonl"
+        line = (json.dumps({"ts": int(_time.time() * 1000), **event}, ensure_ascii=False) + "\n").encode("utf-8")
+        fd = os.open(
+            stream_file,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _omp_btw_mailbox_dir(native_id: str) -> Path:
+    return HOME / ".claude" / "companion" / "omp-btw" / native_id
+
+
+def _omp_btw_mailbox_ready(native_id: str) -> dict | None:
+    if not native_id or not _safe_agent_native_id(native_id):
+        return None
+    ready_path = _omp_btw_mailbox_dir(native_id) / "mailbox.ready"
+    try:
+        if not ready_path.is_file():
+            return None
+        payload = json.loads(ready_path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(payload, dict):
+            return None
+        pid = int(payload.get("pid") or 0)
+        if pid > 0 and not _process_alive(pid):
+            return None
+        return payload
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _omp_btw_mailbox_request(native_id: str, request: dict, *, timeout: float = 3.5) -> dict | None:
+    mailbox_dir = _omp_btw_mailbox_dir(native_id)
+    if _omp_btw_mailbox_ready(native_id) is None:
+        return None
+    req_id = f"{int(_time.time() * 1000)}-{secrets.token_hex(4)}"
+    req_file = mailbox_dir / f"req-{req_id}.json"
+    res_file = mailbox_dir / f"res-{req_id}.json"
+    payload = dict(request)
+    payload["id"] = req_id
+    try:
+        _atomic_write_btw_json(req_file, payload)
+    except OSError:
+        return None
+    deadline = _time.time() + max(0.2, timeout)
+    while _time.time() < deadline:
+        if res_file.is_file():
+            try:
+                raw = json.loads(res_file.read_text(encoding="utf-8", errors="replace"))
+                try:
+                    res_file.unlink()
+                except OSError:
+                    pass
+                return raw if isinstance(raw, dict) else None
+            except (OSError, json.JSONDecodeError):
+                pass
+        _time.sleep(0.025)
+    try:
+        req_file.unlink()
+    except OSError:
+        pass
+    return None
+
+
+def _resolve_omp_btw_history_dir(handler, native_id: str, session_id: str) -> Path | None:
+    resolved_native = _agent_registry_resolve_native_alias("omp", native_id) or native_id
+    for cand in (resolved_native, native_id):
+        snap = _read_omp_live_snapshot(f"omp:{cand}")
+        if isinstance(snap, dict) and snap.get("session_id") == cand:
+            art = str(snap.get("artifacts_dir") or "").strip()
+            if art:
+                return Path(art) / "btw-history"
+        ready = _omp_btw_mailbox_ready(cand)
+        if isinstance(ready, dict):
+            art = str(ready.get("artifacts_dir") or "").strip()
+            if art:
+                return Path(art) / "btw-history"
+    session_file_str = _omp_session_file_path(resolved_native) or _omp_session_file_path(native_id)
+    if session_file_str:
+        return Path(session_file_str).with_suffix("") / "btw-history"
+    if handler is not None:
+        try:
+            transcript_path = handler._resolve_session_transcript_path("omp", resolved_native, session_id)
+            if transcript_path is not None:
+                return transcript_path.with_suffix("") / "btw-history"
+        except Exception:
+            pass
+    return None
+
+
+def _claude_btw_history_dir(canonical_native_id: str) -> Path:
+    return HOME / ".claude" / "companion" / "btw-history" / "claude" / canonical_native_id
+
+
+def _load_btw_records_from_dir(
+    history_dir: Path | None,
+    *,
+    provider: str,
+    session_id: str,
+) -> list[dict]:
+    if history_dir is None or not history_dir.is_dir():
+        return []
+    records: list[dict] = []
+    try:
+        entries = sorted(history_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries[:128]:
+        name = entry.name
+        if not (name.startswith("entry-") and name.endswith(".json")):
+            continue
+        try:
+            st = entry.stat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 2 * 1024 * 1024:
+                continue
+            raw = json.loads(entry.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict) or not raw.get("id"):
+            continue
+        records.append(_annotate_btw_record_for_client(raw, provider=provider, session_id=session_id))
+    records.sort(key=lambda item: (int(item.get("updated_at") or 0), int(item.get("created_at") or 0)), reverse=True)
+    return records
+
+
+def _resolve_claude_executable() -> str | None:
+    if _provider_resolve_executable is not None:
+        try:
+            found = _provider_resolve_executable("claude")
+            if found:
+                return str(found)
+        except Exception:
+            pass
+    for candidate in (
+        HOME / ".local" / "bin" / "claude",
+        Path("/opt/homebrew/bin/claude"),
+        Path("/usr/local/bin/claude"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _resolve_claude_btw_context(handler, native_id: str, session_id: str) -> tuple[str, str | None, str]:
+    """Return (canonical_storage_id, claude_uuid_or_None, project_cwd)."""
+    resolved_native = _agent_registry_resolve_native_alias("claude", native_id) or native_id
+    claude_uuid: str | None = None
+    project_cwd = ""
+    uuid_re = Handler._CLAUDE_UUID_RE
+    for candidate in (resolved_native, native_id):
+        if uuid_re.match(candidate):
+            claude_uuid = candidate
+            break
+    reg = _agent_registry_get("claude", resolved_native) or _agent_registry_get("claude", native_id) or {}
+    if reg:
+        project_cwd = str(reg.get("project") or "").strip()
+        meta = _registry_metadata_from_row(reg)
+        meta_uuid = str(meta.get("claude_uuid") or meta.get("transcript_uuid") or "").strip()
+        if not claude_uuid and uuid_re.match(meta_uuid):
+            claude_uuid = meta_uuid
+    if _CLAUDE_SESSIONS is not None:
+        rec = _CLAUDE_SESSIONS.session_record(resolved_native) or _CLAUDE_SESSIONS.session_record(native_id) or {}
+        if not project_cwd:
+            project_cwd = str(rec.get("project") or "").strip()
+        rec_uuid = str(rec.get("claude_uuid") or "").strip()
+        if not claude_uuid and uuid_re.match(rec_uuid):
+            claude_uuid = rec_uuid
+    managed_store = _ensure_managed_provider_session_store()
+    if managed_store is not None:
+        mrow = managed_store.get(session_id)
+        if isinstance(mrow, dict):
+            if not project_cwd:
+                project_cwd = str(mrow.get("cwd") or mrow.get("project") or "").strip()
+            provider_sid = str(mrow.get("provider_session_id") or mrow.get("native_id") or "").strip()
+            if not claude_uuid and uuid_re.match(provider_sid):
+                claude_uuid = provider_sid
+    if handler is not None and not claude_uuid:
+        try:
+            tpath = handler._resolve_transcript(session_id)
+            if tpath is not None and uuid_re.match(tpath.stem):
+                claude_uuid = tpath.stem
+        except Exception:
+            pass
+    verified_uuid: str | None = None
+    if claude_uuid:
+        projects_dir = HOME / ".claude" / "projects"
+        if projects_dir.is_dir():
+            try:
+                for sub in projects_dir.iterdir():
+                    if (sub / f"{claude_uuid}.jsonl").is_file():
+                        verified_uuid = claude_uuid
+                        break
+            except OSError:
+                pass
+    storage_id = claude_uuid or resolved_native
+    if not project_cwd or not os.path.isdir(project_cwd):
+        project_cwd = str(HOME) if os.path.isdir(HOME) else "/tmp"
+    return storage_id, verified_uuid, project_cwd
+
+
+def _publish_btw_wakeup(session_id: str, canonical_session_id: str | None = None) -> None:
+    payload = {"type": "btw_changed", "ts": _time.time()}
+    _publish_session_event(f"btw:{session_id}", payload)
+    if canonical_session_id and canonical_session_id != session_id:
+        _publish_session_event(f"btw:{canonical_session_id}", payload)
+
+
+def _spawn_claude_btw_turn(
+    *,
+    claude_bin: str,
+    storage_id: str,
+    claude_uuid: str | None,
+    project_cwd: str,
+    session_id: str,
+    canonical_session_id: str,
+    record_id: str,
+    prompt_text: str,
+    follow_up_index: int | None = None,
+) -> None:
+    history_dir = _claude_btw_history_dir(storage_id)
+    entry_file = history_dir / f"entry-{record_id}.json"
+
+    def _update_entry(mutator) -> dict | None:
+        try:
+            raw = json.loads(entry_file.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw, dict):
+                return None
+            mutator(raw)
+            raw["updatedAt"] = int(_time.time() * 1000)
+            _atomic_write_btw_json(entry_file, raw)
+            return raw
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _runner():
+        argv = [
+            claude_bin,
+            "--print",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--system-prompt",
+            _BTW_SYSTEM_PROMPT,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ]
+        if claude_uuid:
+            argv.extend(["--resume", claude_uuid, "--fork-session"])
+        argv.append(prompt_text)
+
+        env = dict(os.environ)
+        env["HOME"] = str(HOME)
+        proc: subprocess.Popen | None = None
+        proc_key = (storage_id, record_id)
+        accumulated = ""
+        last_disk_flush = 0.0
+        error_text: str | None = None
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=project_cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+            with _CLAUDE_BTW_LOCK:
+                _CLAUDE_BTW_PROCS[proc_key] = proc
+
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                etype = str(event.get("type") or "")
+                delta_piece = ""
+                if etype == "stream_event":
+                    inner = event.get("event")
+                    if isinstance(inner, dict) and inner.get("type") == "content_block_delta":
+                        delta = inner.get("delta")
+                        if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                            delta_piece = str(delta.get("text") or "")
+                elif etype == "result":
+                    if bool(event.get("is_error")):
+                        error_text = str(event.get("result") or "Claude side question failed")[:400]
+                    elif not accumulated and event.get("result"):
+                        delta_piece = str(event.get("result") or "")
+                if delta_piece:
+                    accumulated += delta_piece
+                    _append_btw_stream_event(history_dir, record_id, {
+                        "type": "delta",
+                        "recordId": record_id,
+                        "followUpIndex": follow_up_index,
+                        "delta": delta_piece,
+                        "answer": accumulated,
+                    })
+                    now = _time.time()
+                    if now - last_disk_flush >= 0.12:
+                        last_disk_flush = now
+                        def _apply_partial(rec: dict) -> None:
+                            if follow_up_index is None:
+                                rec["answer"] = accumulated
+                            elif isinstance(rec.get("followUps"), list) and follow_up_index < len(rec["followUps"]):
+                                rec["followUps"][follow_up_index]["answer"] = accumulated
+                                rec["followUps"][follow_up_index]["updatedAt"] = int(now * 1000)
+                        _update_entry(_apply_partial)
+                    _publish_btw_wakeup(session_id, canonical_session_id)
+
+            stderr_out = ""
+            if proc.stderr is not None:
+                try:
+                    stderr_out = proc.stderr.read() or ""
+                except Exception:
+                    stderr_out = ""
+            rc = proc.wait(timeout=5)
+            with _CLAUDE_BTW_LOCK:
+                was_cancelled = _CLAUDE_BTW_PROCS.get(proc_key) is None
+                _CLAUDE_BTW_PROCS.pop(proc_key, None)
+
+            if was_cancelled:
+                final_status = "cancelled"
+            elif error_text or (rc != 0 and not accumulated):
+                final_status = "error"
+                if not error_text:
+                    error_text = (stderr_out.strip() or f"Claude exited with status {rc}")[:400]
+            else:
+                final_status = "complete"
+
+            def _apply_final(rec: dict) -> None:
+                now_ms = int(_time.time() * 1000)
+                if follow_up_index is None:
+                    rec["answer"] = accumulated
+                    rec["status"] = final_status
+                    if error_text and final_status == "error":
+                        rec["error"] = error_text
+                elif isinstance(rec.get("followUps"), list) and follow_up_index < len(rec["followUps"]):
+                    fu = rec["followUps"][follow_up_index]
+                    fu["answer"] = accumulated
+                    fu["status"] = final_status
+                    fu["updatedAt"] = now_ms
+                    if error_text and final_status == "error":
+                        fu["error"] = error_text
+
+            _update_entry(_apply_final)
+            _append_btw_stream_event(history_dir, record_id, {
+                "type": final_status,
+                "recordId": record_id,
+                "followUpIndex": follow_up_index,
+                "answer": accumulated,
+                "error": error_text,
+            })
+            _publish_btw_wakeup(session_id, canonical_session_id)
+        except Exception as exc:
+            with _CLAUDE_BTW_LOCK:
+                _CLAUDE_BTW_PROCS.pop(proc_key, None)
+            err_msg = str(exc)[:300]
+            def _apply_exc(rec: dict) -> None:
+                if follow_up_index is None:
+                    rec["status"] = "error"
+                    rec["error"] = err_msg
+                elif isinstance(rec.get("followUps"), list) and follow_up_index < len(rec["followUps"]):
+                    rec["followUps"][follow_up_index]["status"] = "error"
+                    rec["followUps"][follow_up_index]["error"] = err_msg
+            _update_entry(_apply_exc)
+            _publish_btw_wakeup(session_id, canonical_session_id)
+        finally:
+            if proc is not None:
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
+
+    worker = threading.Thread(
+        target=_runner,
+        name=f"claude-btw-{record_id[:12]}",
+        daemon=True,
+    )
+    worker.start()
+
+
+def _provider_picker_metadata_for_session(
+    provider: str,
+    native_id: str,
+    session_id: str,
+) -> dict:
+    """Live model and effort options for cross-provider SlashArgumentPicker."""
+    resolved_native = _agent_registry_resolve_native_alias(provider, native_id) or native_id
+    reg = _agent_registry_get(provider, resolved_native) or _agent_registry_get(provider, native_id) or {}
+    meta = _registry_metadata_from_row(reg) if reg else {}
+    active_model = str(reg.get("model") or meta.get("model") or "").strip() or None
+    thinking_level = str(reg.get("effort") or meta.get("effort") or "").strip() or None
+    available_models: list[dict] = []
+    effort_levels: list[str] = []
+
+    if provider == "omp":
+        effort_levels = ["off", "minimal", "low", "medium", "high", "xhigh"]
+        snap = _read_omp_live_snapshot(f"omp:{resolved_native}") or _read_omp_live_snapshot(session_id)
+        if isinstance(snap, dict):
+            snap_models = snap.get("available_models")
+            if isinstance(snap_models, list):
+                for m in snap_models[:120]:
+                    if isinstance(m, dict) and m.get("id"):
+                        available_models.append({
+                            "id": str(m["id"]),
+                            "name": str(m.get("name") or m["id"]),
+                            "provider": str(m.get("provider") or "") or None,
+                            "reasoning": bool(m.get("reasoning", False)),
+                        })
+            cur_m = snap.get("active_model")
+            if isinstance(cur_m, dict) and cur_m.get("id"):
+                prov_prefix = str(cur_m.get("provider") or "").strip()
+                mid = str(cur_m.get("id") or "").strip()
+                active_model = f"{prov_prefix}/{mid}" if prov_prefix and "/" not in mid else mid
+            if snap.get("thinking_level"):
+                thinking_level = str(snap["thinking_level"])
+        if not available_models:
+            available_models = [
+                {"id": "anthropic/claude-opus-4-7", "name": "Claude Opus 4.7", "provider": "anthropic", "reasoning": True},
+                {"id": "anthropic/claude-sonnet-4-6", "name": "Claude Sonnet 4.6", "provider": "anthropic", "reasoning": True},
+                {"id": "openai-codex/gpt-5.4", "name": "GPT-5.4", "provider": "openai-codex", "reasoning": True},
+                {"id": "openai-codex/gpt-5.3-codex", "name": "GPT-5.3 Codex", "provider": "openai-codex", "reasoning": True},
+            ]
+    elif provider == "claude":
+        effort_levels = ["low", "medium", "high", "max"]
+        available_models = [
+            {"id": "sonnet", "name": "Sonnet (Recommended daily coding)", "provider": "anthropic", "reasoning": True},
+            {"id": "opus", "name": "Opus (Deep architecture & reasoning)", "provider": "anthropic", "reasoning": True},
+            {"id": "haiku", "name": "Haiku (Fastest responses)", "provider": "anthropic", "reasoning": False},
+            {"id": "opusplan", "name": "Opus Plan + Sonnet Execution", "provider": "anthropic", "reasoning": True},
+        ]
+    elif provider == "codex":
+        effort_levels = ["low", "medium", "high", "xhigh"]
+        codex_cache = HOME / ".codex" / "models_cache.json"
+        if codex_cache.is_file():
+            try:
+                raw_cache = json.loads(codex_cache.read_text(encoding="utf-8", errors="replace"))
+                models_list = raw_cache.get("models") if isinstance(raw_cache, dict) else None
+                if isinstance(models_list, list):
+                    for item in models_list[:40]:
+                        if isinstance(item, dict) and item.get("slug"):
+                            vis = str(item.get("visibility") or "list").lower()
+                            if vis == "hide":
+                                continue
+                            slug = str(item["slug"])
+                            available_models.append({
+                                "id": slug,
+                                "name": str(item.get("display_name") or slug),
+                                "provider": "openai",
+                                "reasoning": True,
+                            })
+            except (OSError, json.JSONDecodeError):
+                pass
+        if not available_models:
+            available_models = [
+                {"id": "gpt-5.4", "name": "GPT-5.4", "provider": "openai", "reasoning": True},
+                {"id": "gpt-5.3-codex", "name": "GPT-5.3 Codex", "provider": "openai", "reasoning": True},
+                {"id": "o3", "name": "o3", "provider": "openai", "reasoning": True},
+                {"id": "o4-mini", "name": "o4-mini", "provider": "openai", "reasoning": True},
+            ]
+    return {
+        "active_model": active_model,
+        "available_models": available_models,
+        "thinking_level": thinking_level,
+        "effort_levels": effort_levels,
+    }
+
+
+def _session_btw_live_dirs(handler, provider: str, native_id: str, session_id: str) -> tuple[Path | None, Path | None]:
+    """Return (history_dir, stream_dir) for live SSE watching."""
+    if provider == "omp":
+        resolved_native = _agent_registry_resolve_native_alias("omp", native_id) or native_id
+        return (
+            _resolve_omp_btw_history_dir(handler, resolved_native, session_id),
+            _omp_btw_mailbox_dir(resolved_native),
+        )
+    if provider == "claude":
+        storage_id, _uuid, _cwd = _resolve_claude_btw_context(handler, native_id, session_id)
+        cdir = _claude_btw_history_dir(storage_id)
+        return (cdir, cdir)
+    return (None, None)
+
+
+def _drain_session_btw_live_events(
+    *,
+    handler,
+    provider: str,
+    native_id: str,
+    session_id: str,
+    state: dict,
+    emit_fn,
+    force: bool = False,
+) -> bool:
+    if provider not in {"omp", "claude"}:
+        return True
+    now = _time.time()
+    min_interval = 0.12 if state.get("has_running") else 1.0
+    if not force and (now - float(state.get("last_check") or 0.0)) < min_interval:
+        return True
+    state["last_check"] = now
+    history_dir, stream_dir = _session_btw_live_dirs(handler, provider, native_id, session_id)
+    initialized = bool(state.get("initialized"))
+    entry_sigs: dict[str, tuple[int, int]] = state.setdefault("entry_sigs", {})
+    stream_offsets: dict[str, int] = state.setdefault("stream_offsets", {})
+
+    if stream_dir is not None and stream_dir.is_dir():
+        try:
+            stream_files = sorted(
+                p for p in stream_dir.iterdir()
+                if p.name.startswith("stream-") and p.name.endswith(".jsonl")
+            )
+        except OSError:
+            stream_files = []
+        for sf in stream_files[:32]:
+            key = sf.name
+            try:
+                st = sf.stat()
+            except OSError:
+                continue
+            if not initialized:
+                stream_offsets[key] = int(st.st_size)
+                continue
+            prev_off = int(stream_offsets.get(key, 0))
+            if st.st_size <= prev_off:
+                continue
+            try:
+                with open(sf, "rb") as fh:
+                    fh.seek(prev_off)
+                    chunk = fh.read(min(256 * 1024, int(st.st_size) - prev_off))
+                    stream_offsets[key] = fh.tell()
+            except OSError:
+                continue
+            for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    ev = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict) or ev.get("type") != "delta":
+                    continue
+                if not emit_fn("btw_delta", {
+                    "record_id": str(ev.get("recordId") or ""),
+                    "follow_up_index": ev.get("followUpIndex"),
+                    "delta": str(ev.get("delta") or ""),
+                    "answer": str(ev.get("answer") or ""),
+                }, source="session-btw"):
+                    return False
+
+    has_running = False
+    if history_dir is not None and history_dir.is_dir():
+        try:
+            entry_files = sorted(
+                p for p in history_dir.iterdir()
+                if p.name.startswith("entry-") and p.name.endswith(".json")
+            )
+        except OSError:
+            entry_files = []
+        for ef in entry_files[:64]:
+            try:
+                st = ef.stat()
+                if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 2 * 1024 * 1024:
+                    continue
+                sig = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                continue
+            changed = entry_sigs.get(ef.name) != sig
+            if not changed and initialized:
+                continue
+            try:
+                raw = json.loads(ef.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(raw, dict) or not raw.get("id"):
+                continue
+            entry_sigs[ef.name] = sig
+            annotated = _annotate_btw_record_for_client(raw, provider=provider, session_id=session_id)
+            if annotated.get("status") == "running":
+                has_running = True
+            if initialized or annotated.get("status") == "running":
+                if not emit_fn("btw_record", {"record": annotated}, source="session-btw"):
+                    return False
+    state["has_running"] = has_running
+    state["initialized"] = True
+    return True
+
+
 def _session_file_turn_state(provider: str, row: dict | None) -> dict | None:
     """The turn as a session's own files state it, in the turn-state shape."""
     facts = _session_file_facts(provider, row)
@@ -33644,6 +34884,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_session_driver(q)
             elif u.path == "/answer-question":
                 self._handle_answer_question(q)
+            elif u.path == "/session-btw":
+                if (getattr(self, "command", "") or "").upper() == "POST":
+                    self._handle_session_btw_post(q)
+                else:
+                    self._handle_session_btw_get(q)
             elif u.path == "/sigint":
                 self._handle_sigint(q)
             elif u.path == "/sigterm":
@@ -37684,9 +38929,10 @@ class Handler(BaseHTTPRequestHandler):
         last_semantic_truth_digest = ""
         last_truth_emit_at = 0.0
         last_receipt_check = 0.0
+        managed_btw_watch_state: dict = {}
         deadline = _time.time() + 600.0
         subscription = (
-            SESSION_EVENT_HUB.subscribe(f"log:{session_id}")
+            SESSION_EVENT_HUB.subscribe_many([f"log:{session_id}", f"btw:{session_id}"])
             if SESSION_EVENT_HUB is not None
             else None
         )
@@ -37783,6 +39029,16 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         continue
                 now = _time.time()
+                if not _drain_session_btw_live_events(
+                    handler=self,
+                    provider=provider,
+                    native_id=native_id,
+                    session_id=session_id,
+                    state=managed_btw_watch_state,
+                    emit_fn=emit,
+                    force=True,
+                ):
+                    return
                 if now - last_receipt_check >= 2.0:
                     last_receipt_check = now
                     for receipt_event in _session_live_control_receipts_since(
@@ -37967,6 +39223,7 @@ class Handler(BaseHTTPRequestHandler):
                         f"turn:{identity_provider}:{identity_native_id}",
                         f"approvals:{identity_provider}:{identity_native_id}",
                         f"approvals:{identity_provider}:{identity}",
+                        f"btw:{identity}",
                     })
                 for identity in identities:
                     topics.add(f"receipts:{identity}")
@@ -37976,6 +39233,7 @@ class Handler(BaseHTTPRequestHandler):
             last_terminal_check = 0.0
             last_receipt_check = 0.0
             last_watch_retry = 0.0
+            btw_watch_state: dict = {}
             broker_hint = None
             broker_hint_at = -10.0
             terminal_silent_streak = 0
@@ -38013,11 +39271,14 @@ class Handler(BaseHTTPRequestHandler):
             while _time.time() < deadline:
                 if not self._stream_authorization_is_current():
                     return
-                want_terminal = want_transcript = want_receipts = want_approval = False
+                want_terminal = want_transcript = want_receipts = want_approval = want_btw = False
                 if merged_events is not None:
-                    wake = merged_events.get(
-                        timeout=_session_live_event_wait_timeout(terminal_silent_streak)
+                    wait_timeout = (
+                        0.12
+                        if btw_watch_state.get("has_running")
+                        else _session_live_event_wait_timeout(terminal_silent_streak)
                     )
+                    wake = merged_events.get(timeout=wait_timeout)
                     while wake is not None:
                         wake_kind = str(wake.get("type") or "")
                         if wake_kind == "broker_output":
@@ -38035,21 +39296,23 @@ class Handler(BaseHTTPRequestHandler):
                             want_receipts = True
                         elif wake_kind == "approval_changed":
                             want_approval = True
+                        elif wake_kind == "btw_changed":
+                            want_btw = True
                         elif wake_kind == "session_identity_linked":
                             # Refresh the broker and canonical topic set in
                             # this pass. Waiting for the normal five-second
                             # broker hint refresh leaves a newly linked Claude
                             # viewer attached only to its temporary identity.
-                            want_terminal = want_transcript = want_receipts = want_approval = True
+                            want_terminal = want_transcript = want_receipts = want_approval = want_btw = True
                             broker_hint_at = -10.0
                         else:
                             # queue_gap and broker transitions: unknown scope,
                             # so drain every plane once.
-                            want_terminal = want_transcript = want_receipts = want_approval = True
+                            want_terminal = want_transcript = want_receipts = want_approval = want_btw = True
                         wake = merged_events.get(timeout=0)
                 else:
                     _time.sleep(0.25)
-                    want_terminal = want_transcript = want_receipts = want_approval = True
+                    want_terminal = want_transcript = want_receipts = want_approval = want_btw = True
                 now = _time.time()
 
                 if (
@@ -38352,6 +39615,17 @@ class Handler(BaseHTTPRequestHandler):
                                 source="turn-state",
                             ):
                                 return
+
+                if not _drain_session_btw_live_events(
+                    handler=self,
+                    provider=provider,
+                    native_id=native_id,
+                    session_id=session_id,
+                    state=btw_watch_state,
+                    emit_fn=emit,
+                    force=want_btw,
+                ):
+                    return
 
                 if send_freshness and now - last_freshness_at >= 1.0:
                     truth_checked_at = None
@@ -46011,6 +47285,546 @@ class Handler(BaseHTTPRequestHandler):
             error_message=message,
             fields=dict(response),
             audit_action={"type": "answer_question", "state": state, "error_code": code, "backend": backend},
+        )
+        response["deduped"] = False
+        self._send_json(response, status=status)
+
+    def _handle_session_btw_get(self, q):
+        raw_session = str(q.get("session", [""])[0] or "").strip()
+        provider, native_id = _parse_agent_session_ref(raw_session)
+        if (
+            ":" not in raw_session
+            or not native_id
+            or not _valid_provider_filter(provider, allow_all=False)
+            or not _safe_agent_native_id(native_id)
+        ):
+            self._send_json({
+                "ok": False,
+                "error": {
+                    "code": "bad_session",
+                    "message": "A provider-qualified session query parameter is required.",
+                },
+            }, status=400)
+            return
+        session_id = _qualified_session_id(provider, native_id)
+        resolved_native = _agent_registry_resolve_native_alias(provider, native_id) or native_id
+        picker_meta = _provider_picker_metadata_for_session(provider, resolved_native, session_id)
+        supported = False
+        mailbox_active = False
+        records: list[dict] = []
+        if provider == "omp":
+            supported = True
+            mailbox_active = _omp_btw_mailbox_ready(resolved_native) is not None
+            history_dir = _resolve_omp_btw_history_dir(self, resolved_native, session_id)
+            records = _load_btw_records_from_dir(history_dir, provider="omp", session_id=session_id)
+        elif provider == "claude":
+            claude_bin = _resolve_claude_executable()
+            storage_id, _uuid, _cwd = _resolve_claude_btw_context(self, resolved_native, session_id)
+            supported = claude_bin is not None
+            records = _load_btw_records_from_dir(
+                _claude_btw_history_dir(storage_id),
+                provider="claude",
+                session_id=session_id,
+            )
+        self._send_json({
+            "ok": True,
+            "session_id": session_id,
+            "provider": provider,
+            "supported": supported,
+            "mailbox_active": mailbox_active,
+            **picker_meta,
+            "records": records,
+        })
+
+    def _dispatch_session_btw_action(
+        self,
+        *,
+        provider: str,
+        native_id: str,
+        session_id: str,
+        action: str,
+        payload: dict,
+    ) -> dict:
+        def refused(status: int, code: str, message: str, *, backend: str = "session_btw") -> dict:
+            return {
+                "ok": False,
+                "status": status,
+                "code": code,
+                "message": message,
+                "backend": backend,
+            }
+
+        resolved_native = _agent_registry_resolve_native_alias(provider, native_id) or native_id
+        canonical_session_id = _qualified_session_id(provider, resolved_native)
+
+        if provider == "omp":
+            ready = _omp_btw_mailbox_ready(resolved_native)
+            if ready is not None:
+                req: dict[str, Any] = {"action": action}
+                if action in {"ask", "follow_up"}:
+                    question = str(payload.get("question") or "").strip()
+                    if not question or len(question) > 32768:
+                        return refused(400, "bad_question", "A non-empty question up to 32 KB is required.", backend="omp_extension_mailbox")
+                    req["question"] = question
+                if action in {"follow_up", "cancel", "inject", "branch"}:
+                    rec_id = str(payload.get("record_id") or "").strip()
+                    if rec_id and not _BTW_SAFE_RECORD_ID_RE.match(rec_id):
+                        return refused(400, "bad_record_id", "Invalid record_id.", backend="omp_extension_mailbox")
+                    if action != "cancel" and not rec_id:
+                        return refused(400, "record_id_required", "record_id is required.", backend="omp_extension_mailbox")
+                    if rec_id:
+                        req["recordId"] = rec_id
+                if action == "ask":
+                    rec_id = str(payload.get("record_id") or "").strip()
+                    if rec_id and _BTW_SAFE_RECORD_ID_RE.match(rec_id):
+                        req["recordId"] = rec_id
+                if action == "set_model":
+                    req["model"] = str(payload.get("model") or "").strip()
+                elif action == "set_thinking":
+                    req["level"] = str(payload.get("level") or "").strip()
+                elif action == "set_name":
+                    req["name"] = str(payload.get("name") or "").strip()
+
+                res = _omp_btw_mailbox_request(resolved_native, req, timeout=4.0)
+                if res is None:
+                    return refused(
+                        503,
+                        "btw_mailbox_timeout",
+                        "The OMP session did not respond to the side-question mailbox in time.",
+                        backend="omp_extension_mailbox",
+                    )
+                if not res.get("ok"):
+                    err = res.get("error") if isinstance(res.get("error"), dict) else {}
+                    code = str(err.get("code") or "btw_action_rejected")
+                    msg = str(err.get("message") or "The OMP session rejected the side-question action.")
+                    http_status = 404 if "not_found" in code else (409 if code in {"btw_busy", "branch_requires_idle", "branch_leaf_moved", "branch_single_turn_only"} else 400)
+                    return refused(http_status, code, msg, backend="omp_extension_mailbox")
+                out: dict[str, Any] = {
+                    "ok": True,
+                    "status": 200,
+                    "session_id": session_id,
+                    "action": action,
+                    "backend": "omp_extension_mailbox",
+                }
+                if isinstance(res.get("record"), dict):
+                    out["record"] = _annotate_btw_record_for_client(
+                        res["record"],
+                        provider="omp",
+                        session_id=session_id,
+                    )
+                if action == "inject":
+                    out["injected"] = True
+                    out["delegate_to_send"] = False
+                    out["inject_prompt"] = str(res.get("injected_text") or "")
+                elif action == "branch":
+                    out["branched"] = True
+                elif action in {"set_model", "set_thinking", "set_name"}:
+                    out["applied_in_process"] = True
+                    out["delegate_to_send"] = False
+                    for key in ("model", "thinking_level", "name"):
+                        if key in res:
+                            out[key] = res[key]
+                _publish_btw_wakeup(session_id, canonical_session_id)
+                return out
+
+            # Fallback for older OMP processes without an active extension mailbox:
+            if action in {"set_model", "set_thinking", "set_name"}:
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "session_id": session_id,
+                    "action": action,
+                    "applied_in_process": False,
+                    "delegate_to_send": True,
+                    "backend": "omp_pty_fallback",
+                }
+            if action == "inject":
+                rec_id = str(payload.get("record_id") or "").strip()
+                history_dir = _resolve_omp_btw_history_dir(self, resolved_native, session_id)
+                inject_prompt = str(payload.get("prompt") or "").strip()
+                if not inject_prompt and history_dir and _BTW_SAFE_RECORD_ID_RE.match(rec_id):
+                    ef = history_dir / f"entry-{rec_id}.json"
+                    if ef.is_file():
+                        try:
+                            raw = json.loads(ef.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(raw, dict):
+                                ann = _annotate_btw_record_for_client(raw, provider="omp", session_id=session_id)
+                                inject_prompt = str(ann.get("inject_prompt") or "")
+                        except Exception:
+                            pass
+                if not inject_prompt:
+                    return refused(400, "no_inject_prompt", "No <inject> prompt was found on this side question.", backend="omp_pty_fallback")
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "session_id": session_id,
+                    "action": "inject",
+                    "injected": False,
+                    "delegate_to_send": True,
+                    "inject_prompt": inject_prompt,
+                    "backend": "omp_pty_fallback",
+                }
+            if action != "ask":
+                return refused(
+                    409,
+                    "btw_mailbox_unavailable",
+                    "This OMP session was started before live side-question controls were loaded. Restart or resume the session to use follow-ups, cancel, or branch.",
+                    backend="omp_pty_fallback",
+                )
+            question = " ".join(str(payload.get("question") or "").split())
+            if not question or len(question) > 16384:
+                return refused(400, "bad_question", "A non-empty question is required.", backend="omp_pty_fallback")
+            reg = _agent_registry_get("omp", resolved_native) or _agent_registry_get("omp", native_id)
+            if not reg or reg.get("closed_at") is not None:
+                return refused(409, "session_closed", "OMP session is closed.", backend="omp_pty_fallback")
+            history_dir = _resolve_omp_btw_history_dir(self, resolved_native, session_id)
+            before_names = set()
+            if history_dir and history_dir.is_dir():
+                try:
+                    before_names = {p.name for p in history_dir.iterdir() if p.name.startswith("entry-") and p.name.endswith(".json")}
+                except OSError:
+                    before_names = set()
+            slash_line = f"/btw {question}"
+            broker_session = _registry_owned_broker_session("omp", resolved_native, reg)
+            if broker_session is not None and PTY_BROKER is not None:
+                send_res, _, _ = _broker_send_text_with_truth(
+                    _broker_session_id(broker_session),
+                    slash_line,
+                    public_session_id=session_id,
+                )
+            else:
+                tty = str(reg.get("terminal_tty") or "").strip()
+                if not tty:
+                    return refused(409, "terminal_unavailable", "OMP session has no controllable terminal.", backend="omp_pty_fallback")
+                send_res = _send_terminal_app_text_exact(tty, slash_line)
+            if not send_res.get("ok"):
+                return refused(503, "pty_send_failed", "Could not dispatch /btw to the OMP terminal.", backend="omp_pty_fallback")
+            matched_record = None
+            if history_dir is not None:
+                wait_until = _time.time() + 1.8
+                while _time.time() < wait_until:
+                    if history_dir.is_dir():
+                        try:
+                            new_files = [
+                                p for p in history_dir.iterdir()
+                                if p.name.startswith("entry-") and p.name.endswith(".json") and p.name not in before_names
+                            ]
+                        except OSError:
+                            new_files = []
+                        if new_files:
+                            newest = max(new_files, key=lambda p: p.stat().st_mtime_ns)
+                            try:
+                                raw = json.loads(newest.read_text(encoding="utf-8", errors="replace"))
+                                if isinstance(raw, dict) and raw.get("id"):
+                                    matched_record = _annotate_btw_record_for_client(raw, provider="omp", session_id=session_id)
+                                    break
+                            except Exception:
+                                pass
+                    _time.sleep(0.06)
+            return {
+                "ok": True,
+                "status": 200,
+                "session_id": session_id,
+                "action": "ask",
+                "record": matched_record,
+                "pending_terminal_capture": matched_record is None,
+                "backend": "omp_pty_fallback",
+            }
+
+        if provider == "claude":
+            if action in {"set_model", "set_thinking", "set_name"}:
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "session_id": session_id,
+                    "action": action,
+                    "applied_in_process": False,
+                    "delegate_to_send": True,
+                    "backend": "claude_ephemeral_fork",
+                }
+            claude_bin = _resolve_claude_executable()
+            if not claude_bin:
+                return refused(503, "claude_binary_unavailable", "Claude Code CLI is not installed on this Mac.", backend="claude_ephemeral_fork")
+            storage_id, claude_uuid, project_cwd = _resolve_claude_btw_context(self, resolved_native, session_id)
+            history_dir = _claude_btw_history_dir(storage_id)
+
+            if action == "ask":
+                question = str(payload.get("question") or "").strip()
+                if not question or len(question) > 32768:
+                    return refused(400, "bad_question", "A non-empty question up to 32 KB is required.", backend="claude_ephemeral_fork")
+                requested_id = str(payload.get("record_id") or "").strip()
+                rec_id = requested_id if _BTW_SAFE_RECORD_ID_RE.match(requested_id) else secrets.token_hex(8)
+                now_ms = int(_time.time() * 1000)
+                raw_record = {
+                    "id": rec_id,
+                    "leafId": claude_uuid or storage_id,
+                    "question": question,
+                    "answer": "",
+                    "status": "running",
+                    "createdAt": now_ms,
+                    "updatedAt": now_ms,
+                }
+                _atomic_write_btw_json(history_dir / f"entry-{rec_id}.json", raw_record)
+                _spawn_claude_btw_turn(
+                    claude_bin=claude_bin,
+                    storage_id=storage_id,
+                    claude_uuid=claude_uuid,
+                    project_cwd=project_cwd,
+                    session_id=session_id,
+                    canonical_session_id=canonical_session_id,
+                    record_id=rec_id,
+                    prompt_text=question,
+                    follow_up_index=None,
+                )
+                _publish_btw_wakeup(session_id, canonical_session_id)
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "session_id": session_id,
+                    "action": "ask",
+                    "record": _annotate_btw_record_for_client(raw_record, provider="claude", session_id=session_id),
+                    "backend": "claude_ephemeral_fork",
+                }
+
+            if action == "follow_up":
+                rec_id = str(payload.get("record_id") or "").strip()
+                question = str(payload.get("question") or "").strip()
+                if not _BTW_SAFE_RECORD_ID_RE.match(rec_id):
+                    return refused(400, "bad_record_id", "Valid record_id is required.", backend="claude_ephemeral_fork")
+                if not question or len(question) > 32768:
+                    return refused(400, "bad_question", "A non-empty follow-up question is required.", backend="claude_ephemeral_fork")
+                entry_file = history_dir / f"entry-{rec_id}.json"
+                if not entry_file.is_file():
+                    return refused(404, "record_not_found", "Side-question thread was not found.", backend="claude_ephemeral_fork")
+                try:
+                    raw_record = json.loads(entry_file.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, json.JSONDecodeError):
+                    return refused(500, "record_corrupt", "Could not read side-question thread.", backend="claude_ephemeral_fork")
+                if not isinstance(raw_record, dict):
+                    return refused(500, "record_corrupt", "Invalid side-question thread.", backend="claude_ephemeral_fork")
+                with _CLAUDE_BTW_LOCK:
+                    if (storage_id, rec_id) in _CLAUDE_BTW_PROCS:
+                        return refused(409, "btw_busy", "This side question is still streaming a reply.", backend="claude_ephemeral_fork")
+                prior_turns = [f"Previous side question: {raw_record.get('question', '')}\nPrevious side answer: {raw_record.get('answer', '')}"]
+                follow_ups = list(raw_record.get("followUps") or [])
+                for item in follow_ups:
+                    if isinstance(item, dict):
+                        prior_turns.append(
+                            f"Follow-up question: {item.get('question', '')}\nFollow-up answer: {item.get('answer', '')}"
+                        )
+                now_ms = int(_time.time() * 1000)
+                fu_idx = len(follow_ups)
+                follow_ups.append({
+                    "question": question,
+                    "answer": "",
+                    "status": "running",
+                    "createdAt": now_ms,
+                    "updatedAt": now_ms,
+                })
+                raw_record["followUps"] = follow_ups
+                raw_record["updatedAt"] = now_ms
+                _atomic_write_btw_json(entry_file, raw_record)
+                combined_prompt = (
+                    "Side-question thread history (not part of the main transcript):\n\n"
+                    + "\n\n".join(prior_turns)
+                    + f"\n\nNew follow-up side question:\n{question}"
+                )
+                _spawn_claude_btw_turn(
+                    claude_bin=claude_bin,
+                    storage_id=storage_id,
+                    claude_uuid=claude_uuid,
+                    project_cwd=project_cwd,
+                    session_id=session_id,
+                    canonical_session_id=canonical_session_id,
+                    record_id=rec_id,
+                    prompt_text=combined_prompt,
+                    follow_up_index=fu_idx,
+                )
+                _publish_btw_wakeup(session_id, canonical_session_id)
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "session_id": session_id,
+                    "action": "follow_up",
+                    "record": _annotate_btw_record_for_client(raw_record, provider="claude", session_id=session_id),
+                    "backend": "claude_ephemeral_fork",
+                }
+
+            if action == "cancel":
+                rec_id = str(payload.get("record_id") or "").strip()
+                cancelled_any = False
+                with _CLAUDE_BTW_LOCK:
+                    keys = [
+                        key for key in list(_CLAUDE_BTW_PROCS.keys())
+                        if key[0] == storage_id and (not rec_id or key[1] == rec_id)
+                    ]
+                    for key in keys:
+                        proc = _CLAUDE_BTW_PROCS.pop(key, None)
+                        if proc is not None:
+                            cancelled_any = True
+                            try:
+                                proc.terminate()
+                            except OSError:
+                                pass
+                updated_record = None
+                if rec_id and _BTW_SAFE_RECORD_ID_RE.match(rec_id):
+                    ef = history_dir / f"entry-{rec_id}.json"
+                    if ef.is_file():
+                        try:
+                            raw_record = json.loads(ef.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(raw_record, dict):
+                                now_ms = int(_time.time() * 1000)
+                                if raw_record.get("status") == "running":
+                                    raw_record["status"] = "cancelled"
+                                for fu in (raw_record.get("followUps") or []):
+                                    if isinstance(fu, dict) and fu.get("status") == "running":
+                                        fu["status"] = "cancelled"
+                                        fu["updatedAt"] = now_ms
+                                raw_record["updatedAt"] = now_ms
+                                _atomic_write_btw_json(ef, raw_record)
+                                updated_record = _annotate_btw_record_for_client(raw_record, provider="claude", session_id=session_id)
+                        except Exception:
+                            pass
+                _publish_btw_wakeup(session_id, canonical_session_id)
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "session_id": session_id,
+                    "action": "cancel",
+                    "cancelled": cancelled_any,
+                    "record": updated_record,
+                    "backend": "claude_ephemeral_fork",
+                }
+
+            if action == "inject":
+                rec_id = str(payload.get("record_id") or "").strip()
+                inject_prompt = str(payload.get("prompt") or "").strip()
+                if not inject_prompt and _BTW_SAFE_RECORD_ID_RE.match(rec_id):
+                    ef = history_dir / f"entry-{rec_id}.json"
+                    if ef.is_file():
+                        try:
+                            raw = json.loads(ef.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(raw, dict):
+                                ann = _annotate_btw_record_for_client(raw, provider="claude", session_id=session_id)
+                                inject_prompt = str(ann.get("inject_prompt") or "")
+                        except Exception:
+                            pass
+                if not inject_prompt:
+                    return refused(400, "no_inject_prompt", "No <inject> prompt was found on this side question.", backend="claude_ephemeral_fork")
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "session_id": session_id,
+                    "action": "inject",
+                    "injected": False,
+                    "delegate_to_send": True,
+                    "inject_prompt": inject_prompt,
+                    "backend": "claude_ephemeral_fork",
+                }
+
+            if action == "branch":
+                return refused(
+                    409,
+                    "branch_unsupported_for_provider",
+                    "Claude Code side questions keep the main transcript untouched. Use Inject into Session to continue in the main chat.",
+                    backend="claude_ephemeral_fork",
+                )
+
+        return refused(422, "btw_unsupported_provider", f"Provider {provider} does not support /btw side questions.")
+
+    def _handle_session_btw_post(self, q):
+        try:
+            payload = self._read_json_object()
+        except Exception:
+            self._send_json({"ok": False, "error": {"code": "bad_json", "message": "invalid JSON"}}, status=400)
+            return
+        raw_session = str(payload.get("session_id") or "").strip()
+        action = str(payload.get("action") or "").strip().lower()
+        provider, native_id = _parse_agent_session_ref(raw_session)
+        valid_actions = {
+            "ask",
+            "follow_up",
+            "cancel",
+            "inject",
+            "branch",
+            "set_model",
+            "set_thinking",
+            "set_name",
+        }
+        if (
+            ":" not in raw_session
+            or not native_id
+            or not _valid_provider_filter(provider, allow_all=False)
+            or not _safe_agent_native_id(native_id)
+            or action not in valid_actions
+        ):
+            self._send_json({
+                "ok": False,
+                "error": {
+                    "code": "bad_request",
+                    "message": "A provider-qualified session_id and valid action are required.",
+                },
+            }, status=400)
+            return
+        session_id = _qualified_session_id(provider, native_id)
+        context = _begin_receipted_mutation(
+            self,
+            receipt_scope=_session_mutation_receipt_scope(self, session_id) or session_id,
+            action_kind=f"session_btw_{action}",
+            material={
+                "session_id": session_id,
+                "action": action,
+                "record_id": str(payload.get("record_id") or ""),
+                "question_sha256": hashlib.sha256(str(payload.get("question") or "").encode("utf-8")).hexdigest(),
+                "value": str(payload.get("model") or payload.get("level") or payload.get("name") or ""),
+            },
+            action_label=f"session btw {action}",
+        )
+        if context is None:
+            return
+        try:
+            response = self._dispatch_session_btw_action(
+                provider=provider,
+                native_id=native_id,
+                session_id=session_id,
+                action=action,
+                payload=payload,
+            )
+        except Exception as exc:
+            response = {
+                "ok": False,
+                "status": 500,
+                "code": "btw_failed",
+                "message": f"Side-question action failed unexpectedly: {type(exc).__name__}",
+                "backend": "session_btw",
+            }
+        status = int(response.pop("status", 200))
+        code = response.pop("code", None)
+        message = response.pop("message", None)
+        backend = str(response.pop("backend", None) or "session_btw")
+        if not response.get("ok"):
+            response["error"] = {"code": code, "message": message}
+            response["error_code"] = code
+        state = "applied" if response.get("ok") else ("rejected" if status < 500 else "failed")
+        response["receipt"] = _finalize_receipted_mutation(
+            context,
+            state=state,
+            http_status=status,
+            backend=backend,
+            error_code=code,
+            error_message=message,
+            fields={
+                "ok": bool(response.get("ok")),
+                "session_id": session_id,
+                "action": action,
+            },
+            audit_action={
+                "type": "session_btw",
+                "btw_action": action,
+                "state": state,
+                "error_code": code,
+                "backend": backend,
+            },
         )
         response["deduped"] = False
         self._send_json(response, status=status)
@@ -54433,24 +56247,40 @@ class Handler(BaseHTTPRequestHandler):
         cwd = q.get("cwd", [""])[0].strip()
         provider = q.get("provider", ["claude"])[0].lower()
         trigger = q.get("trigger", [""])[0].strip() or None
+        session_id = q.get("session", [""])[0].strip()
+        since_version = q.get("since_version", [""])[0].strip()
         if not _valid_provider_filter(provider, allow_all=False):
             _send_unknown_provider(self, provider)
             return
         if trigger is not None and trigger not in {"/", "$"}:
             self.send_error(400, "trigger must be / or $")
             return
-        items = _build_invocation_catalog(cwd=cwd, provider=provider, trigger=trigger) if provider in _visible_agent_provider_ids() else []
-        items, extras = _catalog_payload_extras(
-            provider, items, _invocations_signature(cwd=cwd, provider=provider, trigger=trigger)
+        sig, items, extras = _cached_annotated_invocation_catalog(
+            cwd=cwd,
+            provider=provider,
+            trigger=trigger,
+            session_id=session_id,
         )
-        body = json.dumps({
-            "schema_version": _INVOCATION_SCHEMA_VERSION,
-            "provider": provider,
-            "cwd": cwd,
-            "count": len(items),
-            "items": items,
-            **extras,
-        }).encode()
+        if since_version and since_version == sig:
+            body = json.dumps({
+                "schema_version": _INVOCATION_SCHEMA_VERSION,
+                "provider": provider,
+                "cwd": cwd,
+                "up_to_date": True,
+                "count": len(items),
+                "items": [],
+                **extras,
+            }).encode()
+        else:
+            body = json.dumps({
+                "schema_version": _INVOCATION_SCHEMA_VERSION,
+                "provider": provider,
+                "cwd": cwd,
+                "up_to_date": False,
+                "count": len(items),
+                "items": items,
+                **extras,
+            }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -58719,6 +60549,8 @@ class Handler(BaseHTTPRequestHandler):
         cwd = q.get("cwd", [""])[0].strip()
         provider = q.get("provider", ["claude"])[0].lower()
         trigger = q.get("trigger", [""])[0].strip() or None
+        session_id = q.get("session", [""])[0].strip()
+        since_version = q.get("since_version", [""])[0].strip()
         if not _valid_provider_filter(provider, allow_all=False):
             _send_unknown_provider(self, provider)
             return
@@ -58742,23 +60574,47 @@ class Handler(BaseHTTPRequestHandler):
         last_keepalive = _time.time()
         deadline = _time.time() + INVOCATION_STREAM_MAX_SECONDS
 
-        def _payload(sig_now: str) -> bytes:
-            items = _build_invocation_catalog(cwd=cwd, provider=provider, trigger=trigger)
-            annotated, extras = _catalog_payload_extras(provider, items, sig_now)
-            return json.dumps({
+        def _payload() -> tuple[str, bytes]:
+            sig_now, annotated, extras = _cached_annotated_invocation_catalog(
+                cwd=cwd,
+                provider=provider,
+                trigger=trigger,
+                session_id=session_id,
+            )
+            encoded = json.dumps({
                 "schema_version": _INVOCATION_SCHEMA_VERSION,
                 "provider": provider,
                 "cwd": cwd,
+                "up_to_date": False,
                 "count": len(annotated),
                 "items": annotated,
                 **extras,
             }).encode()
+            return sig_now, encoded
 
         try:
-            sig = _invocations_signature(cwd=cwd, provider=provider, trigger=trigger)
-            self.wfile.write(b"event: catalog\ndata: " + _payload(sig) + b"\n\n")
-            self.wfile.flush()
-            last_sig = sig
+            current_sig = _invocations_signature(
+                cwd=cwd,
+                provider=provider,
+                trigger=trigger,
+                session_id=session_id,
+            )
+            if since_version and since_version == current_sig:
+                ack = json.dumps({
+                    "schema_version": _INVOCATION_SCHEMA_VERSION,
+                    "provider": provider,
+                    "cwd": cwd,
+                    "up_to_date": True,
+                    "catalog_version": current_sig,
+                }).encode()
+                self.wfile.write(b"event: up_to_date\ndata: " + ack + b"\n\n")
+                self.wfile.flush()
+                last_sig = current_sig
+            else:
+                sig, body_bytes = _payload()
+                self.wfile.write(b"event: catalog\ndata: " + body_bytes + b"\n\n")
+                self.wfile.flush()
+                last_sig = sig
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception:
@@ -58773,17 +60629,23 @@ class Handler(BaseHTTPRequestHandler):
             while _time.time() < deadline:
                 if not self._stream_authorization_is_current():
                     return
-                if lease.wait(timeout=5):
+                if lease.wait(timeout=1.0):
                     return
                 try:
-                    sig = _invocations_signature(cwd=cwd, provider=provider, trigger=trigger)
+                    sig = _invocations_signature(
+                        cwd=cwd,
+                        provider=provider,
+                        trigger=trigger,
+                        session_id=session_id,
+                    )
                 except Exception:
                     sig = last_sig
                 if sig != last_sig:
                     try:
-                        self.wfile.write(b"event: catalog\ndata: " + _payload(sig) + b"\n\n")
+                        emitted_sig, body_bytes = _payload()
+                        self.wfile.write(b"event: catalog\ndata: " + body_bytes + b"\n\n")
                         self.wfile.flush()
-                        last_sig = sig
+                        last_sig = emitted_sig
                     except (BrokenPipeError, ConnectionResetError):
                         return
                     except Exception:
