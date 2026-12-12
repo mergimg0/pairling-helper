@@ -11,7 +11,11 @@ import plistlib
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "companiond"))
+from ptybroker_manifest import PTYBROKER_CONFIG_SHA256_ENV, ptybroker_plist_sha256
 
 PAIRLING_DAEMON_LABEL = "dev.pairling.companiond"
 PAIRLING_CONNECTD_LABEL = "dev.pairling.connectd"
@@ -310,16 +314,22 @@ def connectd_plist(
     }
 
 
-def ptybroker_plist(current: Path, logs: Path, python_bin: str) -> dict:
-    app_support = current.parent.parent
-    return {
+def ptybroker_plist(
+    current: Path,
+    logs: Path,
+    python_bin: str,
+    *,
+    app_support: Path | None = None,
+) -> dict:
+    resolved_app_support = Path(app_support) if app_support is not None else current.parent.parent
+    payload = {
         "Label": PAIRLING_PTYBROKER_LABEL,
         "ProgramArguments": [
             python_bin,
             str(current / "companiond" / "pty_broker_service.py"),
         ],
         "EnvironmentVariables": {
-            "PAIRLING_APP_SUPPORT_ROOT": str(app_support),
+            "PAIRLING_APP_SUPPORT_ROOT": str(resolved_app_support),
             "PAIRLING_LOGS_ROOT": str(logs),
             "PYTHONDONTWRITEBYTECODE": "1",
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -331,6 +341,8 @@ def ptybroker_plist(current: Path, logs: Path, python_bin: str) -> dict:
         "StandardOutPath": str(logs / "ptybroker.log"),
         "StandardErrorPath": str(logs / "ptybroker.err"),
     }
+    payload["EnvironmentVariables"][PTYBROKER_CONFIG_SHA256_ENV] = ptybroker_plist_sha256(payload)
+    return payload
 
 def automation_plist(app_support: Path, logs: Path) -> dict:
     root = Path(app_support) / "automation"
@@ -359,6 +371,8 @@ def main() -> int:
     parser.add_argument("--logs-root", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--daemon-python", default="/usr/local/bin/python3")
+    parser.add_argument("--ptybroker-root")
+    parser.add_argument("--ptybroker-python")
     parser.add_argument("--mirror-python", default="/usr/local/bin/python3", help=argparse.SUPPRESS)
     parser.add_argument("--pairdrop-root")
     parser.add_argument("--app-support-root")
@@ -381,7 +395,12 @@ def main() -> int:
         out / f"{PAIRLING_DAEMON_LABEL}.plist",
         daemon_plist(current, logs, args.daemon_python, pairdrop_root),
     )
-    write_plist(out / f"{PAIRLING_PTYBROKER_LABEL}.plist", ptybroker_plist(current, logs, args.daemon_python))
+    ptybroker_root = Path(args.ptybroker_root) if args.ptybroker_root else current
+    ptybroker_python = args.ptybroker_python or args.daemon_python
+    write_plist(
+        out / f"{PAIRLING_PTYBROKER_LABEL}.plist",
+        ptybroker_plist(ptybroker_root, logs, ptybroker_python, app_support=app_support),
+    )
     write_plist(
         out / f"{PAIRLING_CONNECTD_LABEL}.plist",
         connectd_plist(current, logs, ssh_gateway=args.ssh_gateway, control_url=args.control_url),

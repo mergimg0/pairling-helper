@@ -4,6 +4,7 @@ import fcntl
 import base64
 import codecs
 from collections import OrderedDict, deque
+import errno
 import hashlib
 import json
 import os
@@ -35,7 +36,13 @@ from terminal_screen_backend import (
     create_terminal_screen_backend,
     detect_terminal_pending_input,
 )
-from runtime_manifest import ptybroker_payload_sha256
+from ptybroker_manifest import (
+    BROKER_CODE_VERSION,
+    BROKER_PROTOCOL_VERSION,
+    PTYBROKER_CONFIG_SHA256_ENV,
+    ptybroker_payload_sha256,
+    ptybroker_python_sha256,
+)
 
 
 _ABSOLUTE_PATH_ROOT_TOKENS = {
@@ -300,14 +307,25 @@ def prune_capture_dir(
     return removed
 
 
-def cleanup_orphan_scrollback(log_dir) -> list[str]:
+def cleanup_orphan_scrollback(
+    log_dir,
+    *,
+    exclude_paths: Iterable[str | Path] | None = None,
+) -> list[str]:
     """Remove scrollback spools left by a broker process that no longer owns PTYs."""
     removed: list[str] = []
+    excluded = {
+        os.path.realpath(os.fspath(item))
+        for item in (exclude_paths or ())
+        if item
+    }
     try:
         log_dir = Path(log_dir)
         _secure_private_directory(log_dir)
         for entry in log_dir.glob("broker-*.log.scrollback.jsonl"):
             try:
+                if excluded and os.path.realpath(os.fspath(entry)) in excluded:
+                    continue
                 entry.unlink()
                 removed.append(entry.name)
             except OSError:
@@ -315,9 +333,186 @@ def cleanup_orphan_scrollback(log_dir) -> list[str]:
     except OSError:
         pass
     return removed
+
+
 _TERMINAL_SURFACE_V2_NONCE_SALT = os.urandom(16).hex()
-BROKER_PROTOCOL_VERSION = 2
-BROKER_CODE_VERSION = "pty-broker-v2"
+HANDOVER_MAGIC = b"PBRK1\x00\x00\x00"
+HANDOVER_SCHEMA_VERSION = 1
+_HANDOVER_MAX_HEADER_BYTES = 32 * 1024 * 1024
+_HANDOVER_MAX_RAW_SLAB_BYTES = 4 * 1024 * 1024
+_HANDOVER_SCRUB_ENV_KEYS = frozenset({"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"})
+_HANDOVER_PRESERVE_ENV_KEYS = frozenset({
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "LANG",
+    "PATH",
+    "PAIRLING_APP_SUPPORT_ROOT",
+    "PAIRLING_LOGS_ROOT",
+    "PAIRLING_COMPANION_DIR",
+    "PAIRLING_CAPTURE_TAIL_BYTES",
+    "PAIRLING_CAPTURE_DIR_BUDGET_BYTES",
+    "PAIRLING_SCROLLBACK_DISK_BUDGET_BYTES",
+    PTYBROKER_CONFIG_SHA256_ENV,
+})
+
+
+def _sanitize_handover_env(
+    base_env: dict[str, str],
+    env_overrides: dict[str, str] | None = None,
+) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for key, value in base_env.items():
+        if key in _HANDOVER_SCRUB_ENV_KEYS or key.startswith("DYLD_"):
+            continue
+        if key in _HANDOVER_PRESERVE_ENV_KEYS or key.startswith("LC_"):
+            cleaned[str(key)] = str(value)
+    if env_overrides:
+        for key, value in env_overrides.items():
+            k = str(key)
+            if k in _HANDOVER_SCRUB_ENV_KEYS or k.startswith("DYLD_"):
+                continue
+            cleaned[k] = str(value)
+    cleaned["PYTHONDONTWRITEBYTECODE"] = "1"
+    return cleaned
+
+
+def _force_cloexec_except(keep_fds: set[int]) -> None:
+    """Ensure every FD > 2 outside keep_fds carries FD_CLOEXEC before execve."""
+    for fd in keep_fds:
+        if fd >= 0:
+            os.set_inheritable(fd, True)
+    try:
+        names = os.listdir("/dev/fd")
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            fd = int(name)
+        except ValueError:
+            continue
+        if fd <= 2 or fd in keep_fds:
+            continue
+        try:
+            flags = fcntl.fcntl(fd, fcntl.F_GETFD)
+            if not (flags & fcntl.FD_CLOEXEC):
+                fcntl.fcntl(fd, fcntl.F_SETFD, flags | fcntl.FD_CLOEXEC)
+        except OSError:
+            continue
+
+
+def _create_unlinked_handover_fd(directory: Path) -> int:
+    """Create a mode-0600 anonymous unlinked file descriptor in directory."""
+    _secure_private_directory(directory)
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    for _ in range(16):
+        candidate = directory / f".pty-broker-handover.{os.getpid()}.{secrets.token_hex(8)}"
+        try:
+            fd = os.open(candidate, flags, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            os.fchmod(fd, 0o600)
+            os.unlink(candidate)
+            return fd
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    raise OSError("could not allocate unlinked handover descriptor")
+
+
+def _write_all_fd(fd: int, data: bytes | memoryview) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        count = os.write(fd, view[written:])
+        if count <= 0:
+            raise OSError("short write to handover descriptor")
+        written += count
+
+
+def _read_exact_fd(fd: int, count: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining > 0:
+        chunk = os.read(fd, min(remaining, 1024 * 1024))
+        if not chunk:
+            raise EOFError("unexpected EOF reading handover descriptor")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def write_handover_envelope(
+    directory: Path,
+    header: dict[str, Any],
+    raw_slabs: list[bytes],
+) -> int:
+    """Write length-prefixed JSON header + raw binary slabs into an unlinked FD."""
+    header_bytes = json.dumps(
+        header,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    if len(header_bytes) > _HANDOVER_MAX_HEADER_BYTES:
+        raise ValueError("handover header exceeds bounded size limit")
+    fd = _create_unlinked_handover_fd(directory)
+    try:
+        _write_all_fd(fd, HANDOVER_MAGIC)
+        _write_all_fd(fd, struct.pack(">I", len(header_bytes)))
+        _write_all_fd(fd, header_bytes)
+        for slab in raw_slabs:
+            if len(slab) > _HANDOVER_MAX_RAW_SLAB_BYTES:
+                raise ValueError("handover raw slab exceeds bounded size limit")
+            if slab:
+                _write_all_fd(fd, slab)
+        os.lseek(fd, 0, os.SEEK_SET)
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def read_handover_envelope(fd: int) -> tuple[dict[str, Any], list[bytes]]:
+    """Read and validate a handover envelope from an inherited FD."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    magic = _read_exact_fd(fd, len(HANDOVER_MAGIC))
+    if magic != HANDOVER_MAGIC:
+        raise ValueError("invalid handover magic header")
+    header_len = struct.unpack(">I", _read_exact_fd(fd, 4))[0]
+    if header_len <= 0 or header_len > _HANDOVER_MAX_HEADER_BYTES:
+        raise ValueError("invalid handover header length")
+    header = json.loads(_read_exact_fd(fd, header_len).decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError("handover header must be an object")
+    if header.get("schema_version") != HANDOVER_SCHEMA_VERSION:
+        raise ValueError(f"unsupported handover schema_version: {header.get('schema_version')!r}")
+    sessions = header.get("sessions")
+    if not isinstance(sessions, list):
+        raise ValueError("handover sessions must be a list")
+    raw_slabs: list[bytes] = []
+    for item in sessions:
+        if not isinstance(item, dict):
+            raise ValueError("handover session entry must be an object")
+        slab_len = int(item.get("raw_slab_len") or 0)
+        if slab_len < 0 or slab_len > _HANDOVER_MAX_RAW_SLAB_BYTES:
+            raise ValueError(f"invalid handover raw_slab_len: {slab_len}")
+        raw_slabs.append(_read_exact_fd(fd, slab_len) if slab_len else b"")
+    return header, raw_slabs
 
 
 def _read_broker_source_revision(runtime_root: Path | None) -> str | None:
@@ -775,6 +970,7 @@ class VTScreen:
         *,
         scrollback_path: Path | None = None,
         scrollback_budget_bytes: int | None = None,
+        adopt_scrollback: bool = False,
     ) -> None:
         self.rows = max(1, min(int(rows or 30), 200))
         self.columns = max(1, min(int(columns or 120), 500))
@@ -830,7 +1026,7 @@ class VTScreen:
         self._scrollback_sparse_offsets: list[tuple[int, int]] = []
         self._scrollback_fd: int | None = None
         self._scrollback_disk_complete = False
-        if self._scrollback_path is not None:
+        if self._scrollback_path is not None and not adopt_scrollback:
             _secure_private_directory(self._scrollback_path.parent)
             _secure_private_file(self._scrollback_path)
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -1869,7 +2065,7 @@ class VTScreen:
             for index in range(relative_start, relative_start + size)
         ]
 
-    def close_scrollback(self, *, remove: bool = False) -> None:
+    def close_scrollback(self, *, remove: bool = False, sync: bool = True) -> None:
         if remove:
             self._scrollback_write_buf = bytearray()
         elif self._scrollback_write_buf and self._scrollback_fd is not None and self._scrollback_disk_complete:
@@ -1890,10 +2086,11 @@ class VTScreen:
         descriptor = self._scrollback_fd
         self._scrollback_fd = None
         if descriptor is not None:
-            try:
-                os.fsync(descriptor)
-            except OSError:
-                pass
+            if sync:
+                try:
+                    os.fsync(descriptor)
+                except OSError:
+                    pass
             try:
                 os.close(descriptor)
             except OSError:
@@ -1903,6 +2100,301 @@ class VTScreen:
                 self._scrollback_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def reopen_scrollback_for_append(self) -> None:
+        """Reopen an existing disk-backed scrollback spool in append mode without truncating."""
+        if self._scrollback_path is None or self._scrollback_fd is not None or not self._scrollback_disk_complete:
+            return
+        try:
+            _secure_private_directory(self._scrollback_path.parent)
+            _secure_private_file(self._scrollback_path)
+            flags = os.O_WRONLY | os.O_APPEND
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(self._scrollback_path, flags)
+            actual_size = int(os.fstat(fd).st_size)
+            if actual_size != self._scrollback_file_size:
+                os.close(fd)
+                self._scrollback_disk_complete = False
+                self._scrollback_sparse_offsets.clear()
+                return
+            self._scrollback_fd = fd
+        except OSError:
+            self._scrollback_disk_complete = False
+            self._scrollback_sparse_offsets.clear()
+
+    @staticmethod
+    def _attr_key(attr: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            attr.get("fg", "default"),
+            attr.get("bg", "default"),
+            bool(attr.get("bold", False)),
+            bool(attr.get("italic", False)),
+            bool(attr.get("underline", False)),
+            bool(attr.get("inverse", False)),
+            attr.get("link_id", None),
+        )
+
+    @classmethod
+    def _encode_plane(
+        cls,
+        grid: list[list[str]],
+        attrs: list[list[dict[str, Any]]],
+        wrapped: list[bool],
+        columns: int,
+    ) -> dict[str, Any]:
+        default_attr = cls._default_attr()
+        default_key = cls._attr_key(default_attr)
+        palette: list[dict[str, Any]] = [default_attr]
+        palette_index: dict[tuple[Any, ...], int] = {default_key: 0}
+
+        encoded_grid: list[list[str]] = []
+        encoded_attrs: list[list[list[int]]] = []
+        for row_idx in range(len(grid)):
+            text_row = grid[row_idx]
+            attr_row = attrs[row_idx]
+            last = -1
+            for col in range(len(text_row)):
+                if text_row[col] != " " or cls._attr_key(attr_row[col]) != default_key:
+                    last = col
+            trimmed_len = last + 1
+            encoded_grid.append(text_row[:trimmed_len])
+            runs: list[list[int]] = []
+            for col in range(trimmed_len):
+                attr = attr_row[col]
+                key = cls._attr_key(attr)
+                idx = palette_index.get(key)
+                if idx is None:
+                    idx = len(palette)
+                    palette_index[key] = idx
+                    palette.append({
+                        "fg": attr.get("fg", "default"),
+                        "bg": attr.get("bg", "default"),
+                        "bold": bool(attr.get("bold", False)),
+                        "italic": bool(attr.get("italic", False)),
+                        "underline": bool(attr.get("underline", False)),
+                        "inverse": bool(attr.get("inverse", False)),
+                        "link_id": attr.get("link_id", None),
+                    })
+                if runs and runs[-1][0] == idx:
+                    runs[-1][1] += 1
+                else:
+                    runs.append([idx, 1])
+            encoded_attrs.append(runs)
+        return {
+            "columns": columns,
+            "grid": encoded_grid,
+            "attr_palette": palette,
+            "attr_runs": encoded_attrs,
+            "wrapped": [bool(flag) for flag in wrapped],
+        }
+
+    def _decode_plane(self, plane: dict[str, Any], rows: int, columns: int) -> tuple[list[list[str]], list[list[dict[str, Any]]], list[bool]]:
+        raw_palette = plane.get("attr_palette")
+        if not isinstance(raw_palette, list) or not raw_palette:
+            raise ValueError("handover screen plane missing attr_palette")
+        palette: list[dict[str, Any]] = []
+        for item in raw_palette:
+            if not isinstance(item, dict):
+                raise ValueError("handover attr_palette item must be an object")
+            key = self._attr_key(item)
+            interned = self._attr_intern_cache.get(key)
+            if interned is None:
+                interned = {
+                    "fg": key[0],
+                    "bg": key[1],
+                    "bold": key[2],
+                    "italic": key[3],
+                    "underline": key[4],
+                    "inverse": key[5],
+                    "link_id": key[6],
+                }
+                self._attr_intern_cache[key] = interned
+            palette.append(interned)
+
+        raw_grid = plane.get("grid")
+        raw_runs = plane.get("attr_runs")
+        raw_wrapped = plane.get("wrapped")
+        if not isinstance(raw_grid, list) or not isinstance(raw_runs, list) or not isinstance(raw_wrapped, list):
+            raise ValueError("handover screen plane malformed")
+
+        grid: list[list[str]] = []
+        attrs: list[list[dict[str, Any]]] = []
+        wrapped: list[bool] = []
+        for row_idx in range(rows):
+            src_row = raw_grid[row_idx] if row_idx < len(raw_grid) and isinstance(raw_grid[row_idx], list) else []
+            text_row = [str(ch) for ch in src_row[:columns]]
+            if len(text_row) < columns:
+                text_row.extend([" "] * (columns - len(text_row)))
+            grid.append(text_row)
+
+            attr_row: list[dict[str, Any]] = []
+            src_runs = raw_runs[row_idx] if row_idx < len(raw_runs) and isinstance(raw_runs[row_idx], list) else []
+            for run in src_runs:
+                if not isinstance(run, list) or len(run) != 2:
+                    raise ValueError("handover attr run malformed")
+                pidx, count = int(run[0]), int(run[1])
+                if pidx < 0 or pidx >= len(palette) or count < 0:
+                    raise ValueError("handover attr run out of bounds")
+                attr_row.extend([palette[pidx]] * count)
+                if len(attr_row) >= columns:
+                    break
+            if len(attr_row) > columns:
+                attr_row = attr_row[:columns]
+            elif len(attr_row) < columns:
+                attr_row.extend([self._default_cell_attr] * (columns - len(attr_row)))
+            attrs.append(attr_row)
+            wrapped.append(bool(raw_wrapped[row_idx]) if row_idx < len(raw_wrapped) else False)
+        return grid, attrs, wrapped
+
+    def export_handover_state(self) -> dict[str, Any]:
+        utf8_buf, utf8_flag = self._utf8_decoder.getstate()
+        primary_encoded: dict[str, Any] | None = None
+        if isinstance(self._primary_state, dict):
+            primary_encoded = {
+                "plane": self._encode_plane(
+                    self._primary_state["grid"],
+                    self._primary_state["attrs"],
+                    self._primary_state["wrapped"],
+                    self.columns,
+                ),
+                "cursor_row": int(self._primary_state.get("cursor_row", 0)),
+                "cursor_col": int(self._primary_state.get("cursor_col", 0)),
+                "cursor_visible": bool(self._primary_state.get("cursor_visible", True)),
+            }
+        return {
+            "rows": self.rows,
+            "columns": self.columns,
+            "plane": self._encode_plane(self.grid, self.attrs, self.wrapped, self.columns),
+            "cursor_row": self.cursor_row,
+            "cursor_col": self.cursor_col,
+            "cursor_visible": self.cursor_visible,
+            "application_cursor_keys": self.application_cursor_keys,
+            "bracketed_paste_mode": self.bracketed_paste_mode,
+            "parser_state": self._state,
+            "csi": list(self._csi),
+            "osc": list(self._osc),
+            "utf8_buf_hex": bytes(utf8_buf).hex(),
+            "utf8_flag": int(utf8_flag),
+            "title": self.title,
+            "alternate_screen": self.alternate_screen,
+            "scroll_top": self.scroll_top,
+            "scroll_bottom": self.scroll_bottom,
+            "current_attr": dict(self.current_attr),
+            "current_link_id": self.current_link_id,
+            "saved_cursor": dict(self._saved_cursor) if isinstance(self._saved_cursor, dict) else None,
+            "links": dict(self.links),
+            "primary_state": primary_encoded,
+            "row_revision": self._row_revision,
+            "row_revisions": list(self._row_revisions),
+            "scrollback_path": str(self._scrollback_path) if self._scrollback_path is not None else None,
+            "scrollback_budget_bytes": self._scrollback_budget_bytes,
+            "scrollback_count": self._scrollback_count,
+            "scrollback_disk_start": self._scrollback_disk_start,
+            "scrollback_file_size": self._scrollback_file_size,
+            "scrollback_disk_complete": self._scrollback_disk_complete,
+            "scrollback_sparse_offsets": [[int(i), int(o)] for i, o in self._scrollback_sparse_offsets],
+            "scrollback_tail": list(self._scrollback),
+        }
+
+    @classmethod
+    def from_handover_state(
+        cls,
+        state: dict[str, Any],
+        *,
+        dry_run: bool = False,
+    ) -> "VTScreen":
+        if not isinstance(state, dict):
+            raise ValueError("handover screen state must be an object")
+        rows = max(1, min(int(state.get("rows") or 30), 200))
+        columns = max(1, min(int(state.get("columns") or 120), 500))
+        raw_sb_path = state.get("scrollback_path")
+        sb_path = Path(str(raw_sb_path)) if (raw_sb_path and not dry_run) else None
+        sb_budget = int(state.get("scrollback_budget_bytes") or SCROLLBACK_DISK_BUDGET_BYTES)
+        screen = cls(
+            rows=rows,
+            columns=columns,
+            scrollback_path=sb_path,
+            scrollback_budget_bytes=sb_budget,
+            adopt_scrollback=True,
+        )
+        grid, attrs, wrapped = screen._decode_plane(state.get("plane") or {}, rows, columns)
+        screen.grid = grid
+        screen.attrs = attrs
+        screen.wrapped = wrapped
+        screen.cursor_row = max(0, min(rows - 1, int(state.get("cursor_row") or 0)))
+        screen.cursor_col = max(0, min(columns - 1, int(state.get("cursor_col") or 0)))
+        screen.cursor_visible = bool(state.get("cursor_visible", True))
+        screen.application_cursor_keys = bool(state.get("application_cursor_keys", False))
+        screen.bracketed_paste_mode = bool(state.get("bracketed_paste_mode", False))
+        screen._state = str(state.get("parser_state") or "normal")
+        screen._csi = [str(ch) for ch in (state.get("csi") or [])[:cls.MAX_CSI_CHARS]]
+        screen._osc = [str(ch) for ch in (state.get("osc") or [])[:cls.MAX_OSC_CHARS]]
+        utf8_buf = bytes.fromhex(str(state.get("utf8_buf_hex") or ""))
+        utf8_flag = int(state.get("utf8_flag") or 0)
+        screen._utf8_decoder.setstate((utf8_buf, utf8_flag))
+        title = state.get("title")
+        screen.title = str(title) if isinstance(title, str) else None
+        screen.alternate_screen = bool(state.get("alternate_screen", False))
+        screen.scroll_top = max(0, min(rows - 1, int(state.get("scroll_top") or 0)))
+        screen.scroll_bottom = max(screen.scroll_top, min(rows - 1, int(state.get("scroll_bottom", rows - 1))))
+        raw_cur_attr = state.get("current_attr")
+        if isinstance(raw_cur_attr, dict):
+            screen.current_attr = {
+                "fg": raw_cur_attr.get("fg", "default"),
+                "bg": raw_cur_attr.get("bg", "default"),
+                "bold": bool(raw_cur_attr.get("bold", False)),
+                "italic": bool(raw_cur_attr.get("italic", False)),
+                "underline": bool(raw_cur_attr.get("underline", False)),
+                "inverse": bool(raw_cur_attr.get("inverse", False)),
+                "link_id": raw_cur_attr.get("link_id", None),
+            }
+        screen.current_link_id = state.get("current_link_id")
+        screen._active_attr_dict = None
+        screen._interned_active_attr()
+        saved_cursor = state.get("saved_cursor")
+        screen._saved_cursor = dict(saved_cursor) if isinstance(saved_cursor, dict) else None
+        raw_links = state.get("links")
+        if isinstance(raw_links, dict):
+            screen.links = {str(k): str(v) for k, v in raw_links.items()}
+        raw_primary = state.get("primary_state")
+        if isinstance(raw_primary, dict):
+            p_grid, p_attrs, p_wrapped = screen._decode_plane(raw_primary.get("plane") or {}, rows, columns)
+            screen._primary_state = {
+                "grid": p_grid,
+                "attrs": p_attrs,
+                "wrapped": p_wrapped,
+                "cursor_row": max(0, min(rows - 1, int(raw_primary.get("cursor_row") or 0))),
+                "cursor_col": max(0, min(columns - 1, int(raw_primary.get("cursor_col") or 0))),
+                "cursor_visible": bool(raw_primary.get("cursor_visible", True)),
+            }
+        screen._row_revision = max(1, int(state.get("row_revision") or 1))
+        raw_revs = state.get("row_revisions")
+        if isinstance(raw_revs, list) and len(raw_revs) == rows:
+            screen._row_revisions = [int(v) for v in raw_revs]
+        else:
+            screen._row_revisions = [screen._row_revision for _ in range(rows)]
+        screen._dirty = set(range(rows))
+
+        screen._scrollback_count = max(0, int(state.get("scrollback_count") or 0))
+        screen._scrollback_disk_start = max(0, int(state.get("scrollback_disk_start") or 0))
+        screen._scrollback_file_size = max(0, int(state.get("scrollback_file_size") or 0))
+        screen._scrollback_disk_complete = bool(state.get("scrollback_disk_complete", False))
+        raw_offsets = state.get("scrollback_sparse_offsets") or []
+        screen._scrollback_sparse_offsets = [
+            (int(pair[0]), int(pair[1]))
+            for pair in raw_offsets
+            if isinstance(pair, (list, tuple)) and len(pair) == 2
+        ]
+        raw_tail = state.get("scrollback_tail") or []
+        for row_item in raw_tail:
+            if isinstance(row_item, list):
+                screen._scrollback.append(row_item)
+        if not dry_run and sb_path is not None and screen._scrollback_disk_complete:
+            screen.reopen_scrollback_for_append()
+        elif dry_run:
+            screen._scrollback_fd = None
+        return screen
 
     def _scroll_down(self, top: int, bottom: int, count: int) -> None:
         top = max(0, min(self.rows - 1, top))
@@ -2019,6 +2511,7 @@ class PTYBrokerSession:
     slave_tty: str = ""
     started_at: float = field(default_factory=time.time)
     last_activity: float = field(default_factory=time.time)
+    _adopted: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         scrollback_path = None
@@ -2029,13 +2522,18 @@ class PTYBrokerSession:
         self.screen = VTScreen(
             rows=self.rows,
             columns=self.columns,
-            scrollback_path=scrollback_path,
+            scrollback_path=scrollback_path if not self._adopted else None,
+            adopt_scrollback=self._adopted,
         )
         self.screen_backend = create_terminal_screen_backend(self.screen)
         self.master_fd = -1
         self.process: subprocess.Popen | None = None
+        self._child_returncode: int | None = None
         self.process_group_id = 0
         self._closed = False
+        self._quiesce_event = threading.Event()
+        self._quiesce_pipe_r = -1
+        self._quiesce_pipe_w = -1
         self._lock = threading.RLock()
         # A submitted paste is a two-step transaction: render the paste, then
         # send Enter. Keep other input out of that boundary while still letting
@@ -2104,6 +2602,7 @@ class PTYBrokerSession:
             # termination proof can also account for surviving descendants.
             self.process_group_id = self.pid
             os.set_blocking(self.master_fd, False)
+            self._open_quiesce_pipe()
             self._reader_thread = threading.Thread(
                 target=self._read_loop,
                 name=f"pairling-pty-{self.session_id}",
@@ -2119,8 +2618,73 @@ class PTYBrokerSession:
             except OSError:
                 pass
 
+    def _open_quiesce_pipe(self) -> None:
+        self._close_quiesce_pipe()
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        os.set_blocking(write_fd, False)
+        self._quiesce_pipe_r = read_fd
+        self._quiesce_pipe_w = write_fd
+
+    def _close_quiesce_pipe(self) -> None:
+        for attr in ("_quiesce_pipe_r", "_quiesce_pipe_w"):
+            fd = getattr(self, attr, -1)
+            setattr(self, attr, -1)
+            if isinstance(fd, int) and fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _poll_child(self) -> int | None:
+        if self.process is not None:
+            code = self.process.poll()
+            if code is not None:
+                self._child_returncode = int(code)
+            return code
+        if self._child_returncode is not None:
+            return self._child_returncode
+        if self.pid <= 0:
+            return -1
+        try:
+            waited_pid, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            try:
+                os.kill(self.pid, 0)
+                return None
+            except ProcessLookupError:
+                self._child_returncode = -1
+                return -1
+            except PermissionError:
+                return None
+            except OSError:
+                return None
+        if waited_pid == 0:
+            return None
+        if hasattr(os, "waitstatus_to_exitcode"):
+            self._child_returncode = int(os.waitstatus_to_exitcode(status))
+        else:
+            self._child_returncode = 0
+        return self._child_returncode
+
+    def _wait_child(self, timeout: float) -> int | None:
+        if self.process is not None:
+            code = self.process.wait(timeout=timeout)
+            self._child_returncode = int(code)
+            return code
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            code = self._poll_child()
+            if code is not None:
+                return code
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(self.argv, timeout)
+            time.sleep(0.01)
+
     def is_alive(self) -> bool:
-        return bool(self.process and self.process.poll() is None)
+        if self.process is None and not self._adopted:
+            return False
+        return self._poll_child() is None
 
     def ownership_liveness(self) -> str:
         state, _error = self._process_group_liveness()
@@ -2148,11 +2712,11 @@ class PTYBrokerSession:
     def _process_group_liveness(self) -> tuple[str, str | None]:
         """Return alive, gone, or unknown for the child and its process group."""
         child_state = "unknown"
-        if self.process is None:
+        if self.process is None and not self._adopted:
             child_state = "gone"
         else:
             try:
-                child_state = "alive" if self.process.poll() is None else "gone"
+                child_state = "alive" if self._poll_child() is None else "gone"
             except Exception:
                 child_state = "unknown"
 
@@ -2239,9 +2803,9 @@ class PTYBrokerSession:
             if send_error:
                 errors.append(send_error)
 
-        if signal_sent and self.process is not None:
+        if signal_sent and (self.process is not None or self._adopted):
             try:
-                self.process.wait(timeout=wait_timeout if sig == signal.SIGTERM else 1.0)
+                self._wait_child(timeout=wait_timeout if sig == signal.SIGTERM else 1.0)
             except subprocess.TimeoutExpired:
                 pass
             except Exception as exc:
@@ -2258,9 +2822,9 @@ class PTYBrokerSession:
             mutation_may_have_happened = mutation_may_have_happened or mutation_possible
             if kill_error:
                 errors.append(kill_error)
-            if sent and self.process is not None:
+            if sent and (self.process is not None or self._adopted):
                 try:
-                    self.process.wait(timeout=1.0)
+                    self._wait_child(timeout=1.0)
                 except subprocess.TimeoutExpired:
                     pass
                 except Exception as exc:
@@ -3115,22 +3679,40 @@ class PTYBrokerSession:
             result["raw_offset_after"] = raw_offset_after
         return result
 
-    def attach(self, conn: socket.socket) -> None:
+    def attach(self, conn: socket.socket, *, resume: bool = False) -> None:
         with self._lock:
-            offset = max(0, len(self._raw) - 8192)
-            initial = bytes(self._raw[offset:])
+            total = self._raw_offset
+            earliest = total - len(self._raw)
+            if resume:
+                cursor = total
+                initial = b""
+            else:
+                start_abs = max(earliest, total - 8192)
+                initial = bytes(self._raw[start_abs - earliest:])
+                cursor = total
         if initial:
             conn.sendall(initial)
 
         stop = threading.Event()
 
         def pump_output() -> None:
-            nonlocal offset
-            while not stop.is_set():
+            nonlocal cursor
+            while not stop.is_set() and not self._closed and not self._quiesce_event.is_set():
                 with self._condition:
-                    self._condition.wait(timeout=0.5)
-                    chunk = bytes(self._raw[offset:])
-                    offset = len(self._raw)
+                    if self._raw_offset <= cursor and not self._closed and not self._quiesce_event.is_set():
+                        self._condition.wait(timeout=0.25)
+                    if self._quiesce_event.is_set():
+                        stop.set()
+                        try:
+                            conn.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        return
+                    total_now = self._raw_offset
+                    earliest_now = total_now - len(self._raw)
+                    start_now = max(cursor, earliest_now)
+                    chunk = bytes(self._raw[start_now - earliest_now:]) if total_now > start_now else b""
+                    cursor = total_now
                 if chunk:
                     try:
                         conn.sendall(chunk)
@@ -3141,19 +3723,223 @@ class PTYBrokerSession:
         thread = threading.Thread(target=pump_output, daemon=True)
         thread.start()
         try:
-            while not stop.is_set():
-                data = conn.recv(4096)
+            while not stop.is_set() and not self._quiesce_event.is_set():
+                try:
+                    conn.settimeout(0.25)
+                    data = conn.recv(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
                 if not data:
+                    break
+                if self._quiesce_event.is_set():
                     break
                 self.write(data)
         finally:
             stop.set()
+
+    def _drain_master_nonblocking(self, *, max_chunks: int = 32) -> bool:
+        """Drain buffered PTY bytes without blocking. Returns True if EOF/EIO reached."""
+        if self.master_fd < 0:
+            return True
+        log_f = None
+        eof_reached = False
+        try:
+            if self.raw_log_path is not None:
+                _secure_private_directory(self.raw_log_path.parent)
+                log_f = _open_capture_append(self.raw_log_path)
+            for _ in range(max(1, int(max_chunks))):
+                try:
+                    data = os.read(self.master_fd, 8192)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    eof_reached = True
+                    break
+                if not data:
+                    eof_reached = True
+                    break
+                if log_f is not None:
+                    log_f.write(data)
+                    log_f.flush()
+                terminal_responses = self._terminal_protocol_responses_for_output(data)
+                self._ingest_output(data)
+                self._write_terminal_protocol_responses(terminal_responses)
+        finally:
+            if log_f is not None:
+                try:
+                    log_f.close()
+                except OSError:
+                    pass
+        return eof_reached
+
+    def quiesce_for_handover(self, *, timeout: float = 5.0) -> None:
+        """Stop the reader thread cleanly without closing master_fd or triggering exit teardown."""
+        self._quiesce_event.set()
+        if self._quiesce_pipe_w >= 0:
+            try:
+                os.write(self._quiesce_pipe_w, b"q")
+            except OSError:
+                pass
+        with self._condition:
+            self._condition.notify_all()
+        thread = self._reader_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                raise RuntimeError(f"PTY reader thread did not quiesce for {self.session_id}")
+        self._reader_thread = None
+        self._drain_master_nonblocking(max_chunks=32)
+        with self._lock:
+            self.screen.close_scrollback(remove=False, sync=False)
+        self._close_quiesce_pipe()
+
+    def resume_after_aborted_handover(self) -> None:
+        """Restart reader thread and scrollback handle if handover aborted before execve."""
+        with self._lock:
+            if self._closed or self.master_fd < 0:
+                return
+            self.screen.reopen_scrollback_for_append()
+            self._quiesce_event.clear()
+            self._open_quiesce_pipe()
+            self._reader_thread = threading.Thread(
+                target=self._read_loop,
+                name=f"pairling-pty-{self.session_id}",
+                daemon=True,
+            )
+            self._reader_thread.start()
+
+    def export_handover_record(self, aliases: list[str]) -> tuple[dict[str, Any], bytes]:
+        """Serialize session metadata + screen state and return (record, raw_bytes_slab)."""
+        with self._lock:
+            raw_slab = bytes(self._raw)
+            record: dict[str, Any] = {
+                "session_id": self.session_id,
+                "aliases": list(aliases),
+                "provider": self.provider,
+                "native_id": self.native_id,
+                "project": self.project,
+                "argv": list(self.argv),
+                "rows": self.rows,
+                "columns": self.columns,
+                "generation": int(self.generation),
+                "pid": int(self.pid),
+                "process_group_id": int(self.process_group_id or self.pid),
+                "slave_tty": self.slave_tty,
+                "master_fd": int(self.master_fd),
+                "started_at": float(self.started_at),
+                "last_activity": float(self.last_activity),
+                "raw_log_path": str(self.raw_log_path) if self.raw_log_path is not None else None,
+                "raw_offset": int(self._raw_offset),
+                "raw_slab_len": len(raw_slab),
+                "input_epoch": int(self._input_epoch),
+                "type_mode_epoch": self._type_mode_epoch,
+                "type_mode_device_id": self._type_mode_device_id,
+                "type_mode_last_sequence": int(self._type_mode_last_sequence),
+                "type_mode_receipts": {
+                    str(seq): [str(key), payload]
+                    for seq, (key, payload) in self._type_mode_receipts.items()
+                },
+                "feed_marks": [[int(off), float(ts)] for off, ts in self._feed_marks],
+                "terminal_protocol_tail_hex": bytes(self._terminal_protocol_tail).hex(),
+                "focus_reporting_enabled": bool(self._focus_reporting_enabled),
+                "screen": self.screen.export_handover_state(),
+            }
+            return record, raw_slab
+
+    @classmethod
+    def from_handover(
+        cls,
+        record: dict[str, Any],
+        raw_slab: bytes,
+        *,
+        dry_run: bool = False,
+    ) -> "PTYBrokerSession":
+        if not isinstance(record, dict):
+            raise ValueError("handover session record must be an object")
+        raw_log_val = record.get("raw_log_path")
+        raw_log_path = Path(str(raw_log_val)) if raw_log_val else None
+        session = cls(
+            session_id=str(record["session_id"]),
+            provider=str(record["provider"]),
+            native_id=str(record["native_id"]),
+            project=str(record["project"]),
+            argv=[str(arg) for arg in (record.get("argv") or [])],
+            env={},
+            rows=int(record.get("rows") or 30),
+            columns=int(record.get("columns") or 120),
+            generation=int(record.get("generation") or 1),
+            raw_log_path=raw_log_path,
+            pid=int(record.get("pid") or 0),
+            slave_tty=str(record.get("slave_tty") or ""),
+            started_at=float(record.get("started_at") or time.time()),
+            last_activity=float(record.get("last_activity") or time.time()),
+            _adopted=True,
+        )
+        session.process_group_id = int(record.get("process_group_id") or session.pid)
+        session.screen = VTScreen.from_handover_state(record.get("screen") or {}, dry_run=dry_run)
+        session.screen_backend = create_terminal_screen_backend(session.screen)
+        session._raw = bytearray(raw_slab)
+        session._raw_offset = int(record.get("raw_offset") or len(raw_slab))
+        session._input_epoch = int(record.get("input_epoch") or 0)
+        session.screen_backend.generation = int(record.get("generation") or 1)
+        session.screen_backend.raw_offset = session._raw_offset
+        session.screen_backend._input_epoch = session._input_epoch
+        session.generation = session.screen_backend.generation
+        session._type_mode_epoch = str(record.get("type_mode_epoch") or "")
+        session._type_mode_device_id = str(record.get("type_mode_device_id") or "")
+        session._type_mode_last_sequence = int(record.get("type_mode_last_sequence") or 0)
+        raw_receipts = record.get("type_mode_receipts") or {}
+        if isinstance(raw_receipts, dict):
+            for seq_str, pair in raw_receipts.items():
+                if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[1], dict):
+                    session._type_mode_receipts[int(seq_str)] = (str(pair[0]), pair[1])
+        for mark in record.get("feed_marks") or []:
+            if isinstance(mark, list) and len(mark) == 2:
+                session._feed_marks.append((int(mark[0]), float(mark[1])))
+        session._terminal_protocol_tail = bytes.fromhex(str(record.get("terminal_protocol_tail_hex") or ""))
+        session._focus_reporting_enabled = bool(record.get("focus_reporting_enabled", False))
+        master_fd = int(record.get("master_fd", -1))
+        if not dry_run:
+            if master_fd < 0:
+                raise ValueError(f"adopted session {session.session_id} missing valid master_fd")
+            os.set_inheritable(master_fd, False)
+            os.set_blocking(master_fd, False)
+            session.master_fd = master_fd
+        else:
+            session.master_fd = -1
+        return session
+
+    def start_adopted_reader(self) -> bool:
+        """Check mid-handover exit, drain residual bytes, and start reader loop.
+
+        Returns True if the session remains live, False if it exited during handover.
+        """
+        exited = self._poll_child() is not None
+        eof_reached = self._drain_master_nonblocking(max_chunks=64)
+        if exited and eof_reached:
+            self._finalize_capture()
+            self._reader_finished.set()
+            self._close_master_fd()
+            self._closed = True
+            return False
+        self._quiesce_event.clear()
+        self._open_quiesce_pipe()
+        self._reader_thread = threading.Thread(
+            target=self._read_loop,
+            name=f"pairling-pty-{self.session_id}",
+            daemon=True,
+        )
+        self._reader_thread.start()
+        return True
 
     def _read_loop(self) -> None:
         log_f = None
         log_size = 0
         capture_tail_bytes = max(1, int(CAPTURE_TAIL_BYTES))
         live_capture_limit = capture_tail_bytes * 2
+        quiesced = False
         try:
             if self.raw_log_path is not None:
                 _secure_private_directory(self.raw_log_path.parent)
@@ -3163,12 +3949,31 @@ class PTYBrokerSession:
                 except OSError:
                     log_f.close()
                     log_f = None
-            while not self._closed:
-                if self.process and self.process.poll() is not None:
+            while not self._closed and not self._quiesce_event.is_set():
+                if self._poll_child() is not None:
+                    # Drain any remaining buffered bytes before concluding EOF.
+                    try:
+                        tail = os.read(self.master_fd, 8192)
+                    except (BlockingIOError, OSError):
+                        tail = b""
+                    if tail:
+                        if log_f:
+                            log_f.write(tail)
+                            log_f.flush()
+                            log_size += len(tail)
+                        self._ingest_output(tail)
+                        continue
                     break
+                watch_fds = [self.master_fd]
+                wake_r = self._quiesce_pipe_r
+                if wake_r >= 0:
+                    watch_fds.append(wake_r)
                 try:
-                    ready, _, _ = select.select([self.master_fd], [], [], 0.25)
+                    ready, _, _ = select.select(watch_fds, [], [], 0.25)
                 except OSError:
+                    break
+                if self._quiesce_event.is_set() or (wake_r >= 0 and wake_r in ready):
+                    quiesced = True
                     break
                 if not ready:
                     continue
@@ -3199,38 +4004,40 @@ class PTYBrokerSession:
                 terminal_responses = self._terminal_protocol_responses_for_output(data)
                 self._ingest_output(data)
                 self._write_terminal_protocol_responses(terminal_responses)
+            if self._quiesce_event.is_set():
+                quiesced = True
         finally:
             if log_f:
+                try:
+                    log_f.flush()
+                except OSError:
+                    pass
                 log_f.close()
-            # Tail retention must happen only after the append handle closes.
-            # This one idempotent path covers both natural child exit and an
-            # explicit confirmed terminate.
-            self._finalize_capture()
-            self._reader_finished.set()
-            if self.process:
-                try:
-                    self.process.wait(timeout=0)
-                except subprocess.TimeoutExpired:
-                    pass
-                except Exception:
-                    pass
-            # Close the PTY master here, not only in the signal path. A child
-            # that exits on its own (a finished agent, a `sleep` that returns)
-            # ends this loop at EOF; without this close the /dev/ptmx master
-            # leaked one descriptor per naturally-ended session, which is the
-            # workload-triggered FD leak that drove the daemon to EMFILE on
-            # 2026-07-06/07. The close is serialized with the signal path via
-            # _close_master_fd so the two sites cannot double-close.
-            self._close_master_fd()
-            self._closed = True
-            with self._condition:
-                self._condition.notify_all()
-            hook = self.on_exit
-            if hook is not None:
-                try:
-                    hook(self)
-                except Exception:
-                    pass
+            if not quiesced:
+                # Tail retention must happen only after the append handle closes.
+                # This one idempotent path covers both natural child exit and an
+                # explicit confirmed terminate.
+                self._finalize_capture()
+                self._reader_finished.set()
+                self._poll_child()
+                self._close_quiesce_pipe()
+                # Close the PTY master here, not only in the signal path. A child
+                # that exits on its own (a finished agent, a `sleep` that returns)
+                # ends this loop at EOF; without this close the /dev/ptmx master
+                # leaked one descriptor per naturally-ended session, which is the
+                # workload-triggered FD leak that drove the daemon to EMFILE on
+                # 2026-07-06/07. The close is serialized with the signal path via
+                # _close_master_fd so the two sites cannot double-close.
+                self._close_master_fd()
+                self._closed = True
+                with self._condition:
+                    self._condition.notify_all()
+                hook = self.on_exit
+                if hook is not None:
+                    try:
+                        hook(self)
+                    except Exception:
+                        pass
 
 
 _LOGIN_PATH_CACHE_LOCK = threading.Lock()
@@ -3344,6 +4151,9 @@ class PTYBrokerManager:
         script_path: Path | None = None,
         source_revision: str | None = None,
         started_at: float | None = None,
+        python_sha256: str | None = None,
+        plist_sha256: str | None = None,
+        exec_generation: int = 0,
     ) -> None:
         self.socket_path = socket_path
         self.log_dir = log_dir
@@ -3363,12 +4173,30 @@ class PTYBrokerManager:
         self.script_mtime = script_stat.st_mtime if script_stat is not None else None
         self.script_sha256 = _file_sha256(self.script_path)
         self.payload_sha256 = ptybroker_payload_sha256(self.runtime_root)
+        self.python_sha256 = (
+            python_sha256
+            if python_sha256 is not None
+            else ptybroker_python_sha256(sys.executable)
+        )
+        raw_plist_sha = (
+            plist_sha256
+            if plist_sha256 is not None
+            else (os.environ.get(PTYBROKER_CONFIG_SHA256_ENV) or "").strip() or None
+        )
+        self.plist_sha256 = raw_plist_sha
+        self.exec_generation = max(0, int(exec_generation or 0))
         self._sessions: dict[str, PTYBrokerSession] = {}
         self._reserved_session_ids: set[str] = set()
         self._active_capture_paths: set[str] = set()
         self._by_tty: dict[str, str] = {}
         self._lock = threading.RLock()
+        self._reexec_in_progress = False
         self._server_started = False
+        self._listen_socket: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
+        self._accept_stop_event = threading.Event()
+        self._accept_wakeup_r = -1
+        self._accept_wakeup_w = -1
         self._output_lock = threading.Lock()
         self._output_cond = threading.Condition(self._output_lock)
         self._output_subscribers: list[dict] = []
@@ -3428,20 +4256,33 @@ class PTYBrokerManager:
                 queue.append((session_id, raw_offset, feed_at))
             self._output_cond.notify_all()
 
+    def broadcast_reexec_notice(self) -> None:
+        with self._output_cond:
+            for entry in self._output_subscribers:
+                entry["reexec"] = True
+            self._output_cond.notify_all()
+
     def _serve_output_subscriber(self, conn: socket.socket) -> None:
-        entry = {"queue": deque(), "dropped": 0}
+        entry = {"queue": deque(), "dropped": 0, "reexec": False}
         with self._output_cond:
             self._output_subscribers.append(entry)
         try:
             _write_rpc_frame(conn, {"ok": True, "subscribed": True})
             while True:
                 with self._output_cond:
-                    if not entry["queue"] and not entry["dropped"]:
+                    if not entry["queue"] and not entry["dropped"] and not entry["reexec"]:
                         self._output_cond.wait(timeout=20.0)
+                    reexec = bool(entry["reexec"])
                     items = list(entry["queue"])
                     entry["queue"].clear()
                     dropped = entry["dropped"]
                     entry["dropped"] = 0
+                if reexec:
+                    try:
+                        _write_rpc_frame(conn, {"event": "broker_reexec"})
+                    except OSError:
+                        pass
+                    return
                 if dropped:
                     _write_rpc_frame(conn, {"event": "output_gap", "dropped": dropped})
                 if not items:
@@ -3474,24 +4315,85 @@ class PTYBrokerManager:
             except OSError:
                 pass
 
-    def start_attach_server(self) -> None:
+    def _open_accept_wakeup_pipe(self) -> None:
+        self._close_accept_wakeup_pipe()
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        os.set_blocking(write_fd, False)
+        self._accept_wakeup_r = read_fd
+        self._accept_wakeup_w = write_fd
+
+    def _close_accept_wakeup_pipe(self) -> None:
+        for attr in ("_accept_wakeup_r", "_accept_wakeup_w"):
+            fd = getattr(self, attr, -1)
+            setattr(self, attr, -1)
+            if isinstance(fd, int) and fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def start_attach_server(self, *, adopt_listen_fd: int | None = None) -> None:
         with self._lock:
             if self._server_started:
                 return
             _secure_private_directory(self.socket_path.parent)
             _secure_private_directory(self.log_dir)
-            try:
-                self.socket_path.unlink()
-            except FileNotFoundError:
-                pass
+            if adopt_listen_fd is not None and adopt_listen_fd >= 0:
+                os.set_inheritable(adopt_listen_fd, False)
+                server = socket.socket(fileno=adopt_listen_fd)
+                try:
+                    bound = server.getsockname()
+                    if isinstance(bound, str) and bound:
+                        if os.path.realpath(bound) != os.path.realpath(str(self.socket_path)):
+                            raise ValueError(
+                                f"adopted listen socket path mismatch: {bound!r} != {str(self.socket_path)!r}"
+                            )
+                except OSError:
+                    pass
+                server.setblocking(False)
+            else:
+                try:
+                    self.socket_path.unlink()
+                except FileNotFoundError:
+                    pass
+                server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                server.bind(str(self.socket_path))
+                os.chmod(self.socket_path, 0o600)
+                server.listen(128)
+                server.setblocking(False)
+            self._listen_socket = server
+            self._accept_stop_event.clear()
+            self._open_accept_wakeup_pipe()
             thread = threading.Thread(target=self._serve_attach_socket, name="pairling-pty-attach", daemon=True)
+            self._accept_thread = thread
             thread.start()
             self._server_started = True
-        deadline = time.time() + 1.0
-        while time.time() < deadline:
-            if self.socket_path.exists():
+
+    def _pause_accept_loop(self, *, timeout: float = 5.0) -> None:
+        self._accept_stop_event.set()
+        if self._accept_wakeup_w >= 0:
+            try:
+                os.write(self._accept_wakeup_w, b"q")
+            except OSError:
+                pass
+        thread = self._accept_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                raise RuntimeError("PTY broker accept loop did not pause for handover")
+        self._accept_thread = None
+        self._close_accept_wakeup_pipe()
+
+    def _resume_accept_loop(self) -> None:
+        with self._lock:
+            if self._listen_socket is None or (self._accept_thread is not None and self._accept_thread.is_alive()):
                 return
-            time.sleep(0.01)
+            self._accept_stop_event.clear()
+            self._open_accept_wakeup_pipe()
+            thread = threading.Thread(target=self._serve_attach_socket, name="pairling-pty-attach", daemon=True)
+            self._accept_thread = thread
+            thread.start()
 
     def spawn(self, *, session_id: str, provider: str, native_id: str, project: str, command: str,
               rows: int = 30, columns: int = 120, env: dict[str, str] | None = None) -> PTYBrokerSession:
@@ -3499,6 +4401,8 @@ class PTYBrokerManager:
         raw_log = self.log_dir / f"broker-{provider}-{native_id}.log"
         capture_identity = _capture_path_identity(raw_log)
         with self._lock:
+            if self._reexec_in_progress:
+                raise RuntimeError("broker_reexec_in_progress: retry spawn after handover completes")
             if not session_id:
                 raise ValueError("broker session id is required")
             existing = self._sessions.get(session_id)
@@ -3675,7 +4579,11 @@ class PTYBrokerManager:
             "script_mtime": self.script_mtime,
             "script_sha256": self.script_sha256,
             "payload_sha256": self.payload_sha256,
+            "python_sha256": self.python_sha256,
+            "plist_sha256": self.plist_sha256,
             "source_revision": self.source_revision,
+            "exec_generation": self.exec_generation,
+            "supports_hot_reexec": True,
             "live_session_count": live_session_count,
             "inflight_spawn_count": inflight_spawn_count,
             "restart_blocker_count": live_session_count + inflight_spawn_count,
@@ -3862,19 +4770,357 @@ class PTYBrokerManager:
         return isinstance(value, str) and secrets.compare_digest(value, self.token)
 
     def _serve_attach_socket(self) -> None:
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(str(self.socket_path))
-        os.chmod(self.socket_path, 0o600)
-        server.listen(128)
-        while True:
+        server = self._listen_socket
+        if server is None:
+            return
+        while not self._accept_stop_event.is_set():
+            watch = [server]
+            wake_r = self._accept_wakeup_r
+            if wake_r >= 0:
+                watch.append(wake_r)
+            try:
+                ready, _, _ = select.select(watch, [], [], 0.25)
+            except OSError as exc:
+                if exc.errno in (errno.EINTR, errno.EAGAIN):
+                    continue
+                if self._accept_stop_event.is_set():
+                    return
+                raise
+            if self._accept_stop_event.is_set() or (wake_r >= 0 and wake_r in ready):
+                return
+            if server not in ready:
+                continue
             try:
                 conn, _ = server.accept()
+                conn.setblocking(True)
             except OSError as exc:
-                if exc.errno in (errno.EINTR, errno.EAGAIN, errno.ECONNABORTED, errno.EMFILE, errno.ENFILE):
-                    time.sleep(0.05)
+                if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK, errno.ECONNABORTED, errno.EMFILE, errno.ENFILE):
+                    time.sleep(0.02)
                     continue
+                if self._accept_stop_event.is_set():
+                    return
                 raise
             threading.Thread(target=self._handle_socket_client, args=(conn,), daemon=True).start()
+
+    def _collect_live_sessions_with_aliases(self) -> list[tuple[PTYBrokerSession, list[str]]]:
+        with self._lock:
+            by_ident: dict[int, PTYBrokerSession] = {}
+            aliases_map: dict[int, list[str]] = {}
+            for key, session in list(self._sessions.items()):
+                if session.ownership_liveness() == "gone":
+                    self._evict_session_locked(session)
+                    continue
+                ident = id(session)
+                by_ident[ident] = session
+                aliases_map.setdefault(ident, [])
+                if key != session.session_id and key not in aliases_map[ident]:
+                    aliases_map[ident].append(key)
+            pairs = [(by_ident[ident], sorted(aliases_map[ident])) for ident in by_ident]
+            pairs.sort(key=lambda item: item[0].session_id)
+            return pairs
+
+    def _build_handover_envelope(
+        self,
+        session_pairs: list[tuple[PTYBrokerSession, list[str]]],
+        *,
+        listen_fd: int,
+        reexec_rpc_fd: int,
+    ) -> tuple[dict[str, Any], list[bytes]]:
+        records: list[dict[str, Any]] = []
+        slabs: list[bytes] = []
+        for session, aliases in session_pairs:
+            record, raw_slab = session.export_handover_record(aliases)
+            records.append(record)
+            slabs.append(raw_slab)
+        header: dict[str, Any] = {
+            "schema_version": HANDOVER_SCHEMA_VERSION,
+            "created_at": time.time(),
+            "socket_path": str(self.socket_path),
+            "listen_fd": int(listen_fd),
+            "reexec_rpc_fd": int(reexec_rpc_fd),
+            "exec_generation": self.exec_generation + 1,
+            "started_at": self.started_at,
+            "sessions": records,
+        }
+        return header, slabs
+
+    def adopt_handover(
+        self,
+        header: dict[str, Any],
+        raw_slabs: list[bytes],
+        *,
+        dry_run: bool = False,
+    ) -> int:
+        """Restore sessions from a validated handover envelope. Returns session count."""
+        sessions_data = header.get("sessions") or []
+        if len(sessions_data) != len(raw_slabs):
+            raise ValueError("handover session count does not match raw slab count")
+        restored: list[tuple[PTYBrokerSession, list[str]]] = []
+        for record, slab in zip(sessions_data, raw_slabs):
+            session = PTYBrokerSession.from_handover(record, slab, dry_run=dry_run)
+            aliases = [str(a) for a in (record.get("aliases") or []) if str(a)]
+            restored.append((session, aliases))
+        if dry_run:
+            return len(restored)
+
+        live_count = 0
+        with self._lock:
+            self.exec_generation = max(1, int(header.get("exec_generation") or 1))
+            for session, aliases in restored:
+                session.on_output = self.notify_output
+                session.on_exit = self._session_exited
+                if session.raw_log_path is not None:
+                    self._active_capture_paths.add(_capture_path_identity(session.raw_log_path))
+                if not session.start_adopted_reader():
+                    if session.raw_log_path is not None:
+                        self._active_capture_paths.discard(_capture_path_identity(session.raw_log_path))
+                    continue
+                self._sessions[session.session_id] = session
+                for alias in aliases:
+                    self._sessions[alias] = session
+                if session.slave_tty:
+                    self._by_tty[session.slave_tty] = session.session_id
+                live_count += 1
+        return live_count
+
+    @staticmethod
+    def _validate_reexec_target(
+        python_bin: str,
+        script_path: str,
+        *,
+        expected_payload_sha256: str | None = None,
+        expected_python_sha256: str | None = None,
+    ) -> tuple[Path, Path]:
+        py = Path(python_bin)
+        script = Path(script_path)
+        if not py.is_absolute() or not script.is_absolute():
+            raise ValueError("reexec target paths must be absolute")
+        py_meta = py.lstat()
+        if stat.S_ISLNK(py_meta.st_mode) or not stat.S_ISREG(py_meta.st_mode):
+            raise ValueError("reexec python_bin must be a real regular file")
+        if py_meta.st_uid not in {0, os.geteuid()} or (py_meta.st_mode & 0o022):
+            raise ValueError("reexec python_bin ownership or permissions are unsafe")
+        if not os.access(py, os.X_OK):
+            raise ValueError("reexec python_bin is not executable")
+
+        script_meta = script.lstat()
+        if stat.S_ISLNK(script_meta.st_mode) or not stat.S_ISREG(script_meta.st_mode):
+            raise ValueError("reexec script_path must be a real regular file")
+        if script_meta.st_uid not in {0, os.geteuid()} or (script_meta.st_mode & 0o022):
+            raise ValueError("reexec script_path ownership or permissions are unsafe")
+        if script.name != "pty_broker_service.py":
+            raise ValueError("reexec script_path must be pty_broker_service.py")
+
+        target_runtime_root = script.parent.parent
+        actual_payload_sha = ptybroker_payload_sha256(target_runtime_root)
+        if not actual_payload_sha:
+            raise ValueError("reexec target payload digest could not be verified")
+        if expected_payload_sha256 and not secrets.compare_digest(actual_payload_sha, expected_payload_sha256):
+            raise ValueError("reexec target payload_sha256 does not match expected digest")
+
+        actual_python_sha = ptybroker_python_sha256(py)
+        if not actual_python_sha:
+            raise ValueError("reexec target python digest could not be verified")
+        if expected_python_sha256 and not secrets.compare_digest(actual_python_sha, expected_python_sha256):
+            raise ValueError("reexec target python_sha256 does not match expected digest")
+
+        return py, script
+
+    def _handle_reexec_rpc(self, request: dict[str, Any], conn: socket.socket) -> dict[str, Any]:
+        python_bin_raw = str(request.get("python_bin") or "").strip()
+        script_path_raw = str(request.get("script_path") or "").strip()
+        expected_payload_sha = str(request.get("expected_payload_sha256") or "").strip() or None
+        expected_python_sha = str(request.get("expected_python_sha256") or "").strip() or None
+        env_overrides = request.get("env") if isinstance(request.get("env"), dict) else None
+        plist_sha = str(request.get("plist_sha256") or "").strip() or None
+
+        try:
+            py_path, script_path = self._validate_reexec_target(
+                python_bin_raw,
+                script_path_raw,
+                expected_payload_sha256=expected_payload_sha,
+                expected_python_sha256=expected_python_sha,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": {"code": "reexec_target_invalid", "message": f"{type(exc).__name__}: {exc}"},
+            }
+
+        overrides: dict[str, str] = {}
+        if env_overrides:
+            for k, v in env_overrides.items():
+                overrides[str(k)] = str(v)
+        if plist_sha:
+            overrides[PTYBROKER_CONFIG_SHA256_ENV] = plist_sha
+        new_env = _sanitize_handover_env(dict(os.environ), overrides)
+
+        # Phase 1: Live-snapshot preflight dry-run BEFORE quiescing I/O.
+        # Validates that the new binary + deserializer succeeds on the actual
+        # current live state AND warms macOS XProtect / APFS page cache.
+        preflight_pairs = self._collect_live_sessions_with_aliases()
+        preflight_header, preflight_slabs = self._build_handover_envelope(
+            preflight_pairs,
+            listen_fd=-1,
+            reexec_rpc_fd=-1,
+        )
+        preflight_fd = -1
+        try:
+            preflight_fd = write_handover_envelope(
+                self.socket_path.parent,
+                preflight_header,
+                preflight_slabs,
+            )
+            os.set_inheritable(preflight_fd, True)
+            preflight_proc = subprocess.run(
+                [str(py_path), str(script_path), "--preflight-adopt-fd", str(preflight_fd)],
+                env=new_env,
+                pass_fds=(preflight_fd,),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": {"code": "reexec_preflight_failed", "message": f"{type(exc).__name__}: {exc}"},
+            }
+        finally:
+            if preflight_fd >= 0:
+                try:
+                    os.close(preflight_fd)
+                except OSError:
+                    pass
+
+        if preflight_proc.returncode != 0:
+            detail = (preflight_proc.stderr or preflight_proc.stdout or "").strip()[-400:]
+            return {
+                "ok": False,
+                "error": {
+                    "code": "reexec_preflight_failed",
+                    "message": f"target broker preflight exited {preflight_proc.returncode}: {detail}",
+                },
+            }
+
+        # Phase 2: Gate new spawns and wait briefly for any in-flight spawn to settle.
+        with self._lock:
+            if self._reexec_in_progress:
+                return {
+                    "ok": False,
+                    "error": {"code": "reexec_already_in_progress", "message": "broker handover already active"},
+                }
+            self._reexec_in_progress = True
+
+        acquired_tx_locks: list[PTYBrokerSession] = []
+        quiesced_sessions: list[PTYBrokerSession] = []
+        accept_paused = False
+        handover_fd = -1
+        try:
+            deadline = time.monotonic() + 3.0
+            while True:
+                with self._lock:
+                    if not self._reserved_session_ids:
+                        break
+                if time.monotonic() >= deadline:
+                    return {
+                        "ok": False,
+                        "error": {
+                            "code": "reexec_busy_inflight_spawn",
+                            "message": "broker has an in-flight spawn; retry handover",
+                        },
+                    }
+                time.sleep(0.02)
+
+            if self._listen_socket is None:
+                return {
+                    "ok": False,
+                    "error": {"code": "reexec_no_listen_socket", "message": "broker has no active listening socket"},
+                }
+
+            # Pause accept loop without closing the listening socket so clients
+            # queue cleanly in the kernel listen backlog during execve.
+            self._pause_accept_loop(timeout=5.0)
+            accept_paused = True
+
+            # Inform framed subscribers so they enter quiet reconnect rather than crash-storming.
+            self.broadcast_reexec_notice()
+
+            # Acquire per-session input transaction locks in deterministic order
+            # (never nested under manager._lock) so no two-step paste is split.
+            session_pairs = self._collect_live_sessions_with_aliases()
+            for session, _aliases in session_pairs:
+                session._input_transaction_lock.acquire()
+                acquired_tx_locks.append(session)
+
+            # Quiesce every live session reader deterministically (<1 ms wakeup pipe)
+            # and perform a bounded final drain of buffered kernel PTY bytes.
+            for session, _aliases in session_pairs:
+                session.quiesce_for_handover(timeout=5.0)
+                quiesced_sessions.append(session)
+
+            listen_fd = self._listen_socket.fileno()
+            reexec_rpc_fd = conn.fileno()
+            header, slabs = self._build_handover_envelope(
+                session_pairs,
+                listen_fd=listen_fd,
+                reexec_rpc_fd=reexec_rpc_fd,
+            )
+            handover_fd = write_handover_envelope(
+                self.socket_path.parent,
+                header,
+                slabs,
+            )
+
+            keep_fds = {listen_fd, handover_fd, reexec_rpc_fd}
+            for session, _aliases in session_pairs:
+                if session.master_fd >= 0:
+                    keep_fds.add(session.master_fd)
+
+            _force_cloexec_except(keep_fds)
+            try:
+                signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            except (OSError, ValueError):
+                pass
+            try:
+                os.chdir(str(self.socket_path.parent))
+            except OSError:
+                os.chdir("/")
+
+            os.execve(
+                str(py_path),
+                [str(py_path), str(script_path), "--adopt-handover-fd", str(handover_fd)],
+                new_env,
+            )
+        except Exception as exc:
+            if handover_fd >= 0:
+                try:
+                    os.close(handover_fd)
+                except OSError:
+                    pass
+            for session in quiesced_sessions:
+                try:
+                    session.resume_after_aborted_handover()
+                except Exception:
+                    pass
+            for session in reversed(acquired_tx_locks):
+                try:
+                    session._input_transaction_lock.release()
+                except RuntimeError:
+                    pass
+            if accept_paused:
+                try:
+                    self._resume_accept_loop()
+                except Exception:
+                    pass
+            with self._lock:
+                self._reexec_in_progress = False
+            return {
+                "ok": False,
+                "error": {"code": "reexec_failed", "message": f"{type(exc).__name__}: {exc}"},
+            }
+        # Unreachable after successful os.execve
+        return {"ok": False, "error": {"code": "reexec_unreachable", "message": "execve returned unexpectedly"}}
 
     def _handle_socket_client(self, conn: socket.socket) -> None:
         try:
@@ -3916,9 +5162,19 @@ class PTYBrokerManager:
                     except OSError:
                         pass
                     return
-                if str(request.get("op") or "") == "subscribe_output":
+                op = str(request.get("op") or "")
+                if op == "subscribe_output":
                     # Long-lived push connection; the serve loop owns it now.
                     self._serve_output_subscriber(conn)
+                    return
+                if op == "reexec":
+                    # On success os.execve replaces the process image and the
+                    # new broker writes the synchronous ok reply on this socket.
+                    response = self._handle_reexec_rpc(request, conn)
+                    try:
+                        _write_rpc_frame(conn, response)
+                    except OSError:
+                        pass
                     return
                 try:
                     response = self._dispatch_rpc(request)
@@ -4054,4 +5310,4 @@ class PTYBrokerManager:
             if not session:
                 conn.sendall(f"pairling attach: no broker session {shlex.quote(session_id)}\n".encode())
                 return
-            session.attach(conn)
+            session.attach(conn, resume=bool(hello.get("resume")))

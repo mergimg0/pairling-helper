@@ -1111,6 +1111,7 @@ class DeviceRegistry:
             "activated_at": "ALTER TABLE devices ADD COLUMN activated_at REAL",
             "purpose": "ALTER TABLE devices ADD COLUMN purpose TEXT",
             "lease_expires_at": "ALTER TABLE devices ADD COLUMN lease_expires_at REAL",
+            "vouched_by_device_id": "ALTER TABLE devices ADD COLUMN vouched_by_device_id TEXT",
         }
         role_was_added = "role" not in existing
         for column, statement in additive_columns.items():
@@ -1159,6 +1160,7 @@ class DeviceRegistry:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_relay_device_id ON devices(relay_device_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_pending_pair_id ON devices(pending_pair_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_lease_expiry ON devices(purpose, lease_expires_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_vouched_by_device_id ON devices(vouched_by_device_id)")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS pending_pair_claims (
@@ -1210,6 +1212,7 @@ class DeviceRegistry:
         se_public_key_der: str | None = None,
         purpose: str | None = None,
         lease_expires_at: float | None = None,
+        vouched_by_device_id: str | None = None,
     ) -> CreatedDevice:
         requested_role = str(role or "").strip().lower()
         if scopes is None and requested_role == DEVICE_ROLE_OPERATOR:
@@ -1275,9 +1278,10 @@ class DeviceRegistry:
                      created_at, last_seen_at, revoked_at, relay_device_id,
                      attestation_status, apns_registered_at, relay_pair_secret_ref,
                      device_display_name, proof_secret, se_public_key_der,
-                     activation_state, activated_at, purpose, lease_expires_at)
+                     activation_state, activated_at, purpose, lease_expires_at,
+                     vouched_by_device_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?,
-                        'active', ?, ?, ?)
+                        'active', ?, ?, ?, ?)
                 """,
                 (
                     device_id_value,
@@ -1296,6 +1300,7 @@ class DeviceRegistry:
                     now,
                     purpose or None,
                     lease_expires_at,
+                    str(vouched_by_device_id or "").strip() or None,
                 ),
             )
             self.record_audit(
@@ -1308,6 +1313,7 @@ class DeviceRegistry:
                     "attestation_status": attestation_value,
                     "relay_device_id": relay_device_id,
                     "purpose": purpose or None,
+                    "vouched_by_device_id": str(vouched_by_device_id or "").strip() or None,
                 },
                 conn=conn,
             )
@@ -1351,6 +1357,7 @@ class DeviceRegistry:
         se_public_key_der: str | None = None,
         purpose: str | None = None,
         lease_expires_at: float | None = None,
+        vouched_by_device_id: str | None = None,
     ) -> CreatedDevice:
         """Atomically persist a non-authoritative device and its sealed reply."""
         install_id_value = normalize_install_id(install_id)
@@ -1400,6 +1407,7 @@ class DeviceRegistry:
                 raise DeviceRegistryError(
                     "pair_claim_expired", 410, "saved pairing claim is no longer usable"
                 )
+            vouched_by = str(vouched_by_device_id or "").strip() or None
             conn.execute(
                 """
                 INSERT INTO devices
@@ -1408,9 +1416,10 @@ class DeviceRegistry:
                      attestation_status, apns_registered_at, relay_pair_secret_ref,
                      device_display_name, proof_secret, se_public_key_der,
                      activation_state, pending_pair_id, pending_expires_at,
-                     activation_nonce, activated_at, purpose, lease_expires_at)
+                     activation_nonce, activated_at, purpose, lease_expires_at,
+                     vouched_by_device_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?,
-                        'pending', ?, ?, ?, NULL, ?, ?)
+                        'pending', ?, ?, ?, NULL, ?, ?, ?)
                 """,
                 (
                     device_id,
@@ -1431,6 +1440,7 @@ class DeviceRegistry:
                     activation_nonce,
                     purpose or None,
                     lease_expires_at,
+                    vouched_by,
                 ),
             )
             conn.execute(
@@ -1462,6 +1472,7 @@ class DeviceRegistry:
                     "purpose": purpose or None,
                     "pending_expires_at": float(pending_expires_at),
                     "lease_expires_at": lease_expires_at,
+                    "vouched_by_device_id": vouched_by,
                 },
                 conn=conn,
             )
@@ -1949,6 +1960,7 @@ class DeviceRegistry:
                 detail={
                     "pair_id": pair_id,
                     "superseded_device_ids": [str(row["device_id"]) for row in superseded_rows],
+                    "vouched_by_device_id": str(device["vouched_by_device_id"] or "").strip() or None,
                 },
                 conn=conn,
             )
@@ -2886,6 +2898,119 @@ class DeviceRegistry:
             return None
         value = row["se_public_key_der"]
         return value if value else None
+
+    def vouched_by_device_id(self, device_id: str) -> str | None:
+        """Return the vouching device_id for a device paired via Option B delegation."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT vouched_by_device_id FROM devices WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        value = str(row["vouched_by_device_id"] or "").strip()
+        return value or None
+
+    def delegation_eligibility(self, device_id: str) -> tuple[bool, str]:
+        """Check whether an active paired device may vouch for another device.
+
+        Recursive vouching is enabled: any active operator device (direct or
+        vouched) with a registered Secure Enclave public key may delegate.
+        """
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT role, purpose, se_public_key_der, activation_state,
+                       revoked_at, lease_expires_at
+                FROM devices
+                WHERE device_id = ?
+                """,
+                (device_id,),
+            ).fetchone()
+        if row is None or row["revoked_at"] is not None:
+            return False, "device_not_active"
+        if str(row["activation_state"] or "") != "active":
+            return False, "device_not_active"
+        lease_expires_at = row["lease_expires_at"]
+        if lease_expires_at is not None and utc_epoch() >= float(lease_expires_at):
+            return False, "device_not_active"
+        purpose = str(row["purpose"] or "").strip()
+        role = str(row["role"] or "").strip().lower()
+        if purpose or role != DEVICE_ROLE_OPERATOR:
+            return False, "operator_device_required"
+        se_key = str(row["se_public_key_der"] or "").strip()
+        if not se_key:
+            return False, "se_key_required"
+        return True, "ok"
+
+    def delegate_pair_device_status(
+        self,
+        *,
+        pair_id: str,
+        vouched_by_device_id: str,
+        install_id: str,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Return claimed/activated/expired status for a delegated pair_id owned by vouched_by_device_id."""
+        expected_install_id = normalize_install_id(install_id)
+        expected_voucher = str(vouched_by_device_id or "").strip()
+        clean_pair_id = str(pair_id or "").strip()
+        if not expected_install_id or not expected_voucher or not clean_pair_id:
+            return None
+        current = utc_epoch() if now is None else float(now)
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT device_id, device_name, device_display_name, install_id,
+                       activation_state, pending_expires_at, activated_at,
+                       revoked_at, vouched_by_device_id
+                FROM devices
+                WHERE pending_pair_id = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (clean_pair_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        saved_install_id = normalize_install_id(row["install_id"])
+        saved_voucher = str(row["vouched_by_device_id"] or "").strip()
+        if (
+            not saved_install_id
+            or not secrets.compare_digest(saved_install_id, expected_install_id)
+            or not saved_voucher
+            or not secrets.compare_digest(saved_voucher, expected_voucher)
+        ):
+            return None
+        activation_state = str(row["activation_state"] or "")
+        display_name = str(row["device_display_name"] or row["device_name"] or "New device").strip() or "New device"
+        if activation_state == "active" and row["revoked_at"] is None:
+            return {
+                "pair_id": clean_pair_id,
+                "state": "activated",
+                "device_id": str(row["device_id"]),
+                "device_name": display_name,
+                "activated_at": row["activated_at"],
+            }
+        if activation_state == "pending" and row["revoked_at"] is None:
+            expires_at = row["pending_expires_at"]
+            if expires_at is not None and current >= float(expires_at):
+                return {
+                    "pair_id": clean_pair_id,
+                    "state": "expired",
+                    "expires_at": float(expires_at),
+                }
+            return {
+                "pair_id": clean_pair_id,
+                "state": "claimed",
+                "device_id": str(row["device_id"]),
+                "device_name": display_name,
+                "expires_at": float(expires_at) if expires_at is not None else None,
+            }
+        return {
+            "pair_id": clean_pair_id,
+            "state": "expired",
+        }
 
     _AUDIT_FILE_LOCK_INIT_GUARD = threading.Lock()
 

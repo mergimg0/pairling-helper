@@ -47,7 +47,8 @@ DEFAULT_EVIDENCE_TEST = {
     "message": "Evidence test has not been run.",
 }
 
-_ALLOWED_SEVERITIES = {"info", "watch", "warning", "critical", "danger"}
+_ALLOWED_SEVERITIES = {"info", "watch", "attention", "warning", "critical", "danger"}
+_SAFE_DEEP_LINK_RE = re.compile(r"^pairling://[a-zA-Z0-9._/?=&%-]{1,160}$")
 _SENSITIVE_PATH_RE = re.compile(
     r"(^|/)(\.ssh|\.gnupg|\.aws|\.config|Library/Keychains|Library/LaunchAgents)(/|$)"
 )
@@ -182,7 +183,7 @@ class SafetyMonitorBridge:
         events = self.events(limit=200)
         status["event_count"] = len(events)
         status["high_risk_count"] = sum(
-            1 for event in events if event.get("severity") in {"warning", "critical"}
+            1 for event in events if event.get("severity") in {"attention", "warning", "critical"}
         )
         status["updated_at"] = status.get("updated_at") or _now()
         return status
@@ -461,6 +462,9 @@ class SafetyMonitorBridge:
             "file_contents_collected": False,
             "prompt_or_transcript_collected": False,
         }
+        deep_link = _safe_string(raw.get("deep_link")).strip()
+        if deep_link and _SAFE_DEEP_LINK_RE.match(deep_link):
+            event["deep_link"] = deep_link
         correlation = raw.get("correlation")
         if isinstance(correlation, dict):
             event["correlation"] = {
@@ -577,6 +581,7 @@ class SafetyMonitorBridge:
         if repo_root:
             candidates.append(Path(repo_root) / "dist" / "safety-monitor" / "PairlingSafety.app")
         candidates.extend([
+            self.root / "runtime" / "current" / "safety" / "PairlingSafety.app",
             Path("/Applications/PairlingSafety.app"),
             self.home / "Applications" / "PairlingSafety.app",
             self.home / "projects" / "Pairling" / "dist" / "safety-monitor" / "PairlingSafety.app",

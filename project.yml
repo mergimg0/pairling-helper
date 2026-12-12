@@ -11,7 +11,7 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     IPHONEOS_DEPLOYMENT_TARGET: "26.0"
-    TARGETED_DEVICE_FAMILY: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
   configs:
     Release:
       ENABLE_CODE_COVERAGE: NO
@@ -71,6 +71,16 @@ targets:
         embed: true
       - target: PairlingNotificationService
         embed: true
+      - target: PairlingNotificationContent
+        embed: true
+      - target: PairlingLockedCapture
+        embed: true
+      - target: PairlingFileProvider
+        embed: true
+      - target: PairlingTunnel
+        embed: true
+      - target: PairlingClip
+        embed: true
       - target: PairlingWatch
         embed: true
       - target: PairlingShare
@@ -81,15 +91,27 @@ targets:
         CFBundleDisplayName: Pairling
         CFBundleIconName: AppIcon
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "314"
+        CFBundleVersion: "324"
         UIAppFonts:
           - stack-sans-headline-variable.ttf
         ITSAppUsesNonExemptEncryption: false
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneClassName: CPTemplateApplicationScene
+                UISceneConfigurationName: PairlingCarPlay
+                UISceneDelegateClassName: "$(PRODUCT_MODULE_NAME).PairlingCarPlaySceneDelegate"
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         UIRequiredDeviceCapabilities:
@@ -98,10 +120,14 @@ targets:
           - processing
           - audio
           - remote-notification
+          - push-to-talk
+        NSUserActivityTypes:
+          - INSendMessageIntent
         NSBonjourServices:
           - _pairling-pair._tcp
         BGTaskSchedulerPermittedIdentifiers:
           - dev.pairling.ios.nightly-index
+          - dev.pairling.ios.gpu-index.*
           - dev.pairling.ios.pairdrop-transfer.*
         PairlingTeamIdentifier: "$(DEVELOPMENT_TEAM)"
         PairlingAppAttestEnvironment: "$(PAIRLING_APP_ATTEST_ENVIRONMENT)"
@@ -126,6 +152,15 @@ targets:
         NSSpeechRecognitionUsageDescription: >-
           Pairling transcribes dictated prompts before sending them to your
           paired Mac.
+        NSPhotoLibraryAddUsageDescription: >-
+          Pairling saves images from PairDrop and sessions to your Photo Library
+          when you choose Save to Photos.
+        NSAlarmKitUsageDescription: >-
+          Pairling uses alarms to alert you through silent mode and Focus when
+          a long Mac session finishes, stops on an error, or needs your input.
+        NFCReaderUsageDescription: >-
+          Pairling reads and writes Pairling NFC stickers to pair a Mac, switch
+          active Macs, or launch a coding session.
         # Required for Live Activities — without this Activity.request()
         # silently fails. iOS 16.1+ feature; iOS 26 deployment target is fine.
         NSSupportsLiveActivities: true
@@ -158,13 +193,41 @@ targets:
         # here and the app drains them into a session on next foreground.
         com.apple.security.application-groups:
           - group.dev.pairling.ios
+        # Wave 0 runtime entitlements (already approved on dev.pairling.ios):
+        # higher jetsam headroom for embedded tailnet + Metal streaming, steadier
+        # thermal execution, and priority wireless scheduling for live screen.
+        com.apple.developer.kernel.increased-memory-limit: true
+        com.apple.developer.sustained-execution: true
+        com.apple.developer.low-latency-streaming: true
+        # Wave 3 connectivity & background GPU entitlements (approved on dev.pairling.ios):
+        com.apple.developer.background-tasks.continued-processing.gpu: true
+        com.apple.developer.networking.wifi-info: true
+        com.apple.developer.networking.multipath: true
+        com.apple.developer.networking.networkextension:
+          - packet-tunnel-provider
+        # Wave 4 voice & CarPlay entitlements (approved live on dev.pairling.ios):
+        com.apple.developer.push-to-talk: true
+        com.apple.developer.carplay-voice-based-conversation: true
+        com.apple.developer.usernotifications.communication: true
+        # Wave 5 hardware-backed trust entitlements (approved on dev.pairling.ios):
+        com.apple.developer.default-data-protection: NSFileProtectionComplete
+        com.apple.developer.nfc.readersession.formats:
+          - TAG
+        # Wave 6 zero-account private iCloud sync, SharePlay, and Shared with You:
+        com.apple.developer.icloud-services:
+          - CloudKit
+        com.apple.developer.icloud-container-identifiers:
+          - iCloud.dev.pairling.ios
+        com.apple.developer.ubiquity-kvstore-identifier: "$(TeamIdentifierPrefix)dev.pairling.ios"
+        com.apple.developer.group-session: true
+        com.apple.developer.shared-with-you: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios
         PRODUCT_NAME: Pairling
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_STRICT_CONCURRENCY: minimal
         DEVELOPMENT_TEAM: 965AVD34A3
         PAIRLING_APNS_ENVIRONMENT: development
@@ -207,12 +270,17 @@ targets:
       # dual-membership reason as the per-session attributes above: the widget
       # needs the exact type the app pushes through activity.update(...).
       - path: Pairling/Foundation/PairlingFleetActivityAttributes.swift
+      - path: Pairling/Foundation/PairlingComposeActivityAttributes.swift
       # Interactive Live Activity intents (Stop, Pause/Continue, Allow/Deny).
       - path: Pairling/Foundation/PairlingLiveActivityIntents.swift
       # Control Center, Lock Screen corner, Action Button, and widget refresh intents.
       - path: Pairling/Foundation/PairlingControlIntents.swift
       # Shared Home Screen & Lock Screen widget snapshot store.
       - path: PairlingShared/HomeWidgetSnapshotStore.swift
+      # Wave 2 RelevanceKit context policy shared between widgets and tests.
+      - path: Pairling/Foundation/PairlingWidgetRelevancePolicy.swift
+      # Wave 3 compact CryptoKit E2EE relay client for short-lived widgets.
+      - path: Pairling/Foundation/PairlingE2EERelayClient.swift
       - path: Pairling/Resources/Fonts/stack-sans-headline-variable.ttf
         buildPhase: resources
     info:
@@ -220,7 +288,7 @@ targets:
       properties:
         CFBundleDisplayName: Pairling Widgets
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "314"
+        CFBundleVersion: "324"
         UIAppFonts:
           - stack-sans-headline-variable.ttf
         NSExtension:
@@ -234,7 +302,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.pairlingwidgets
         PRODUCT_NAME: PairlingWidgets
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_STRICT_CONCURRENCY: minimal
         DEVELOPMENT_TEAM: 965AVD34A3
         CODE_SIGN_STYLE: Automatic
@@ -252,12 +320,15 @@ targets:
           - "**/*.bak"
           - "**/.DS_Store"
       - path: PairlingShared/HomeWidgetSnapshotStore.swift
+      - path: Pairling/Foundation/NotificationRichPayloadStore.swift
+      - path: Pairling/Foundation/PairlingCommunicationNotificationBuilder.swift
+      - path: Pairling/Foundation/PairlingE2EERelayClient.swift
     info:
       path: PairlingNotificationService/Info.plist
       properties:
         CFBundleDisplayName: Pairling Notification Service
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "314"
+        CFBundleVersion: "324"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationService"
@@ -266,11 +337,227 @@ targets:
       properties:
         com.apple.security.application-groups:
           - group.dev.pairling.ios
+        com.apple.developer.usernotifications.communication: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.notificationservice
         PRODUCT_NAME: PairlingNotificationService
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        DEVELOPMENT_TEAM: 965AVD34A3
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: true
+
+  # Wave 2 Notification Content Extension — renders colored code diffs, full
+  # multi-option agent questions, and permission command details on long press.
+  PairlingNotificationContent:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PairlingNotificationContent
+        excludes:
+          - "**/*.bak"
+          - "**/.DS_Store"
+      - path: Pairling/Foundation/NotificationRichPayloadStore.swift
+      - path: Pairling/Foundation/PairlingE2EERelayClient.swift
+    info:
+      path: PairlingNotificationContent/Info.plist
+      properties:
+        CFBundleDisplayName: Pairling Notification Content
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "324"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationViewController"
+          NSExtensionAttributes:
+            UNNotificationExtensionCategory:
+              - PAIRLING_SESSION_ATTENTION
+              - PAIRLING_APPROVAL_DECISION
+              - PAIRLING_TURN_DONE
+              - PAIRLING_WORKER_SENTINEL
+            UNNotificationExtensionInitialContentSizeRatio: 0.65
+            UNNotificationExtensionDefaultContentHidden: false
+            UNNotificationExtensionUserInteractionEnabled: true
+    entitlements:
+      path: PairlingNotificationContent/PairlingNotificationContent.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.dev.pairling.ios
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.notificationcontent
+        PRODUCT_NAME: PairlingNotificationContent
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        DEVELOPMENT_TEAM: 965AVD34A3
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: true
+
+  # Wave 2 LockedCameraCapture Extension — Lock Screen and Camera Control capture
+  # straight into ShareInbox / Pairling Outbox (zero tsnet linkage).
+  PairlingLockedCapture:
+    type: extensionkit-extension
+    platform: iOS
+    sources:
+      - path: PairlingLockedCapture
+        excludes:
+          - "**/*.bak"
+          - "**/.DS_Store"
+      - path: Pairling/Foundation/ShareInbox.swift
+    info:
+      path: PairlingLockedCapture/Info.plist
+      properties:
+        CFBundleDisplayName: Pairling Quick Capture
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "324"
+        NSCameraUsageDescription: >-
+          Pairling uses the camera from the Lock Screen to capture whiteboards, error screens, and printed specs into Outbox.
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: com.apple.securecapture
+    entitlements:
+      path: PairlingLockedCapture/PairlingLockedCapture.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.dev.pairling.ios
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.lockedcapture
+        PRODUCT_NAME: PairlingLockedCapture
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        DEVELOPMENT_TEAM: 965AVD34A3
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: true
+
+  # Wave 2 File Provider Extension — mounts PairDrop vault (R/W) and explicitly
+  # allowlisted Mac project folders (R/O by default) inside Files.app over direct
+  # LAN, standalone Tailscale, or the opt-in split-tunnel VPN (zero tsnet linkage).
+  PairlingFileProvider:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PairlingFileProvider
+        excludes:
+          - "**/*.bak"
+          - "**/.DS_Store"
+      - path: Pairling/Foundation/PairlingFileProviderModels.swift
+    info:
+      path: PairlingFileProvider/Info.plist
+      properties:
+        CFBundleDisplayName: Pairling Files
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "324"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-nonui
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).FileProviderExtension"
+          NSExtensionFileProviderSupportsEnumeration: true
+          NSExtensionFileProviderDocumentGroup: group.dev.pairling.ios
+    entitlements:
+      path: PairlingFileProvider/PairlingFileProvider.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.dev.pairling.ios
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.fileprovider
+        PRODUCT_NAME: PairlingFileProvider
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        DEVELOPMENT_TEAM: 965AVD34A3
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: true
+
+  # Wave 3 Opt-In Split-Tunnel Packet Tunnel Provider — routes strictly paired
+  # Mac 100.x.y.z/32 tailnet host IPs for Safari localhost previews and Files.app
+  # streaming while staying well below iOS's 50 MB extension ceiling.
+  PairlingTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PairlingTunnel
+        excludes:
+          - "**/*.bak"
+          - "**/.DS_Store"
+      - path: Pairling/Foundation/PairlingSplitTunnelConfig.swift
+    dependencies:
+      - framework: Pairling/Frameworks/PairlingTailnet.xcframework
+        embed: false
+    info:
+      path: PairlingTunnel/Info.plist
+      properties:
+        CFBundleDisplayName: Pairling Split Tunnel
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "324"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"
+    entitlements:
+      path: PairlingTunnel/PairlingTunnel.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.dev.pairling.ios
+        com.apple.developer.networking.networkextension:
+          - packet-tunnel-provider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.tunnel
+        PRODUCT_NAME: PairlingTunnel
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        DEVELOPMENT_TEAM: 965AVD34A3
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: true
+
+  # Wave 6 App Clip — strictly < 15 MB with zero PairlingTailnet.xcframework
+  # linkage, handling QR onboarding and read-only shared session previews.
+  PairlingClip:
+    type: application.on-demand-install-capable
+    platform: iOS
+    sources:
+      - path: PairlingClip
+        excludes:
+          - "**/*.bak"
+          - "**/.DS_Store"
+      - path: Pairling/AppIcon.icon
+    info:
+      path: PairlingClip/Info.plist
+      properties:
+        CFBundleDisplayName: Pairling
+        CFBundleIconName: AppIcon
+        CFBundlePackageType: APPL
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "324"
+        ITSAppUsesNonExemptEncryption: false
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        NSAppClip:
+          NSAppClipRequestEphemeralUserNotification: false
+          NSAppClipRequestLocationConfirmation: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    entitlements:
+      path: PairlingClip/PairlingClip.entitlements
+      properties:
+        com.apple.developer.parent-application-identifiers:
+          - "$(AppIdentifierPrefix)dev.pairling.ios"
+        com.apple.developer.associated-domains:
+          - appclips:pairling.dev
+        com.apple.developer.on-demand-install-capable: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.clip
+        PRODUCT_NAME: PairlingClip
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_STRICT_CONCURRENCY: minimal
         DEVELOPMENT_TEAM: 965AVD34A3
         CODE_SIGN_STYLE: Automatic
@@ -298,12 +585,12 @@ targets:
       properties:
         CFBundleDisplayName: Send to Pairling
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "314"
+        CFBundleVersion: "324"
         BGTaskSchedulerPermittedIdentifiers:
           - dev.pairling.ios.pairdrop-transfer.*
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
-          NSExtensionPrincipalClass: ShareViewController
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
           NSExtensionAttributes:
             NSExtensionActivationRule:
               NSExtensionActivationSupportsImageWithMaxCount: 8
@@ -320,7 +607,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.share
         PRODUCT_NAME: PairlingShare
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_STRICT_CONCURRENCY: minimal
         DEVELOPMENT_TEAM: 965AVD34A3
         CODE_SIGN_STYLE: Automatic
@@ -345,7 +632,7 @@ targets:
         CFBundleDisplayName: Pairling
         CFBundleIconName: AppIcon
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "314"
+        CFBundleVersion: "324"
         WKApplication: true
         WKCompanionAppBundleIdentifier: dev.pairling.ios
     entitlements:
@@ -381,7 +668,7 @@ targets:
       properties:
         CFBundleDisplayName: Pairling Watch Widgets
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "314"
+        CFBundleVersion: "324"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -472,7 +759,7 @@ targets:
       properties:
         CFBundleDisplayName: Pairling Tests
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "314"
+        CFBundleVersion: "324"
     dependencies:
       - target: Pairling
       - package: SwiftNIOSSH
@@ -489,7 +776,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.tests
         PRODUCT_NAME: PairlingTests
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_STRICT_CONCURRENCY: minimal
         DEVELOPMENT_TEAM: 965AVD34A3
         CODE_SIGN_STYLE: Automatic
@@ -505,7 +792,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.uitests
         PRODUCT_NAME: PairlingUITests
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_STRICT_CONCURRENCY: minimal
         DEVELOPMENT_TEAM: 965AVD34A3
         CODE_SIGN_STYLE: Automatic

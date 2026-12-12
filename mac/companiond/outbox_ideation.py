@@ -12,6 +12,8 @@ import concurrent.futures
 import json
 import os
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -415,6 +417,75 @@ def resolve_ideation_cwd(
     return Path("/tmp")
 
 
+INLINE_ONLY_GROUNDING_RULE = (
+    "\n\nIMPORTANT EXECUTION RULE: All active notebook sources are already provided inline below. "
+    "Answer directly from those inline sources right now. Do NOT run shell commands, do NOT search "
+    "unrelated directories on disk, and do NOT run web searches unless the user explicitly asks you "
+    "to look something up externally."
+)
+
+
+def materials_need_external_tools(
+    materials: dict[str, Any] | None,
+    *,
+    move: str | None = None,
+    prompt: str | None = None,
+) -> bool:
+    """True only when external repository inspection or link fetching is actually needed."""
+    clean_move = (move or "").strip().lower()
+    if clean_move == "research_context":
+        return True
+    clean_prompt = (prompt or "").strip()
+    if "http://" in clean_prompt or "https://" in clean_prompt:
+        return True
+    if not isinstance(materials, dict):
+        return False
+    if str(materials.get("target_project_path") or "").strip():
+        return True
+    for key in ("repo_sources", "links"):
+        entries = materials.get(key)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("is_included") is not False:
+                    if str(entry.get("path") or entry.get("url") or "").strip():
+                        return True
+    return False
+
+
+def _antigravity_trusted_settings_json(*paths: Path | None) -> str | None:
+    trusted: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | Path | None) -> None:
+        if raw is None:
+            return
+        text = str(raw).strip()
+        if text and text not in seen:
+            seen.add(text)
+            trusted.append(text)
+
+    for p in paths:
+        if p is not None:
+            _add(p)
+            try:
+                _add(p.resolve())
+            except OSError:
+                pass
+    settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+    try:
+        if settings_path.is_file():
+            payload = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("trustedWorkspaces"), list):
+                for item in payload["trustedWorkspaces"][:64]:
+                    if isinstance(item, str):
+                        _add(item)
+    except (OSError, ValueError, TypeError):
+        pass
+    if not trusted:
+        return None
+    return json.dumps({"trustedWorkspaces": trusted}, separators=(",", ":"))
+
+
 def build_ideation_command(
     *,
     provider_id: str,
@@ -424,9 +495,11 @@ def build_ideation_command(
     user_prompt: str,
     cwd: Path,
     draft_dir: Path | None = None,
+    allow_tools: bool = True,
 ) -> tuple[list[str], str | None]:
-    """Build a full-tool, session-hidden noninteractive command for the given provider."""
-    combined = f"{system_prompt}\n\n{user_prompt}"
+    """Build a session-hidden noninteractive command for the given provider."""
+    effective_system = system_prompt if allow_tools else (system_prompt + INLINE_ONLY_GROUNDING_RULE)
+    combined = f"{effective_system}\n\n{user_prompt}"
 
     if provider_id == "claude":
         cmd = [
@@ -435,14 +508,17 @@ def build_ideation_command(
             "--output-format",
             "text",
             "--no-session-persistence",
+            "--disable-slash-commands",
             "--permission-mode",
             "plan",
         ]
+        if not allow_tools:
+            cmd.extend(["--tools", ""])
         if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
             cmd.extend(["--add-dir", str(draft_dir)])
         if model:
             cmd.extend(["--model", model])
-        cmd.extend(["--append-system-prompt", system_prompt])
+        cmd.extend(["--append-system-prompt", effective_system])
         return cmd, user_prompt
 
     if provider_id == "codex":
@@ -471,8 +547,10 @@ def build_ideation_command(
             "--mode",
             "text",
             "--system-prompt",
-            system_prompt,
+            effective_system,
         ]
+        if not allow_tools:
+            cmd.append("--no-tools")
         if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
             cmd.extend(["--add-dir", str(draft_dir)])
         if model:
@@ -485,9 +563,13 @@ def build_ideation_command(
             str(cli_path),
             "--output-format",
             "text",
-            "--mode",
-            "plan",
+            "--disable-slash-commands",
         ]
+        if allow_tools:
+            cmd.extend(["--mode", "plan"])
+        trusted_json = _antigravity_trusted_settings_json(cwd, draft_dir)
+        if trusted_json:
+            cmd.extend(["--settings", trusted_json])
         if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
             cmd.extend(["--add-dir", str(draft_dir)])
         if model:
@@ -526,6 +608,77 @@ def build_ideation_command(
     )
 
 
+def _provider_display_label(pid: str) -> str:
+    return {
+        "claude": "Claude",
+        "codex": "Codex",
+        "omp": "OMP",
+        "antigravity": "Antigravity",
+        "gemini_cli": "Gemini CLI",
+        "copilot": "Copilot",
+    }.get(pid, pid)
+
+
+def _latest_antigravity_step_hint(started_epoch: float) -> tuple[int, str] | None:
+    """Inspect recent Antigravity brain log modified since `started_epoch` for live tool step visibility."""
+    brain_root = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    try:
+        if not brain_root.is_dir():
+            return None
+        newest_path: Path | None = None
+        newest_mtime = started_epoch - 0.5
+        for entry in brain_root.iterdir():
+            candidate = entry / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                st = candidate.stat()
+            except OSError:
+                continue
+            if st.st_mtime >= newest_mtime:
+                newest_mtime = st.st_mtime
+                newest_path = candidate
+        if newest_path is None:
+            return None
+        with open(newest_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 32_768), os.SEEK_SET)
+            tail = fh.read().decode("utf-8", errors="replace").splitlines()
+        step_count = 0
+        latest_hint = ""
+        for raw_line in tail:
+            raw_line = raw_line.strip()
+            if not raw_line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(raw_line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if str(obj.get("type") or "").upper() == "PLANNER_RESPONSE":
+                step_count += 1
+                calls = obj.get("tool_calls")
+                if isinstance(calls, list) and calls:
+                    last_call = calls[-1]
+                    if isinstance(last_call, dict):
+                        tool_name = str(last_call.get("name") or "").strip()
+                        if tool_name == "read_file":
+                            latest_hint = "Reading workspace files…"
+                        elif tool_name == "run_command":
+                            latest_hint = "Checking workspace state…"
+                        elif tool_name == "search_web":
+                            latest_hint = "Searching web references…"
+                        elif tool_name:
+                            latest_hint = f"Running {tool_name}…"
+                elif str(obj.get("content") or "").strip():
+                    latest_hint = "Finalizing response…"
+        if step_count > 0:
+            return step_count, (latest_hint or "Reasoning over sources…")
+    except OSError:
+        return None
+    return None
+
+
 def _execute_provider_prompt(
     *,
     provider_id: str,
@@ -534,7 +687,9 @@ def _execute_provider_prompt(
     user_prompt: str,
     cwd: Path,
     draft_dir: Path | None = None,
-    timeout_seconds: int = 150,
+    timeout_seconds: int = 300,
+    allow_tools: bool = True,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
     binary_resolver: Callable[[str], Path | None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
@@ -548,6 +703,7 @@ def _execute_provider_prompt(
         )
 
     pid = provider_id.strip().lower()
+    provider_label = _provider_display_label(pid)
     resolver = binary_resolver or outbox_cleanup._resolve_provider_binary
     cli_path = resolver(pid)
     if cli_path is None:
@@ -557,37 +713,95 @@ def _execute_provider_prompt(
             status=503,
         )
 
+    clean_model = (model or "").strip() or None
     cmd, stdin_text = build_ideation_command(
         provider_id=pid,
         cli_path=cli_path,
-        model=(model or "").strip() or None,
+        model=clean_model,
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         cwd=cwd,
         draft_dir=draft_dir,
+        allow_tools=allow_tools,
     )
-    run_fn = runner or subprocess.run
     env = managed_child_environment()
     env["PAIRLING_OUTBOX_IDEATION"] = "1"
     if pid == "claude":
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
 
+    def _emit_progress(phase: str, message: str, step: int = 1, word_count: int = 0) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(
+                {
+                    "phase": phase,
+                    "provider": pid,
+                    "model": clean_model,
+                    "step": step,
+                    "word_count": word_count,
+                    "message": message,
+                }
+            )
+        except Exception:
+            pass
+
+    _emit_progress("starting", f"Starting {provider_label}…", step=1)
+
+    if runner is not None or progress_callback is None:
+        run_fn = runner or subprocess.run
+        try:
+            proc = run_fn(
+                cmd,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                cwd=str(cwd),
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise OutboxIdeationError(
+                "ideation_timeout",
+                f"{pid} timed out while thinking.",
+                status=504,
+            ) from exc
+        except OSError as exc:
+            raise OutboxIdeationError(
+                "ideation_launch_failed",
+                f"Could not launch {pid}: {exc}",
+                status=502,
+            ) from exc
+
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[:400]
+            raise OutboxIdeationError(
+                "ideation_provider_failed",
+                f"{pid} failed: {err or f'exit {proc.returncode}'}",
+                status=502,
+            )
+
+        output = (proc.stdout or "").strip()
+        if not output:
+            raise OutboxIdeationError(
+                "ideation_empty_output",
+                f"{pid} returned an empty response.",
+                status=502,
+            )
+        _emit_progress("completed", f"{provider_label} finished.", step=2, word_count=len(output.split()))
+        return output
+
+    started = time.time()
     try:
-        proc = run_fn(
+        popen = subprocess.Popen(
             cmd,
-            input=stdin_text,
-            capture_output=True,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_seconds,
             cwd=str(cwd),
             env=env,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise OutboxIdeationError(
-            "ideation_timeout",
-            f"{pid} timed out while thinking.",
-            status=504,
-        ) from exc
     except OSError as exc:
         raise OutboxIdeationError(
             "ideation_launch_failed",
@@ -595,21 +809,120 @@ def _execute_provider_prompt(
             status=502,
         ) from exc
 
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()[:400]
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    chunks_lock = threading.Lock()
+
+    def _feed_stdin() -> None:
+        if popen.stdin is None:
+            return
+        try:
+            if stdin_text:
+                popen.stdin.write(stdin_text)
+            popen.stdin.close()
+        except OSError:
+            pass
+
+    def _drain_stream(pipe: Any, sink: list[str]) -> None:
+        if pipe is None:
+            return
+        try:
+            while True:
+                chunk = pipe.read(512)
+                if not chunk:
+                    break
+                with chunks_lock:
+                    sink.append(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    t_in = threading.Thread(target=_feed_stdin, daemon=True)
+    t_out = threading.Thread(target=_drain_stream, args=(popen.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain_stream, args=(popen.stderr, stderr_chunks), daemon=True)
+    t_in.start()
+    t_out.start()
+    t_err.start()
+
+    last_message = ""
+    step_num = 1
+    while True:
+        rc = popen.poll()
+        if rc is not None:
+            break
+        elapsed = time.time() - started
+        if elapsed >= timeout_seconds:
+            try:
+                popen.terminate()
+                popen.wait(timeout=2)
+            except Exception:
+                try:
+                    popen.kill()
+                except Exception:
+                    pass
+            raise OutboxIdeationError(
+                "ideation_timeout",
+                f"{pid} timed out while thinking.",
+                status=504,
+            )
+
+        with chunks_lock:
+            current_out = "".join(stdout_chunks)
+        words = len(current_out.split())
+        if words > 0:
+            step_num = max(step_num, 2)
+            msg = f"Drafting with {provider_label} · {words} words…"
+            phase = "generating"
+        elif pid == "antigravity" and allow_tools and elapsed >= 2.0:
+            hint = _latest_antigravity_step_hint(started)
+            if hint is not None:
+                agy_step, agy_msg = hint
+                step_num = max(step_num, agy_step + 1)
+                msg = f"{provider_label} · {agy_msg}"
+                phase = "tool"
+            else:
+                msg = f"Reasoning with {provider_label}…"
+                phase = "thinking"
+        elif elapsed < 5.0:
+            msg = f"Reading notebook sources with {provider_label}…"
+            phase = "thinking"
+        elif elapsed < 18.0:
+            msg = f"Reasoning with {provider_label}…"
+            phase = "thinking"
+        else:
+            msg = f"Synthesizing response with {provider_label}…"
+            phase = "thinking"
+
+        if msg != last_message:
+            last_message = msg
+            _emit_progress(phase, msg, step=step_num, word_count=words)
+        time.sleep(0.8)
+
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    stdout_text = "".join(stdout_chunks)
+    stderr_text = "".join(stderr_chunks)
+
+    if popen.returncode != 0:
+        err = (stderr_text or stdout_text or "").strip()[:400]
         raise OutboxIdeationError(
             "ideation_provider_failed",
-            f"{pid} failed: {err or f'exit {proc.returncode}'}",
+            f"{pid} failed: {err or f'exit {popen.returncode}'}",
             status=502,
         )
 
-    output = (proc.stdout or "").strip()
+    output = stdout_text.strip()
     if not output:
         raise OutboxIdeationError(
             "ideation_empty_output",
             f"{pid} returned an empty response.",
             status=502,
         )
+    _emit_progress("completed", f"{provider_label} finished.", step=step_num + 1, word_count=len(output.split()))
     return output
 
 
@@ -669,7 +982,8 @@ def run_think_turn(
     materials: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
-    timeout_seconds: int = 150,
+    timeout_seconds: int = 300,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
     pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
     binary_resolver: Callable[[str], Path | None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -684,6 +998,7 @@ def run_think_turn(
         pairdrop_path_resolver=pairdrop_path_resolver,
     )
     cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
+    allow_tools = materials_need_external_tools(materials, move=move, prompt=prompt)
     reply = _execute_provider_prompt(
         provider_id=provider_id,
         model=model,
@@ -692,6 +1007,8 @@ def run_think_turn(
         cwd=cwd,
         draft_dir=draft_dir,
         timeout_seconds=timeout_seconds,
+        allow_tools=allow_tools,
+        progress_callback=progress_callback,
         binary_resolver=binary_resolver,
         runner=runner,
     )
@@ -709,7 +1026,8 @@ def run_think_compare(
     materials: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
-    timeout_seconds: int = 150,
+    timeout_seconds: int = 300,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
     pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
     binary_resolver: Callable[[str], Path | None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -724,6 +1042,7 @@ def run_think_compare(
         pairdrop_path_resolver=pairdrop_path_resolver,
     )
     cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
+    allow_tools = materials_need_external_tools(materials, move=move, prompt=prompt)
 
     def _run_side(pid: str, mdl: str | None) -> dict[str, Any]:
         try:
@@ -735,6 +1054,8 @@ def run_think_compare(
                 cwd=cwd,
                 draft_dir=draft_dir,
                 timeout_seconds=timeout_seconds,
+                allow_tools=allow_tools,
+                progress_callback=progress_callback,
                 binary_resolver=binary_resolver,
                 runner=runner,
             )
@@ -783,7 +1104,8 @@ def run_think_merge(
     materials: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
-    timeout_seconds: int = 150,
+    timeout_seconds: int = 300,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
     pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
     binary_resolver: Callable[[str], Path | None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -819,6 +1141,8 @@ def run_think_merge(
         cwd=cwd,
         draft_dir=draft_dir,
         timeout_seconds=timeout_seconds,
+        allow_tools=False,
+        progress_callback=progress_callback,
         binary_resolver=binary_resolver,
         runner=runner,
     )
@@ -862,7 +1186,8 @@ def run_think_distill_brief(
     draft_dir: Path | None = None,
     artifact_kind: str = "brief",
     focus_instruction: str | None = None,
-    timeout_seconds: int = 150,
+    timeout_seconds: int = 300,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
     pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
     binary_resolver: Callable[[str], Path | None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -899,6 +1224,7 @@ def run_think_distill_brief(
         request_block += f"\n\nAdditional user focus:\n{extra}"
     parts.append(request_block)
     cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
+    allow_tools = materials_need_external_tools(materials, prompt=focus_instruction)
     return _execute_provider_prompt(
         provider_id=provider_id,
         model=model,
@@ -907,6 +1233,8 @@ def run_think_distill_brief(
         cwd=cwd,
         draft_dir=draft_dir,
         timeout_seconds=timeout_seconds,
+        allow_tools=allow_tools,
+        progress_callback=progress_callback,
         binary_resolver=binary_resolver,
         runner=runner,
     )
@@ -919,7 +1247,8 @@ def run_notebook_overview(
     materials: dict[str, Any] | None,
     draft_dir: Path | None = None,
     home_dir: Path | None = None,
-    timeout_seconds: int = 120,
+    timeout_seconds: int = 180,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
     pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
     binary_resolver: Callable[[str], Path | None] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -953,6 +1282,8 @@ def run_notebook_overview(
         cwd=cwd,
         draft_dir=draft_dir,
         timeout_seconds=timeout_seconds,
+        allow_tools=False,
+        progress_callback=progress_callback,
         binary_resolver=binary_resolver,
         runner=runner,
     )

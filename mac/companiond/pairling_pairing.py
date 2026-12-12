@@ -15,6 +15,7 @@ import stat
 import subprocess
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass
 from collections import OrderedDict
 from pathlib import Path
@@ -81,6 +82,9 @@ if _psk is None:
 
 
 DEFAULT_PAIR_TTL_SECONDS = 600
+DEFAULT_DELEGATE_PAIR_TTL_SECONDS = 120
+MAX_DELEGATE_PAIR_TTL_SECONDS = 180
+DELEGATE_CHALLENGE_TTL_SECONDS = 60
 MIN_PAIR_TTL_SECONDS = 60
 MAX_PAIR_TTL_SECONDS = 1800
 PAIR_RECORD_PRUNE_SCAN_LIMIT = 256
@@ -88,6 +92,7 @@ PAIR_RECORD_PRUNE_DELETE_LIMIT = 128
 PAIR_RECORD_MAX_BYTES = 64 * 1024
 PENDING_CLAIM_TTL_SECONDS = 600
 SE_REAUTH_DOMAIN_V1 = "pairling.se-reauth.v1"
+SE_DELEGATE_PAIR_DOMAIN_V1 = "pairling.se-delegate-pair.v1"
 
 
 def build_se_reauth_signing_message(
@@ -102,6 +107,52 @@ def build_se_reauth_signing_message(
     return (
         f"{SE_REAUTH_DOMAIN_V1}\n{install_id}\n{device_id}\n{repair_flag}\n{challenge}"
     ).encode("utf-8")
+
+
+def build_se_delegate_pair_signing_message(
+    *,
+    install_id: str,
+    device_id: str,
+    challenge: str,
+) -> bytes:
+    """Domain-separated SE payload authorizing delegated pairing of another device."""
+    return (
+        f"{SE_DELEGATE_PAIR_DOMAIN_V1}\n{install_id}\n{device_id}\n{challenge}"
+    ).encode("utf-8")
+
+
+def build_pair_url(
+    *,
+    base_url: str,
+    started: "PairStart",
+    route_kind: str = "tailnet",
+    mac_name: str | None = None,
+) -> str:
+    """Build the canonical Pairling Connect pairing URL for QR rendering."""
+    params: dict[str, str] = {
+        "base": str(base_url),
+        "pair_id": started.pair_id,
+        "secret": started.secret,
+    }
+    if started.attest_challenge:
+        params["attest_challenge"] = started.attest_challenge
+    if started.role:
+        params["role"] = started.role
+    if started.mac_ake_pub:
+        params["mac_ake_pub"] = started.mac_ake_pub
+    params["pv"] = "2"
+    params["route_source"] = "pairling_connectd"
+    params["route_status"] = "ready"
+    params["route_kind"] = str(route_kind or "tailnet")
+    params["route_contract"] = "pairling-runtime-v1"
+    if started.install_id:
+        params["install_id"] = started.install_id
+        resolved_mac_name = str(
+            mac_name or started.txt.get("mac_name") or socket.gethostname()
+        ).strip()[:64]
+        if resolved_mac_name:
+            params["mac_name"] = resolved_mac_name
+    return "https://pairling.dev/pair/?" + urllib.parse.urlencode(params)
 
 
 def render_qr_halfblocks(
@@ -586,6 +637,107 @@ class ReauthStore:
         return verify_p256_signature(point_b64, challenge.encode("ascii"), signature_der)
 
 
+class DelegatePairingStore:
+    """Short-lived per-device challenges for biometric SE delegated pairing.
+
+    Separate table and signing domain (`pairling.se-delegate-pair.v1`) from
+    ReauthStore so reauth and delegated-pairing challenges can never cross-replay.
+    Supports recursive vouching: any active operator device with a registered
+    Secure Enclave public key may obtain and sign a challenge.
+    """
+
+    def __init__(
+        self,
+        registry: DeviceRegistry,
+        *,
+        ttl_seconds: int = DELEGATE_CHALLENGE_TTL_SECONDS,
+        max_entries: int = 256,
+    ):
+        self.registry = registry
+        self.ttl_seconds = max(1, min(int(ttl_seconds), 180))
+        self.max_entries = max(1, min(int(max_entries), 1024))
+        self._lock = threading.Lock()
+        self._challenges: OrderedDict[str, tuple[bytes, float]] = OrderedDict()
+
+    @staticmethod
+    def _device_key(device_id: str) -> bytes:
+        return hashlib.sha256(str(device_id or "").encode("utf-8")).digest()
+
+    def _prune_expired_locked(self, now: float) -> None:
+        expired = [
+            challenge
+            for challenge, (_, expires_at) in self._challenges.items()
+            if expires_at <= now
+        ]
+        for challenge in expired:
+            self._challenges.pop(challenge, None)
+
+    def issue_challenge(self, device_id: str) -> str:
+        challenge = secrets.token_hex(32)
+        now = time.time()
+        with self._lock:
+            self._prune_expired_locked(now)
+            while len(self._challenges) >= self.max_entries:
+                self._challenges.popitem(last=False)
+            self._challenges[challenge] = (
+                self._device_key(device_id),
+                now + self.ttl_seconds,
+            )
+        return challenge
+
+    def verify_and_consume(
+        self,
+        device_id: str,
+        challenge: str,
+        signature_der: bytes,
+        *,
+        install_id: str,
+    ) -> bool:
+        challenge = str(challenge or "")
+        if len(challenge) != 64:
+            return False
+        try:
+            bytes.fromhex(challenge)
+        except ValueError:
+            return False
+        if not signature_der or len(signature_der) > 256:
+            return False
+        clean_device = str(device_id or "").strip()
+        clean_install = str(install_id or "").strip()
+        if (
+            not clean_device
+            or not clean_install
+            or "\n" in clean_device
+            or "\r" in clean_device
+            or "\n" in clean_install
+            or "\r" in clean_install
+        ):
+            return False
+        now = time.time()
+        with self._lock:
+            self._prune_expired_locked(now)
+            entry = self._challenges.pop(challenge, None)
+        if entry is None:
+            return False
+        stored_device_key, expires_at = entry
+        if now > expires_at:
+            return False
+        if not secrets.compare_digest(stored_device_key, self._device_key(clean_device)):
+            return False
+        eligible, _reason = self.registry.delegation_eligibility(clean_device)
+        if not eligible:
+            return False
+        point_b64 = self.registry.get_se_pubkey(clean_device)
+        if not point_b64:
+            return False
+        expected_msg = build_se_delegate_pair_signing_message(
+            install_id=clean_install,
+            device_id=clean_device,
+            challenge=challenge,
+        )
+        return verify_p256_signature(point_b64, expected_msg, signature_der)
+
+
 @dataclass(frozen=True)
 class PairStart:
     pair_id: str
@@ -599,6 +751,7 @@ class PairStart:
     purpose: str | None = None
     lease_expires_at: float | None = None
     role: str | None = None
+    vouched_by_device_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -667,6 +820,9 @@ class PairingStore:
         # comparison so a racing attacker cannot brute the secret/nonce.
         # In-process only; the pair_id TTL is the outer bound on staleness.
         self._claim_attempts: dict[str, int] = {}
+        # Bounded memory of recently cancelled delegated invites so status polls
+        # return "cancelled" cleanly while the sheet dismisses.
+        self._cancelled_delegated: OrderedDict[tuple[str, str], float] = OrderedDict()
         # A retained scandir iterator gives each bounded cleanup pass a new
         # section of the directory. Without it, an undeletable prefix could
         # permanently hide expired invitations beyond the scan limit.
@@ -1122,14 +1278,22 @@ class PairingStore:
         purpose: str | None = None,
         scopes: Iterable[str] | None = None,
         lease_ttl_seconds: int | None = None,
+        vouched_by_device_id: str | None = None,
     ) -> PairStart:
         self._cleanup_pending_claims()
         self.registry.revoke_expired_smoke_leases()
         self._prune_expired_records()
+        normalized_voucher = str(vouched_by_device_id or "").strip() or None
         normalized_purpose = str(purpose or "").strip()
         normalized_scopes: tuple[str, ...] | None = None
         normalized_role: str | None = None
         smoke_lease_ttl: int | None = None
+        if normalized_voucher and (normalized_purpose or scopes is not None or lease_ttl_seconds is not None):
+            raise PairingError(
+                "invalid_delegated_pair",
+                400,
+                "delegated pairing always issues a standard operator invitation",
+            )
         if normalized_purpose:
             if normalized_purpose != SMOKE_DEVICE_PURPOSE:
                 raise PairingError("invalid_pair_purpose", 400, "unsupported pairing purpose")
@@ -1156,7 +1320,8 @@ class PairingStore:
         else:
             normalized_role = DEFAULT_DEVICE_ROLE
             normalized_scopes = tuple(sorted(DEFAULT_DEVICE_SCOPES))
-        ttl = max(MIN_PAIR_TTL_SECONDS, min(int(ttl_seconds), MAX_PAIR_TTL_SECONDS))
+        max_ttl = MAX_DELEGATE_PAIR_TTL_SECONDS if normalized_voucher else MAX_PAIR_TTL_SECONDS
+        ttl = max(MIN_PAIR_TTL_SECONDS, min(int(ttl_seconds), max_ttl))
         pair_id = "pair_" + secrets.token_hex(8)
         secret = secrets.token_urlsafe(24)
         # WS2: per-invitation App Attest challenge. The iOS app binds its
@@ -1184,6 +1349,7 @@ class PairingStore:
             "scopes": list(normalized_scopes or ()),
             "lease_ttl_seconds": smoke_lease_ttl,
             "role": normalized_role,
+            "vouched_by_device_id": normalized_voucher,
         }
         path = self._record_path(pair_id)
         tmp = path.with_suffix(".json.tmp")
@@ -1258,7 +1424,131 @@ class PairingStore:
             normalized_purpose or None,
             (time.time() + smoke_lease_ttl) if smoke_lease_ttl is not None else None,
             normalized_role,
+            normalized_voucher,
         )
+
+    def _record_delegated_cancelled(self, pair_id: str, vouched_by_device_id: str) -> None:
+        now = time.time()
+        expired = [k for k, exp in self._cancelled_delegated.items() if exp <= now]
+        for key in expired:
+            self._cancelled_delegated.pop(key, None)
+        while len(self._cancelled_delegated) >= 256:
+            self._cancelled_delegated.popitem(last=False)
+        self._cancelled_delegated[(pair_id, vouched_by_device_id)] = now + 600.0
+
+    def cancel_delegated_pairs_for_device(self, vouched_by_device_id: str) -> int:
+        """Delete any unclaimed delegated invitations previously started by this device."""
+        voucher = str(vouched_by_device_id or "").strip()
+        if not voucher:
+            return 0
+        cancelled = 0
+        with self._claim_lock:
+            try:
+                root_fd = self._open_pair_root(create=False)
+            except PairingError:
+                return 0
+            candidates: list[str] = []
+            try:
+                with os.scandir(root_fd) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith("pair_") and name.endswith(".json"):
+                            candidates.append(name[:-5])
+                        if len(candidates) >= PAIR_RECORD_PRUNE_SCAN_LIMIT:
+                            break
+            except OSError:
+                candidates = []
+            finally:
+                os.close(root_fd)
+            for candidate_pair_id in candidates:
+                try:
+                    record, path = self._load_record(candidate_pair_id)
+                except PairingError:
+                    continue
+                saved_voucher = str(record.get("vouched_by_device_id") or "").strip()
+                if saved_voucher and secrets.compare_digest(saved_voucher, voucher):
+                    self._delete_record(path)
+                    self._claim_attempts.pop(candidate_pair_id, None)
+                    self._record_delegated_cancelled(candidate_pair_id, voucher)
+                    cancelled += 1
+        return cancelled
+
+    def cancel_delegated_pair(self, pair_id: str, *, vouched_by_device_id: str) -> bool:
+        """Cancel a specific unclaimed delegated invitation owned by vouched_by_device_id."""
+        voucher = str(vouched_by_device_id or "").strip()
+        clean_pair_id = str(pair_id or "").strip()
+        if not voucher or not clean_pair_id:
+            return False
+        with self._claim_lock:
+            try:
+                record, path = self._load_record(clean_pair_id)
+            except PairingError as exc:
+                if exc.code == "pair_not_found":
+                    return False
+                raise
+            saved_voucher = str(record.get("vouched_by_device_id") or "").strip()
+            if not saved_voucher or not secrets.compare_digest(saved_voucher, voucher):
+                return False
+            self._delete_record(path)
+            self._claim_attempts.pop(clean_pair_id, None)
+            self._record_delegated_cancelled(clean_pair_id, voucher)
+            return True
+
+    def delegated_pair_status(
+        self,
+        pair_id: str,
+        *,
+        vouched_by_device_id: str,
+        now: float | None = None,
+    ) -> dict | None:
+        """Return lifecycle state of a delegated invite owned by vouched_by_device_id."""
+        voucher = str(vouched_by_device_id or "").strip()
+        clean_pair_id = str(pair_id or "").strip()
+        if not voucher or not clean_pair_id:
+            return None
+        current = time.time() if now is None else float(now)
+        try:
+            record, path = self._load_record(clean_pair_id)
+        except PairingError as exc:
+            if exc.code != "pair_not_found":
+                raise
+            record = None
+            path = None
+        if record is not None:
+            saved_voucher = str(record.get("vouched_by_device_id") or "").strip()
+            if not saved_voucher or not secrets.compare_digest(saved_voucher, voucher):
+                return None
+            expires_value = record.get("expires_at")
+            expires_at = float(expires_value) if isinstance(expires_value, (int, float)) else 0.0
+            if expires_at <= current:
+                if path is not None:
+                    self._delete_record(path)
+                return {
+                    "pair_id": clean_pair_id,
+                    "state": "expired",
+                    "expires_at": expires_at,
+                }
+            return {
+                "pair_id": clean_pair_id,
+                "state": "pending",
+                "expires_at": expires_at,
+            }
+        device_status = self.registry.delegate_pair_device_status(
+            pair_id=clean_pair_id,
+            vouched_by_device_id=voucher,
+            install_id=self.install_id,
+            now=current,
+        )
+        if device_status is not None:
+            return device_status
+        with self._claim_lock:
+            cancelled_until = self._cancelled_delegated.get((clean_pair_id, voucher))
+            if cancelled_until is not None and cancelled_until > current:
+                return {
+                    "pair_id": clean_pair_id,
+                    "state": "cancelled",
+                }
+        return None
 
     def _load_record(self, pair_id: str) -> tuple[dict, Path]:
         path = self._record_path(pair_id)
@@ -1753,6 +2043,7 @@ class PairingStore:
         relay_secret_expected = bool(relay_pair_secret and verified_relay_device_id)
         try:
             marker = self._create_claim_marker(pair_id)
+            vouched_by_device_id = str(record.get("vouched_by_device_id") or "").strip() or None
             created = self.registry.create_pending_device(
                 pair_id=pair_id,
                 request_hash=request_hash,
@@ -1773,6 +2064,7 @@ class PairingStore:
                 se_public_key_der=se_public_key_der,
                 purpose=record_purpose,
                 lease_expires_at=lease_expires_at,
+                vouched_by_device_id=vouched_by_device_id,
             )
             if relay_secret_expected:
                 self._store_relay_pair_secret(

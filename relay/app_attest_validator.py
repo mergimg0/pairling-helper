@@ -19,6 +19,7 @@ from cryptography.x509.oid import ExtensionOID, ObjectIdentifier
 
 
 APP_ATTEST_NONCE_OID = ObjectIdentifier("1.2.840.113635.100.8.2")
+APP_ATTEST_CDHASH_OID = ObjectIdentifier("1.2.840.113635.100.8.7")
 APP_ATTEST_PRODUCTION_AAGUID = b"appattest" + (b"\x00" * 7)
 APP_ATTEST_DEVELOPMENT_AAGUID = b"appattestdevelop"
 
@@ -113,12 +114,17 @@ class AppleAppAttestValidator:
         ).decode("ascii")
         receipt = att_stmt.get("receipt")
         receipt_hash = hashlib.sha256(receipt).hexdigest() if isinstance(receipt, bytes) else ""
+        cdhash_hex = extract_certificate_cdhash(credential_cert)
+        pinned_hashes = configured_pinned_cdhashes()
+        if pinned_hashes:
+            verify_pinned_cdhash(cdhash_hex, pinned_hashes)
         return {
             "ok": True,
             "mode": "apple_app_attest",
             "public_key_pem": public_key_pem,
             "public_key_sha256": hashlib.sha256(public_point).hexdigest(),
             "receipt_hash": receipt_hash,
+            "cdhash_sha256": cdhash_hex,
             "counter": parsed.counter,
         }
 
@@ -298,6 +304,50 @@ def _certificate_nonce(cert: x509.Certificate) -> bytes:
     if not isinstance(extension, x509.UnrecognizedExtension):
         raise AppAttestValidationError("app_attest_nonce_invalid", "App Attest nonce extension has unexpected type")
     return _decode_der_sequence_octet_string(extension.value)
+
+
+def extract_certificate_cdhash(cert: x509.Certificate) -> str | None:
+    """Extract the optional App Attest `APP_ATTEST_OPT_IN` CDhash (OID 1.2.840.113635.100.8.7)."""
+    try:
+        extension = cert.extensions.get_extension_for_oid(APP_ATTEST_CDHASH_OID).value
+    except x509.ExtensionNotFound:
+        return None
+    if not isinstance(extension, x509.UnrecognizedExtension):
+        return None
+    try:
+        raw = _decode_der_sequence_octet_string(extension.value)
+    except AppAttestValidationError:
+        raw = extension.value
+    if len(raw) in (20, 32):
+        return raw.hex()
+    return None
+
+
+def configured_pinned_cdhashes(env_value: str | None = None) -> set[str]:
+    raw = env_value if env_value is not None else os.environ.get("PAIRLING_PINNED_CDHASHES", "")
+    hashes: set[str] = set()
+    for part in raw.split(","):
+        cleaned = part.strip().lower()
+        if len(cleaned) in (40, 64) and all(c in "0123456789abcdef" for c in cleaned):
+            hashes.add(cleaned)
+    return hashes
+
+
+def verify_pinned_cdhash(cdhash_hex: str | None, pinned_cdhashes: set[str]) -> str:
+    if not pinned_cdhashes:
+        return cdhash_hex or ""
+    if not cdhash_hex:
+        raise AppAttestValidationError(
+            "app_attest_cdhash_missing",
+            "Signed binary CDhash is required when CDhash pinning is enabled",
+        )
+    normalized = cdhash_hex.strip().lower()
+    if normalized not in pinned_cdhashes:
+        raise AppAttestValidationError(
+            "app_attest_cdhash_untrusted",
+            "Signed binary CDhash is not in the pinned Pairling release allowlist",
+        )
+    return normalized
 
 
 def _decode_der_sequence_octet_string(data: bytes) -> bytes:

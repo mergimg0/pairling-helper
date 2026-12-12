@@ -103,6 +103,8 @@ INTERNAL_DEVICE_PURPOSES = ("runtime_truth_smoke", "local_mcp_bridge")
 APP_SUPPORT = Path(os.environ.get("PAIRLING_APP_SUPPORT_ROOT", os.environ.get("COMPANION_APP_SUPPORT_ROOT", str(home / "Library" / "Application Support" / "Pairling"))))
 LOGS_ROOT = Path(os.environ.get("PAIRLING_LOGS_ROOT", os.environ.get("COMPANION_LOGS_ROOT", str(home / "Library" / "Logs" / "Pairling"))))
 CURRENT = APP_SUPPORT / "runtime" / "current"
+PTYBROKER_CURRENT = APP_SUPPORT / "runtime" / "ptybroker-current"
+PTYBROKER_PYTHON_CURRENT = APP_SUPPORT / "runtime" / "ptybroker-python-current"
 MANIFEST_PATH = CURRENT / "manifest.json"
 DEVICES_DB = APP_SUPPORT / "devices.sqlite"
 MCP_CREDENTIAL = Path(os.environ.get("PAIRLING_MCP_CREDENTIAL", str(APP_SUPPORT / "mcp-bridge.json")))
@@ -118,6 +120,7 @@ sys.path.insert(0, str(repo_root / "mac" / "companiond"))
 from pairling_connectd_status import fetch_connectd_status, redacted_connectd_summary
 from runtime_manifest import (
     classify_ptybroker_identity,
+    desired_ptybroker_identity as build_desired_ptybroker_identity,
     ptybroker_payload_sha256,
     verified_managed_release_identity,
 )
@@ -453,14 +456,15 @@ def desired_ptybroker_identity(verified_release_root: Path | None) -> dict:
         if verified_release_root is not None
         else (CURRENT.resolve() if CURRENT.exists() else CURRENT)
     )
-    return {
-        "runtime_root": str(desired_root),
-        "script_path": str(desired_root / "companiond" / "pty_broker_service.py"),
-        "source_revision": revision,
-        "protocol_version": 2,
-        "code_version": "pty-broker-v2",
-        "payload_sha256": ptybroker_payload_sha256(desired_root),
-    }
+    identity = build_desired_ptybroker_identity(
+        desired_root,
+        app_support_root=APP_SUPPORT,
+        plist_path=PTYBROKER_USER_PLIST if PTYBROKER_USER_PLIST.is_file() else None,
+        source_revision=revision,
+    )
+    if not identity.get("payload_sha256"):
+        identity["payload_sha256"] = ptybroker_payload_sha256(desired_root)
+    return identity
 
 
 def ptybroker_status_rpc() -> tuple[dict | None, str | None]:
@@ -522,6 +526,8 @@ def ptybroker_deployment_status(*, launchd_loaded: bool, verified_release_root: 
         "desired_protocol_version": desired.get("protocol_version"),
         "desired_code_version": desired.get("code_version"),
         "desired_payload_sha256": desired.get("payload_sha256"),
+        "desired_python_sha256": desired.get("python_sha256"),
+        "desired_plist_sha256": desired.get("plist_sha256"),
         "evidence": None,
     }
     if not MANIFEST_PATH.is_file() and not CURRENT.exists():
@@ -548,6 +554,10 @@ def ptybroker_deployment_status(*, launchd_loaded: bool, verified_release_root: 
         "live_source_revision": live_revision,
         "live_runtime_root": live_root,
         "live_script_path": live_script,
+        "live_python_sha256": live.get("python_sha256"),
+        "live_plist_sha256": live.get("plist_sha256"),
+        "exec_generation": live.get("exec_generation"),
+        "supports_hot_reexec": live.get("supports_hot_reexec"),
         "protocol_version": live.get("protocol_version"),
         "code_version": live.get("code_version"),
         "started_at": live.get("started_at"),
@@ -885,15 +895,21 @@ except Exception as exc:
     add("connectd_launchagent_plist", False, "error", f"Pairling Connect LaunchAgent plist unreadable: {type(exc).__name__}: {exc}", str(CONNECTD_USER_PLIST))
     add("connectd_launchagent_env", False, "error", "Cannot validate Pairling Connect LaunchAgent environment.", str(CONNECTD_USER_PLIST))
 
+expected_ptybroker_root = (
+    PTYBROKER_CURRENT
+    if (PTYBROKER_CURRENT.exists() or PTYBROKER_CURRENT.is_symlink())
+    else CURRENT
+)
+expected_ptybroker_script = str(expected_ptybroker_root / "companiond" / "pty_broker_service.py")
 try:
     payload = load_plist(PTYBROKER_USER_PLIST)
     args = payload.get("ProgramArguments") or []
     add(
         "ptybroker_launchagent_plist",
-        payload.get("Label") == PAIRLING_PTYBROKER_LABEL and any(str(CURRENT / "companiond" / "pty_broker_service.py") == value for value in args),
+        payload.get("Label") == PAIRLING_PTYBROKER_LABEL and any(expected_ptybroker_script == value for value in args),
         "error",
-        "Pairling PTY broker LaunchAgent points at runtime/current.",
-        {"label": payload.get("Label"), "args": args},
+        "Pairling PTY broker LaunchAgent points at its active runtime link.",
+        {"label": payload.get("Label"), "args": args, "expected_script": expected_ptybroker_script},
     )
 except Exception as exc:
     add("ptybroker_launchagent_plist", False, "error", f"Pairling PTY broker LaunchAgent plist unreadable: {type(exc).__name__}: {exc}", str(PTYBROKER_USER_PLIST))
@@ -911,7 +927,7 @@ add("connectd_loaded_from_current", str(CURRENT / "connectd" / "pairling-connect
 code, out, err = run(["launchctl", "print", f"gui/{os.getuid()}/{PAIRLING_PTYBROKER_LABEL}"])
 ptybroker_launchd_loaded = code == 0 and "state = running" in out
 add("ptybroker_launchagent_loaded", ptybroker_launchd_loaded, "error", "Pairling PTY broker LaunchAgent is running." if code == 0 else "Pairling PTY broker LaunchAgent is not loaded.", (out or err)[:2000])
-add("ptybroker_loaded_from_current", str(CURRENT / "companiond" / "pty_broker_service.py") in out, "error", "Loaded Pairling PTY broker uses runtime/current.", out[:2000])
+add("ptybroker_loaded_from_current", expected_ptybroker_script in out, "error", "Loaded Pairling PTY broker uses its active runtime link.", out[:2000])
 ptybroker_deployment = ptybroker_deployment_status(
     launchd_loaded=ptybroker_launchd_loaded,
     verified_release_root=release_root,

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 VALID_DRIVE_STATES = frozenset({"driving", "idle", "needs_user"})
-ALLOWED_PARENT_PROVIDERS = frozenset({"antigravity"})
+ALLOWED_PARENT_PROVIDERS = frozenset({"antigravity", "claude", "codex", "omp"})
 QUALIFIED_SESSION_RE = re.compile(r"\A([a-z0-9_-]{1,48}):([A-Za-z0-9._:-]{1,160})\Z")
 
 REPLY_PREVIEW_LIMIT = 3_200
@@ -240,7 +240,7 @@ class SessionDriverStore:
         if parent_provider not in ALLOWED_PARENT_PROVIDERS:
             raise SessionDriverError(
                 "invalid_parent_provider",
-                "Only Antigravity sessions can act as a parent driver.",
+                "Parent driver must be an Antigravity, Claude, Codex, or OMP session.",
                 status=400,
             )
         if child_id == parent_id:
@@ -279,6 +279,11 @@ class SessionDriverStore:
                 cursor = self._links_by_child[cursor]["parent_session_id"]
 
             existing = self._links_by_child.get(child_id)
+            previous_parent_id = (
+                existing["parent_session_id"]
+                if (existing is not None and existing["parent_session_id"] != parent_id)
+                else None
+            )
             created_at = existing["created_at"] if existing is not None else ts
             effective_goal = cleaned_goal if cleaned_goal else (existing["goal"] if existing else "")
             conn.execute(
@@ -310,7 +315,9 @@ class SessionDriverStore:
                 ),
             )
             self._reload_cache()
-            return dict(self._links_by_child[child_id])
+            result = dict(self._links_by_child[child_id])
+            result["previous_parent_session_id"] = previous_parent_id
+            return result
 
     def rekey_session_alias(self, old_session_id: str, new_session_id: str) -> bool:
         """Promote pending/launch session IDs when a spawned session resolves its final ID."""

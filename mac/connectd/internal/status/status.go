@@ -66,6 +66,10 @@ type Snapshot struct {
 	LastGatewayFailure   string            `json:"last_gateway_failure,omitempty"`
 	LastGatewayFailureAt string            `json:"last_gateway_failure_at,omitempty"`
 	LastRouteProofAt     string            `json:"last_route_proof_at,omitempty"`
+	E2EEMacID            string            `json:"e2ee_mac_id,omitempty"`
+	E2EEPublicKeyB64     string            `json:"e2ee_public_key_b64,omitempty"`
+	E2EERelayURL         string            `json:"e2ee_relay_url,omitempty"`
+	E2EERelayState       string            `json:"e2ee_relay_state,omitempty"`
 	UpdatedAt            string            `json:"updated_at"`
 }
 
@@ -145,6 +149,23 @@ func (s *Store) SetBuildIdentity(pid int, version, sourceRevision string, source
 func (s *Store) SetFunnelHostname(host string) {
 	s.updateRoutes(func(snapshot *Snapshot) {
 		snapshot.FunnelHostname = strings.TrimSpace(host)
+	})
+}
+
+// SetE2EERelayConfig publishes the Mac's non-secret E2EE relay identity
+// (mac_id, X25519 public key, and relay base URL) on connectd /status so
+// companiond /health can sync it to paired iPhones and short extensions.
+func (s *Store) SetE2EERelayConfig(macID, publicKeyB64, relayURL string) {
+	s.update(func(snapshot *Snapshot) {
+		snapshot.E2EEMacID = strings.TrimSpace(macID)
+		snapshot.E2EEPublicKeyB64 = strings.TrimSpace(publicKeyB64)
+		snapshot.E2EERelayURL = strings.TrimSpace(relayURL)
+	})
+}
+
+func (s *Store) SetE2EERelayState(state string) {
+	s.update(func(snapshot *Snapshot) {
+		snapshot.E2EERelayState = strings.TrimSpace(state)
 	})
 }
 

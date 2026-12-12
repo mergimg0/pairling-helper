@@ -59,6 +59,7 @@ import html
 import ipaddress
 import json
 import math
+import mimetypes
 import os
 import stat
 import re
@@ -142,11 +143,14 @@ try:
         redacted_connectd_summary,
     )
     from pairling_pairing import (
+        DEFAULT_DELEGATE_PAIR_TTL_SECONDS,
         DEFAULT_PAIR_TTL_SECONDS,
         DEFAULT_SMOKE_LEASE_TTL_SECONDS,
+        DelegatePairingStore,
         PairingError,
         PairingStore,
         ReauthStore,
+        build_pair_url,
     )
     from pairdrop_store import PairDropStore, PairDropStoreError
 except Exception as _exc:
@@ -176,11 +180,14 @@ except Exception as _exc:
     fetch_connectd_status = None
     open_connectd_auth = None
     redacted_connectd_summary = None
+    DEFAULT_DELEGATE_PAIR_TTL_SECONDS = 120
     DEFAULT_PAIR_TTL_SECONDS = 180
     DEFAULT_SMOKE_LEASE_TTL_SECONDS = 600
+    DelegatePairingStore = None
     PairingError = None
     PairingStore = None
     ReauthStore = None
+    build_pair_url = None
     try:
         from runtime_paths import app_support_root, devices_db_path, pairdrop_root
     except Exception:
@@ -235,6 +242,12 @@ except Exception as _exc:
     _outbox_http = None
 
 try:
+    import fileprovider_http as _fileprovider_http
+except Exception as _exc:
+    _log_first_party_import_failure("fileprovider_http", _exc)
+    _fileprovider_http = None
+
+try:
     from workspace_git import pure_python_git_workspace_identity as _pure_python_git_workspace_identity
 except Exception as _exc:
     _log_first_party_import_failure("workspace_git", _exc)
@@ -282,12 +295,16 @@ try:
         build_runtime_info as _build_runtime_info,
         classify_ptybroker_identity as _classify_ptybroker_identity,
         ptybroker_payload_sha256 as _ptybroker_payload_sha256,
+        ptybroker_python_sha256 as _ptybroker_python_sha256,
+        ptybroker_store_root_for as _ptybroker_store_root_for,
     )
 except Exception:
     _build_manifest_payload = None
     _build_runtime_info = None
     _classify_ptybroker_identity = None
     _ptybroker_payload_sha256 = None
+    _ptybroker_python_sha256 = None
+    _ptybroker_store_root_for = None
 
 _RELAY_CLAIM_VERIFIER_IMPORT_ERROR: Exception | None = None
 try:
@@ -440,6 +457,7 @@ try:
         SessionLogIngestor as _SessionLogIngestor,
         UnsupportedTranscriptProviderError as _UnsupportedTranscriptProviderError,
         extract_antigravity_user_text as _extract_antigravity_user_text,
+        normalize_antigravity_tool_input as _normalize_antigravity_tool_input,
     )
 except Exception:
     _SessionEventLog = None
@@ -448,6 +466,7 @@ except Exception:
     _OMP_PARSER_VERSION = 1
     _SUPPORTED_TRANSCRIPT_PROVIDERS = frozenset({"claude", "codex"})
     _extract_antigravity_user_text = None
+    _normalize_antigravity_tool_input = None
 
     class _UnsupportedTranscriptProviderError(ValueError):
         code = "unsupported_provider"
@@ -982,9 +1001,15 @@ class _BrokerOutputListener(threading.Thread):
                 if not hello.get("subscribed"):
                     raise RuntimeError("broker refused output subscription")
                 self._publish_health(True)
+                reexec_expected = False
                 while not self._stopped.is_set():
                     frame = _broker_read_frame(sock)
                     kind = frame.get("event")
+                    if kind == "broker_reexec":
+                        reexec_expected = True
+                        with _BROKER_RUNTIME_RELATION_CACHE_LOCK:
+                            _BROKER_RUNTIME_RELATION_CACHE["checked_at"] = 0.0
+                        break
                     if kind == "output":
                         session_id = str(frame.get("session_id") or "")
                         if session_id:
@@ -1004,13 +1029,17 @@ class _BrokerOutputListener(threading.Thread):
                         })
                         _notify_runtime_truth_wake()
             except Exception:
-                pass
+                reexec_expected = False
             finally:
                 try:
                     sock.close()
                 except OSError:
                     pass
                 self._sock = None
+            if reexec_expected:
+                if self._stopped.wait(0.05):
+                    return
+                continue
             self._publish_health(False)
             if self._stopped.wait(self._backoff):
                 return
@@ -3383,6 +3412,239 @@ def _session_event_image_bytes(row: dict, src: str, cwd: str) -> tuple[bytes, st
 
 def _wire_json_size(value) -> int:
     return len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+
+
+WORKSPACE_FILE_PREVIEW_MAX_BYTES = 20 * 1024 * 1024
+_WORKSPACE_PREVIEW_BLOCKED_COMPONENTS = frozenset({
+    ".git",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+})
+_WORKSPACE_PREVIEW_BLOCKED_EXTENSIONS = frozenset({
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".kdbx",
+})
+_WORKSPACE_PREVIEW_CONTENT_TYPES = {
+    ".md": "text/markdown; charset=utf-8",
+    ".markdown": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".jsonl": "text/plain; charset=utf-8",
+    ".yaml": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8",
+    ".toml": "text/plain; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".swift": "text/plain; charset=utf-8",
+    ".py": "text/plain; charset=utf-8",
+    ".go": "text/plain; charset=utf-8",
+    ".rs": "text/plain; charset=utf-8",
+    ".ts": "text/plain; charset=utf-8",
+    ".tsx": "text/plain; charset=utf-8",
+    ".js": "text/plain; charset=utf-8",
+    ".jsx": "text/plain; charset=utf-8",
+    ".html": "text/plain; charset=utf-8",
+    ".css": "text/plain; charset=utf-8",
+    ".sh": "text/plain; charset=utf-8",
+    ".zsh": "text/plain; charset=utf-8",
+    ".c": "text/plain; charset=utf-8",
+    ".cpp": "text/plain; charset=utf-8",
+    ".h": "text/plain; charset=utf-8",
+    ".hpp": "text/plain; charset=utf-8",
+    ".m": "text/plain; charset=utf-8",
+    ".mm": "text/plain; charset=utf-8",
+    ".sql": "text/plain; charset=utf-8",
+    ".xml": "text/plain; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".aac": "audio/aac",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+}
+
+
+def _is_sensitive_workspace_preview_path(resolved: Path) -> bool:
+    parts_lower = [part.lower() for part in resolved.parts]
+    if any(part in _WORKSPACE_PREVIEW_BLOCKED_COMPONENTS for part in parts_lower):
+        return True
+    name_lower = resolved.name.lower()
+    if name_lower == ".env" or name_lower.startswith(".env."):
+        return True
+    if resolved.suffix.lower() in _WORKSPACE_PREVIEW_BLOCKED_EXTENSIONS:
+        return True
+    if name_lower.startswith(("id_rsa", "id_ed25519", "id_ecdsa")):
+        return True
+    if any(
+        token in name_lower
+        for token in ("secret", "credential", "appstore-connect", "private_key")
+    ):
+        return True
+    if name_lower in {"tokens.json", "auth.json", ".credentials.json"}:
+        return True
+    return False
+
+
+def _workspace_preview_content_type(resolved: Path) -> str:
+    ext = resolved.suffix.lower()
+    if ext in _WORKSPACE_PREVIEW_CONTENT_TYPES:
+        return _WORKSPACE_PREVIEW_CONTENT_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(resolved.name)
+    if guessed:
+        if guessed.startswith("text/") and "charset=" not in guessed:
+            return f"{guessed}; charset=utf-8"
+        return guessed
+    return "application/octet-stream"
+
+
+def _resolve_safe_workspace_file_for_preview(
+    raw_target: str,
+    project_root: str | None,
+    *,
+    home: Path | None = None,
+) -> tuple[Path | None, int | None, str | None, int]:
+    effective_home = Path(home or HOME).expanduser()
+    cleaned = str(raw_target or "").strip()
+    if cleaned.startswith("<") and cleaned.endswith(">"):
+        cleaned = cleaned[1:-1].strip()
+    if (cleaned.startswith('"') and cleaned.endswith('"')) or (
+        cleaned.startswith("'") and cleaned.endswith("'")
+    ):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return None, None, "A file path is required.", 400
+
+    anchor_line: int | None = None
+    fragment = ""
+    lowered = cleaned.lower()
+    if lowered.startswith(("http://", "https://", "mailto:")):
+        return None, None, "Web links open in your browser rather than workspace preview.", 400
+    if lowered.startswith("file://"):
+        parsed = urlparse(cleaned)
+        fragment = parsed.fragment or ""
+        candidate = unquote(parsed.path or "")
+    else:
+        candidate, _, fragment = cleaned.partition("#")
+        if re.search(r"%[0-9A-Fa-f]{2}", candidate):
+            candidate = unquote(candidate)
+
+    frag_match = re.match(r"^[Ll]?(\d+)(?:-[Ll]?\d+)?$", fragment.strip())
+    if frag_match:
+        anchor_line = int(frag_match.group(1))
+
+    line_suffix_match = re.match(r"^(.+?):(\d+)(?::\d+)?$", candidate)
+    if line_suffix_match and not re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*$", line_suffix_match.group(1)):
+        candidate = line_suffix_match.group(1)
+        if anchor_line is None:
+            anchor_line = int(line_suffix_match.group(2))
+
+    candidate = candidate.strip()
+    if not candidate or "\x00" in candidate:
+        return None, None, "Invalid file path.", 400
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:", candidate):
+        return None, None, "Unsupported file URL scheme.", 400
+
+    allowed_roots: list[Path] = []
+    if project_root:
+        try:
+            proj_resolved = Path(project_root).expanduser().resolve(strict=True)
+            if proj_resolved.is_dir():
+                allowed_roots.append(proj_resolved)
+        except OSError:
+            pass
+    for extra in (
+        effective_home / "PairDrop",
+        Path("/tmp"),
+        Path("/private/tmp"),
+        effective_home / ".gemini" / "antigravity-cli" / "brain",
+        effective_home / ".claude",
+        effective_home / ".omp" / "agent" / "blobs",
+    ):
+        try:
+            if extra.exists():
+                allowed_roots.append(extra.resolve())
+        except OSError:
+            continue
+
+    candidate_paths: list[Path] = []
+    if candidate == "~":
+        candidate_paths.append(effective_home)
+    elif candidate.startswith("~/"):
+        candidate_paths.append(effective_home / candidate[2:])
+    elif os.path.isabs(candidate):
+        candidate_paths.append(Path(candidate))
+    else:
+        if project_root:
+            candidate_paths.append(Path(project_root).expanduser() / candidate)
+        if "/" not in candidate and "\\" not in candidate and candidate not in {".", ".."}:
+            pairdrop_staging = effective_home / "PairDrop" / "send-staging"
+            if pairdrop_staging.is_dir():
+                exact = pairdrop_staging / candidate
+                if exact.is_file():
+                    candidate_paths.append(exact)
+                else:
+                    suffix = f"_{candidate}"
+                    for entry in sorted(pairdrop_staging.iterdir(), reverse=True):
+                        if entry.name.endswith(suffix) and entry.is_file():
+                            candidate_paths.append(entry)
+                            break
+
+    if not candidate_paths:
+        return None, anchor_line, "No session workspace folder is available to resolve this relative path.", 404
+
+    resolved: Path | None = None
+    for raw_candidate in candidate_paths:
+        try:
+            cand_resolved = raw_candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if cand_resolved.is_file():
+            resolved = cand_resolved
+            break
+
+    if resolved is None:
+        return None, anchor_line, "File not found on your Mac.", 404
+
+    inside_allowed = False
+    for root in allowed_roots:
+        try:
+            resolved.relative_to(root)
+            inside_allowed = True
+            break
+        except ValueError:
+            continue
+
+    if not inside_allowed:
+        return None, anchor_line, "This file is outside the session workspace and PairDrop vault.", 403
+
+    if _is_sensitive_workspace_preview_path(resolved):
+        return None, anchor_line, "Pairling blocks previewing credential and secret files.", 403
+
+    try:
+        stat_result = resolved.stat()
+    except OSError:
+        return None, anchor_line, "Could not inspect file on your Mac.", 404
+
+    if not os.path.isfile(resolved):
+        return None, anchor_line, "Only regular files can be previewed.", 400
+    if stat_result.st_size > WORKSPACE_FILE_PREVIEW_MAX_BYTES:
+        return None, anchor_line, "File exceeds the 20 MB mobile preview limit.", 413
+
+    return resolved, anchor_line, None, 200
 
 
 def _session_event_v2_wire_row(session_key: str, row: dict, *, inline_raw: bool = True) -> dict:
@@ -5842,6 +6104,11 @@ PAIRING_STORE = (
     else None
 )
 REAUTH_STORE = ReauthStore(DEVICE_REGISTRY) if ReauthStore and DEVICE_REGISTRY else None
+DELEGATE_PAIR_STORE = (
+    DelegatePairingStore(DEVICE_REGISTRY)
+    if DelegatePairingStore and DEVICE_REGISTRY
+    else None
+)
 _PAIRDROP_STORE_SINGLETON = None
 _PAIRDROP_STORE_SINGLETON_LOCK = threading.Lock()
 
@@ -6690,6 +6957,9 @@ def _broker_runtime_relation(status_override: dict | None = None) -> str:
                 "code_version",
                 "script_sha256",
                 "payload_sha256",
+                "python_sha256",
+                "plist_sha256",
+                "exec_generation",
                 "live_session_count",
                 "restart_blocker_count",
             )
@@ -6722,20 +6992,45 @@ def _broker_runtime_relation(status_override: dict | None = None) -> str:
             )
         return relation
     runtime_root = os.path.realpath(install_root)
+    payload_sha256 = (
+        _ptybroker_payload_sha256(runtime_root)
+        if _ptybroker_payload_sha256 is not None
+        else None
+    )
+    desired_root = runtime_root
+    if payload_sha256 and _ptybroker_store_root_for is not None:
+        release_path = Path(runtime_root)
+        if (
+            release_path.parent.name in {"releases", "store"}
+            and release_path.parent.parent.name == "runtime"
+        ):
+            store_candidate = _ptybroker_store_root_for(
+                release_path.parent.parent.parent,
+                payload_sha256,
+            )
+            if (
+                store_candidate.is_dir()
+                and not store_candidate.is_symlink()
+                and _ptybroker_payload_sha256 is not None
+                and _ptybroker_payload_sha256(store_candidate) == payload_sha256
+            ):
+                desired_root = os.path.realpath(str(store_candidate))
     desired = {
-        "runtime_root": runtime_root,
+        "runtime_root": desired_root,
         "script_path": os.path.realpath(
-            os.path.join(runtime_root, "companiond", "pty_broker_service.py")
+            os.path.join(desired_root, "companiond", "pty_broker_service.py")
         ),
         "source_revision": source_revision,
         "protocol_version": CURRENT_PTY_BROKER_PROTOCOL_VERSION,
         "code_version": CURRENT_PTY_BROKER_CODE_VERSION,
-        "payload_sha256": (
-            _ptybroker_payload_sha256(runtime_root)
-            if _ptybroker_payload_sha256 is not None
-            else None
-        ),
+        "payload_sha256": payload_sha256,
     }
+    if _ptybroker_python_sha256 is not None:
+        vendored_py = Path(runtime_root) / "python" / "bin" / "python3"
+        if vendored_py.is_file():
+            desired_py_sha = _ptybroker_python_sha256(vendored_py)
+            if desired_py_sha:
+                desired["python_sha256"] = desired_py_sha
     try:
         relation, _reasons = _classify_ptybroker_identity(status, desired)
     except Exception:
@@ -7916,6 +8211,9 @@ POST_ONLY_ENDPOINTS = {
     "/pair/revoke",
     "/pair/rotate-token",
     "/pair/bind-node",
+    "/pair/delegate-challenge",
+    "/pair/delegate-start",
+    "/pair/delegate-cancel",
     "/aperture-cli/open",
     "/open",
     "/llm-route",
@@ -7972,6 +8270,7 @@ POST_ONLY_ENDPOINTS = {
     "/pairdrop/maintenance/cleanup-partials",
     "/pairdrop/uploads",
     "/pairdrop/folders",
+    "/fileprovider/write",
 }
 
 
@@ -7987,6 +8286,7 @@ def _is_post_only_endpoint(path: str) -> bool:
 GET_OR_POST_ENDPOINTS = {
     "/onestream-handoff",
     "/outbox/settings",
+    "/fileprovider/roots",
     "/sentinel/preferences",
     "/pickers/permissions",
     "/pickers/hooks",
@@ -8051,10 +8351,15 @@ HIGH_RISK_ENDPOINTS = {
     "/prompt-helper/rewrite",
     "/pair/revoke",
     "/pair/rotate-token",
+    "/pair/delegate-challenge",
+    "/pair/delegate-start",
+    "/pair/delegate-cancel",
     "/pairdrop/files",
     "/pairdrop/maintenance/cleanup-partials",
     "/pairdrop/uploads",
     "/pairdrop/folders",
+    "/fileprovider/roots",
+    "/fileprovider/write",
 }
 
 PROOF_REQUIRED_ENDPOINTS = HIGH_RISK_ENDPOINTS | {
@@ -8487,6 +8792,14 @@ def _required_scopes_for_request(path: str, method: str) -> set[str]:
         # devices own health:read, then must also prove the device secret and
         # arrive through connectd's interactive WhoIs boundary.
         return {"health:read"}
+    if path == "/pair/delegate-status" and method == "GET":
+        return {"pair:admin"}
+    if path in {
+        "/pair/delegate-challenge",
+        "/pair/delegate-start",
+        "/pair/delegate-cancel",
+    } and method == "POST":
+        return {"pair:admin"}
     if path == "/pairdrop/files" and method == "GET":
         return {"files:read"}
     if path == "/pairdrop/files" and method == "POST":
@@ -8548,6 +8861,12 @@ def _required_scopes_for_request(path: str, method: str) -> set[str]:
         return {"files:write"}
     if path == "/outbox/settings":
         return {"health:read"} if method == "GET" else {"files:write"}
+    if path == "/fileprovider/roots":
+        return {"files:read"} if method == "GET" else {"files:write"}
+    if path in {"/fileprovider/list", "/fileprovider/item", "/fileprovider/read"}:
+        return {"files:read"}
+    if path == "/fileprovider/write":
+        return {"files:write"}
     if path in {
         "/outbox/drafts/sync",
         "/outbox/transcripts/clean",
@@ -15672,7 +15991,21 @@ def _pairling_connect_health() -> dict:
             route.get("source") == "pairling_connectd" and route.get("status") == "ready"
             for route in routes
         )
-        result = {"ready": ready, "summary": summary, "routes": routes}
+        e2ee_pub = str(status.get("e2ee_public_key_b64") or "").strip()
+        e2ee_mac_id = str(status.get("e2ee_mac_id") or "").strip()
+        e2ee_relay_url = str(status.get("e2ee_relay_url") or "").strip()
+        e2ee_relay_state = str(status.get("e2ee_relay_state") or "").strip()
+        e2ee_relay = (
+            {
+                "mac_id": e2ee_mac_id,
+                "public_key_b64": e2ee_pub,
+                "relay_url": e2ee_relay_url,
+                "state": e2ee_relay_state or "unknown",
+            }
+            if e2ee_pub and e2ee_mac_id
+            else None
+        )
+        result = {"ready": ready, "summary": summary, "routes": routes, "e2ee_relay": e2ee_relay}
         if ready:
             with _health_probe_cache_lock:
                 _health_probe_cache["pairling_connect_health_last_ready"] = (
@@ -15927,6 +16260,8 @@ def _health_payload(authenticated: bool = False, auth_result=None) -> dict:
         payload["routes"] = routes
         payload["sessions"] = _sessions_health_snapshot()
         payload["streams"] = _stream_stats_snapshot()
+        if isinstance(connect.get("e2ee_relay"), dict):
+            payload["e2ee_relay"] = connect["e2ee_relay"]
     return payload
 
 
@@ -35193,6 +35528,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_pair_rotate_token(q)
             elif u.path == "/pair/bind-node":
                 self._handle_pair_bind_node(q)
+            elif u.path == "/pair/delegate-challenge":
+                self._handle_pair_delegate_challenge(q)
+            elif u.path == "/pair/delegate-start":
+                self._handle_pair_delegate_start(q)
+            elif u.path == "/pair/delegate-status":
+                self._handle_pair_delegate_status(q)
+            elif u.path == "/pair/delegate-cancel":
+                self._handle_pair_delegate_cancel(q)
             elif u.path == "/healthz":
                 self._handle_healthz(q)
             elif u.path == "/open":
@@ -35209,6 +35552,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_recent_projects(q)
             elif u.path == "/filesystem/directories":
                 self._handle_filesystem_directories(q)
+            elif u.path == "/fileprovider/roots":
+                if (getattr(self, "command", "") or "").upper() == "POST":
+                    self._handle_fileprovider_post_roots()
+                else:
+                    self._handle_fileprovider_get_roots()
+            elif u.path == "/fileprovider/list":
+                self._handle_fileprovider_get_list(q)
+            elif u.path == "/fileprovider/item":
+                self._handle_fileprovider_get_item(q)
+            elif u.path == "/fileprovider/read":
+                self._handle_fileprovider_get_read(q)
+            elif u.path == "/fileprovider/write":
+                self._handle_fileprovider_post_write(q)
             elif u.path == "/transcript":
                 self._handle_transcript(q)
             elif u.path == "/session-live-events":
@@ -37514,6 +37870,337 @@ class Handler(BaseHTTPRequestHandler):
             and DEVICE_REGISTRY.tailnet_node_id(self.pairling_auth.device_id)
         )
         self._send_json({"ok": True, "tailnet_node_id_bound": bound})
+
+    def _ready_pairling_connect_route(self) -> dict | None:
+        for route in self._pairling_connect_routes():
+            if (
+                str(route.get("source") or "") == "pairling_connectd"
+                and str(route.get("status") or "") == "ready"
+                and str(route.get("base_url") or "").strip()
+            ):
+                return route
+        return None
+
+    def _require_delegate_pair_context(self) -> str | None:
+        if PAIRING_STORE is None or DEVICE_REGISTRY is None or DELEGATE_PAIR_STORE is None:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "pairing_unavailable",
+                        "message": "Delegated pairing is unavailable on this Mac.",
+                    },
+                },
+                status=503,
+            )
+            return None
+        if self.pairling_auth is None or not getattr(self.pairling_auth, "device_id", None):
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "device_identity_required",
+                        "message": "An authenticated paired device is required.",
+                    },
+                },
+                status=401,
+            )
+            return None
+        headers = getattr(self, "headers", {})
+        if (
+            not _pairdrop_gateway_provenance_ok(headers, self.client_address)
+            or _funnel_origin_request(headers, self.client_address)
+            or _connectd_peer_provenance(headers) == "ssh_gateway"
+        ):
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "tailnet_gateway_required",
+                        "message": "Pairing another device requires a direct Pairling Connect route.",
+                    },
+                },
+                status=403,
+            )
+            return None
+        device_id = str(self.pairling_auth.device_id).strip()
+        eligible, reason = DEVICE_REGISTRY.delegation_eligibility(device_id)
+        if not eligible:
+            if reason == "se_key_required":
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "se_key_required",
+                            "message": "This device needs a Secure Enclave key before it can pair another device. Re-pair it at the Mac first.",
+                        },
+                    },
+                    status=409,
+                )
+            else:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": reason,
+                            "message": "This device is not eligible to pair another device.",
+                        },
+                    },
+                    status=403,
+                )
+            return None
+        return device_id
+
+    def _handle_pair_delegate_challenge(self, q):
+        device_id = self._require_delegate_pair_context()
+        if device_id is None:
+            return
+        allowed, retry_after = _request_rate_check(
+            f"pair_delegate_challenge:{device_id}",
+            max_per_min=5,
+        )
+        if not allowed:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "rate_limited",
+                        "message": "Too many pairing code requests. Try again shortly.",
+                    },
+                },
+                status=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+            return
+        permission_error = _pairing_terminal_permissions_error()
+        if permission_error is not None:
+            self._send_json(permission_error, status=409)
+            return
+        if self._ready_pairling_connect_route() is None:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "pairling_connect_required",
+                        "message": "Pairling Connect must be ready on this Mac before generating a pairing code.",
+                    },
+                },
+                status=409,
+            )
+            return
+        challenge = DELEGATE_PAIR_STORE.issue_challenge(device_id)
+        self._send_json(
+            {
+                "ok": True,
+                "challenge": challenge,
+                "ttl_seconds": DELEGATE_PAIR_STORE.ttl_seconds,
+                "install_id": str(PAIRING_STORE.install_id),
+                "mac_name": PAIRING_STORE._computer_name(),
+            }
+        )
+
+    def _handle_pair_delegate_start(self, q):
+        device_id = self._require_delegate_pair_context()
+        if device_id is None:
+            return
+        allowed, retry_after = _request_rate_check(
+            f"pair_delegate_start:{device_id}",
+            max_per_min=5,
+        )
+        if not allowed:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "rate_limited",
+                        "message": "Too many pairing code requests. Try again shortly.",
+                    },
+                },
+                status=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+            return
+        try:
+            payload = self._read_json_object()
+        except ValueError as exc:
+            self._send_json(
+                {"ok": False, "error": {"code": "bad_request", "message": str(exc)}},
+                status=400,
+            )
+            return
+        challenge = str(payload.get("challenge") or "")
+        signature_b64 = str(payload.get("signature") or "")
+        try:
+            signature = base64.b64decode(signature_b64, validate=True) if signature_b64 else b""
+        except Exception:
+            signature = b""
+        local_install_id = str(getattr(PAIRING_STORE, "install_id", "") or "").strip()
+        if not DELEGATE_PAIR_STORE.verify_and_consume(
+            device_id,
+            challenge,
+            signature,
+            install_id=local_install_id,
+        ):
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "delegate_auth_failed",
+                        "message": "Biometric verification failed or expired. Try again.",
+                    },
+                },
+                status=401,
+            )
+            return
+        permission_error = _pairing_terminal_permissions_error()
+        if permission_error is not None:
+            self._send_json(permission_error, status=409)
+            return
+        ready_route = self._ready_pairling_connect_route()
+        if ready_route is None or build_pair_url is None:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "pairling_connect_required",
+                        "message": "Pairling Connect must be ready on this Mac before generating a pairing code.",
+                    },
+                },
+                status=409,
+            )
+            return
+        raw_ttl = payload.get("ttl_seconds")
+        try:
+            ttl_seconds = (
+                DEFAULT_DELEGATE_PAIR_TTL_SECONDS
+                if raw_ttl is None
+                else int(raw_ttl)
+            )
+        except (TypeError, ValueError):
+            self._send_json(
+                {"ok": False, "error": {"code": "bad_request", "message": "ttl_seconds must be an integer"}},
+                status=400,
+            )
+            return
+        try:
+            PAIRING_STORE.cancel_delegated_pairs_for_device(device_id)
+            started = PAIRING_STORE.start_pair(
+                ttl_seconds=ttl_seconds,
+                vouched_by_device_id=device_id,
+            )
+        except PairingError as exc:
+            self._send_json(
+                {"ok": False, "error": {"code": exc.code, "message": exc.message}},
+                status=exc.status,
+            )
+            return
+        mac_name = str(started.txt.get("mac_name") or PAIRING_STORE._computer_name())
+        pair_url = build_pair_url(
+            base_url=str(ready_route["base_url"]),
+            started=started,
+            route_kind=str(ready_route.get("kind") or "tailnet"),
+            mac_name=mac_name,
+        )
+        effective_ttl = max(1, int(round(started.expires_at - _time.time())))
+        DEVICE_REGISTRY.record_audit(
+            "device.delegate_pair_started",
+            device_id=device_id,
+            outcome="ok",
+            path="/pair/delegate-start",
+            detail={
+                "pair_id": started.pair_id,
+                "expires_at": started.expires_at,
+                "ttl_seconds": effective_ttl,
+            },
+        )
+        self._send_json(
+            {
+                "ok": True,
+                "pair_id": started.pair_id,
+                "pair_url": pair_url,
+                "expires_at": started.expires_at,
+                "ttl_seconds": effective_ttl,
+                "install_id": started.install_id,
+                "mac_name": mac_name,
+                "role": started.role,
+            }
+        )
+
+    def _handle_pair_delegate_status(self, q):
+        if self.command != "GET":
+            self._send_json(
+                {"ok": False, "error": {"code": "method_not_allowed", "message": "GET required"}},
+                status=405,
+            )
+            return
+        device_id = self._require_delegate_pair_context()
+        if device_id is None:
+            return
+        pair_id = str((q.get("pair_id") or [""])[0] or "").strip()
+        if not pair_id:
+            self._send_json(
+                {"ok": False, "error": {"code": "pair_id_required", "message": "pair_id is required"}},
+                status=400,
+            )
+            return
+        try:
+            status_payload = PAIRING_STORE.delegated_pair_status(
+                pair_id,
+                vouched_by_device_id=device_id,
+            )
+        except PairingError as exc:
+            self._send_json(
+                {"ok": False, "error": {"code": exc.code, "message": exc.message}},
+                status=exc.status,
+            )
+            return
+        if status_payload is None:
+            self._send_json(
+                {"ok": False, "error": {"code": "pair_not_found", "message": "pairing invitation not found"}},
+                status=404,
+            )
+            return
+        self._send_json({"ok": True, **status_payload})
+
+    def _handle_pair_delegate_cancel(self, q):
+        device_id = self._require_delegate_pair_context()
+        if device_id is None:
+            return
+        try:
+            payload = self._read_json_object()
+        except ValueError as exc:
+            self._send_json(
+                {"ok": False, "error": {"code": "bad_request", "message": str(exc)}},
+                status=400,
+            )
+            return
+        pair_id = str(payload.get("pair_id") or "").strip()
+        if not pair_id:
+            self._send_json(
+                {"ok": False, "error": {"code": "pair_id_required", "message": "pair_id is required"}},
+                status=400,
+            )
+            return
+        try:
+            cancelled = PAIRING_STORE.cancel_delegated_pair(
+                pair_id,
+                vouched_by_device_id=device_id,
+            )
+        except PairingError as exc:
+            self._send_json(
+                {"ok": False, "error": {"code": exc.code, "message": exc.message}},
+                status=exc.status,
+            )
+            return
+        if cancelled:
+            DEVICE_REGISTRY.record_audit(
+                "device.delegate_pair_cancelled",
+                device_id=device_id,
+                outcome="ok",
+                path="/pair/delegate-cancel",
+                detail={"pair_id": pair_id},
+            )
+        self._send_json({"ok": True, "pair_id": pair_id, "cancelled": cancelled})
 
     def _handle_mirror_status(self, q):
         project = q.get("project", [None])[0]
@@ -40903,11 +41590,85 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def _handle_session_workspace_file_preview(self, q, raw_session: str) -> None:
+        workspace_file_raw = str(q.get("workspace_file", [""])[0] or "").strip()
+        parsed_provider, parsed_native = _parse_agent_session_ref(raw_session)
+        provider = parsed_provider if ":" in raw_session else "claude"
+        native_id = parsed_native if ":" in raw_session else raw_session
+
+        project_root: str | None = None
+        if native_id:
+            project_root = self._resolve_session_project_for_ref(provider, native_id)
+            if not project_root:
+                managed_store = _ensure_managed_provider_session_store()
+                managed_key = _qualified_session_id(provider, native_id)
+                managed_row = (
+                    managed_store.get(managed_key)
+                    if managed_store is not None and managed_key
+                    else None
+                )
+                if isinstance(managed_row, dict):
+                    cwd = str(
+                        managed_row.get("cwd") or managed_row.get("project") or ""
+                    ).strip()
+                    if cwd and os.path.isdir(cwd):
+                        project_root = cwd
+
+        resolved, anchor_line, err_msg, status = _resolve_safe_workspace_file_for_preview(
+            workspace_file_raw,
+            project_root,
+            home=HOME,
+        )
+        if resolved is None:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "workspace_file_unavailable",
+                        "message": err_msg or "File unavailable.",
+                    },
+                },
+                status=status,
+            )
+            return
+
+        try:
+            content = resolved.read_bytes()
+        except OSError:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "workspace_file_read_failed",
+                        "message": "Could not read file on your Mac.",
+                    },
+                },
+                status=500,
+            )
+            return
+
+        content_type = _workspace_preview_content_type(resolved)
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header(
+            "X-Pairling-Filename",
+            quote(resolved.name, safe=""),
+        )
+        if anchor_line is not None:
+            self.send_header("X-Pairling-Anchor-Line", str(anchor_line))
+        self.end_headers()
+        self.wfile.write(content)
+
     def _handle_session_events_v2_content(self, q):
         """The full untruncated payload for one event, as JSON. The stream
         caps content and text fields inline; this serves the whole value so
         the phone never re-parses provider formats to recover it."""
         raw_session = q.get("session", [""])[0]
+        if str(q.get("workspace_file", [""])[0] or "").strip():
+            self._handle_session_workspace_file_preview(q, raw_session)
+            return
         managed_provider, managed_native_id = _parse_agent_session_ref(
             raw_session
         )
@@ -46940,9 +47701,9 @@ class Handler(BaseHTTPRequestHandler):
         items: list[dict] = []
         for event in SAFETY_MONITOR.events(limit=limit):
             severity = event.get("severity") or "info"
-            if severity == "watch":
+            if severity in {"watch", "attention"}:
                 severity = "warning"
-            items.append({
+            item = {
                 "id": f"safety-{event.get('id')}",
                 "type": "safety",
                 "severity": "critical" if severity == "critical" else ("warning" if severity == "warning" else "info"),
@@ -46955,7 +47716,10 @@ class Handler(BaseHTTPRequestHandler):
                 "tool": event.get("tool"),
                 "context_pct": None,
                 "entry_id": event.get("entry_id"),
-            })
+            }
+            if event.get("deep_link"):
+                item["deep_link"] = event["deep_link"]
+            items.append(item)
         return items
 
     def _send_race_mutation_result(self, context: dict, result: dict) -> None:
@@ -47194,12 +47958,12 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         action = str(payload.get("action") or "").strip().lower()
-        if action not in {"attach", "detach", "steer", "terminate_parent"}:
+        if action not in {"attach", "detach", "steer", "terminate_parent", "compile_context", "review_peer"}:
             self._send_json({
                 "ok": False,
                 "error": {
                     "code": "invalid_action",
-                    "message": "action must be attach, detach, steer, or terminate_parent",
+                    "message": "action must be attach, detach, steer, terminate_parent, compile_context, or review_peer",
                 },
             }, status=400)
             return
@@ -47251,13 +48015,13 @@ class Handler(BaseHTTPRequestHandler):
                     if parent_proj is None:
                         raise _SessionDriverError(
                             "parent_session_not_found",
-                            f"Antigravity session {raw_parent} could not be found.",
+                            f"Parent session {raw_parent} could not be found.",
                             status=404,
                         )
                     if not bool((parent_proj.get("controllability") or {}).get("can_send_text")):
                         raise _SessionDriverError(
                             "parent_not_controllable",
-                            str(parent_proj.get("control_reason") or "Antigravity session cannot accept instructions right now."),
+                            str(parent_proj.get("control_reason") or "Parent session cannot accept instructions right now."),
                             status=409,
                         )
                 else:
@@ -47325,6 +48089,7 @@ class Handler(BaseHTTPRequestHandler):
                     "action": "attach",
                     "parent_session_id": canonical_parent,
                     "child_session_id": canonical_child,
+                    "previous_parent_session_id": link.get("previous_parent_session_id"),
                     "spawned_parent": spawned_parent,
                     "kickoff_sent": kickoff_sent,
                     "link": link,
@@ -47357,7 +48122,7 @@ class Handler(BaseHTTPRequestHandler):
                 if link is None:
                     raise _SessionDriverError(
                         "driver_link_not_found",
-                        "This session is no longer attached to an Antigravity parent.",
+                        "This session is no longer attached to a parent controller.",
                         status=409,
                     )
                 parent_id = str(link["parent_session_id"])
@@ -47390,6 +48155,129 @@ class Handler(BaseHTTPRequestHandler):
                     "parent_session_id": resolved_parent,
                     "child_session_id": canonical_child,
                     "link": updated_link,
+                }
+
+            elif action == "compile_context":
+                raw_source = str(
+                    payload.get("parent_session_id")
+                    or payload.get("source_session_id")
+                    or payload.get("child_session_id")
+                    or ""
+                ).strip()
+                if not raw_source:
+                    raise _SessionDriverError(
+                        "source_required",
+                        "Source session ID is required.",
+                        status=400,
+                    )
+                canonical_source, _src_row, src_proj = self._driver_resolve_session_row_and_projection(raw_source)
+                if src_proj is None:
+                    raise _SessionDriverError(
+                        "source_session_not_found",
+                        f"Session {raw_source} could not be found.",
+                        status=404,
+                    )
+                src_provider, src_native = _parse_agent_session_ref(canonical_source)
+                src_project = str(
+                    (src_proj or {}).get("project")
+                    or self._resolve_session_project_for_ref(src_provider, src_native)
+                    or ""
+                ).strip()
+                summary = self._extract_session_context_summary(
+                    src_provider,
+                    src_native,
+                    src_project,
+                    max_turns=8,
+                    max_chars=2200,
+                )
+                header = f"[Context from {src_provider} session {canonical_source}" + (
+                    f" in {src_project}]" if src_project else "]"
+                )
+                compiled_prompt = f"{header}\n{summary}\n\n" if summary else f"{header}\n\n"
+                response = {
+                    "ok": True,
+                    "action": "compile_context",
+                    "parent_session_id": canonical_source,
+                    "compiled_prompt": compiled_prompt,
+                }
+
+            elif action == "review_peer":
+                raw_reviewer = str(payload.get("parent_session_id") or "").strip()
+                raw_target = str(payload.get("child_session_id") or "").strip()
+                if not raw_reviewer or not raw_target:
+                    raise _SessionDriverError(
+                        "sessions_required",
+                        "Both reviewer and target session IDs are required.",
+                        status=400,
+                    )
+                canonical_reviewer, _rev_row, reviewer_proj = self._driver_resolve_session_row_and_projection(raw_reviewer)
+                if reviewer_proj is None:
+                    raise _SessionDriverError(
+                        "parent_session_not_found",
+                        f"Reviewer session {raw_reviewer} could not be found.",
+                        status=404,
+                    )
+                if not bool((reviewer_proj.get("controllability") or {}).get("can_send_text")):
+                    raise _SessionDriverError(
+                        "parent_not_controllable",
+                        str(reviewer_proj.get("control_reason") or "Reviewer session cannot accept instructions right now."),
+                        status=409,
+                    )
+                canonical_target, _tgt_row, target_proj = self._driver_resolve_session_row_and_projection(raw_target)
+                if target_proj is None:
+                    raise _SessionDriverError(
+                        "child_session_not_found",
+                        f"Target session {raw_target} could not be found.",
+                        status=404,
+                    )
+                if canonical_reviewer == canonical_target:
+                    raise _SessionDriverError(
+                        "self_review_forbidden",
+                        "Choose two distinct sessions for peer review.",
+                        status=400,
+                    )
+                tgt_provider, tgt_native = _parse_agent_session_ref(canonical_target)
+                tgt_project = str(
+                    (target_proj or {}).get("project")
+                    or self._resolve_session_project_for_ref(tgt_provider, tgt_native)
+                    or ""
+                ).strip()
+                focus = str(payload.get("goal") or payload.get("text") or "").strip()
+                summary = self._extract_session_context_summary(
+                    tgt_provider,
+                    tgt_native,
+                    tgt_project,
+                    max_turns=6,
+                    max_chars=1800,
+                )
+                brief_parts = [
+                    f"Independent read-only code review of {tgt_provider} session ({canonical_target})"
+                    + (f" in {tgt_project}." if tgt_project else "."),
+                    "IMPORTANT: Perform a read-only review. Do NOT modify files or run destructive commands. Inspect git diff and changed files in that workspace, and report concrete bugs, regressions, security issues, missing edge cases, and test gaps with file and line references.",
+                ]
+                if summary:
+                    brief_parts.append(summary)
+                if focus:
+                    brief_parts.append(f"Review focus requested by the user:\n{focus}")
+                review_prompt = "\n\n".join(brief_parts)[:3900]
+                send_status, send_resp = self._driver_send_text_internal(
+                    canonical_reviewer,
+                    review_prompt,
+                    device_id=device_id,
+                )
+                if not send_resp.get("ok") and send_status >= 400:
+                    send_err = send_resp.get("error") if isinstance(send_resp.get("error"), dict) else {}
+                    raise _SessionDriverError(
+                        str(send_err.get("code") or send_resp.get("error_code") or "peer_review_send_failed"),
+                        str(send_err.get("message") or send_resp.get("reason") or "Could not send review brief to session."),
+                        status=send_status,
+                    )
+                _bump_catalog_epoch()
+                response = {
+                    "ok": True,
+                    "action": "review_peer",
+                    "parent_session_id": canonical_reviewer,
+                    "child_session_id": canonical_target,
                 }
 
             else:  # terminate_parent
@@ -48540,6 +49428,35 @@ class Handler(BaseHTTPRequestHandler):
                     except (OSError, ValueError, json.JSONDecodeError):
                         pass
                     break
+        elif provider == "antigravity":
+            path = (
+                _antigravity_transcript_path(native_id, home=HOME)
+                if _antigravity_transcript_path is not None
+                else None
+            )
+            if path and path.is_file():
+                try:
+                    for raw in _tail_lines(path, max_lines=400, max_bytes=512 * 1024):
+                        if not raw.strip():
+                            continue
+                        obj = json.loads(raw)
+                        if not isinstance(obj, dict):
+                            continue
+                        step_type = str(obj.get("type") or "").strip().upper()
+                        source_kind = str(obj.get("source") or "").strip().upper()
+                        if step_type == "USER_INPUT" and (not source_kind or source_kind == "USER_EXPLICIT"):
+                            if _extract_antigravity_user_text is not None:
+                                txt = str(_extract_antigravity_user_text(obj.get("content")) or "").strip()
+                            else:
+                                txt = str(obj.get("content") or "").strip()
+                            if txt:
+                                turns.append(("user", txt[:500]))
+                        elif step_type == "PLANNER_RESPONSE":
+                            txt = str(obj.get("content") or "").strip()
+                            if txt:
+                                turns.append(("assistant", txt[:500]))
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
         recent = turns[-max_turns:]
         sections: list[str] = []
         if recent:
@@ -48594,6 +49511,11 @@ class Handler(BaseHTTPRequestHandler):
             for saved in _omp_saved_sessions(limit=200):
                 if saved.session_id == native_id and saved.project and os.path.isdir(saved.project):
                     return saved.project
+        if provider == "antigravity" and _antigravity_conversation_facts is not None:
+            facts = _antigravity_conversation_facts(native_id, home=HOME) or {}
+            proj = str(facts.get("project") or "").strip()
+            if proj and os.path.isdir(proj):
+                return proj
         return None
 
     def _handle_sessions_resume(self, q):
@@ -48668,8 +49590,8 @@ class Handler(BaseHTTPRequestHandler):
         if not source_ref:
             self._send_json({"ok": False, "error": {"code": "source_required", "message": "source_session_id required"}}, status=400)
             return
-        if target_provider not in {"claude", "codex", "omp"}:
-            self._send_json({"ok": False, "error": {"code": "unsupported_provider", "message": f"handoff target must be claude, codex, or omp (got {target_provider or 'empty'})"}}, status=400)
+        if target_provider not in {"claude", "codex", "omp", "antigravity"}:
+            self._send_json({"ok": False, "error": {"code": "unsupported_provider", "message": f"handoff target must be claude, codex, omp, or antigravity (got {target_provider or 'empty'})"}}, status=400)
             return
         src_provider, src_native = _parse_agent_session_ref(source_ref)
         project_input = str(payload.get("project") or "").strip() or (self._resolve_session_project_for_ref(src_provider, src_native) or "")
@@ -48727,8 +49649,8 @@ class Handler(BaseHTTPRequestHandler):
         if not source_ref:
             self._send_json({"ok": False, "error": {"code": "source_required", "message": "source_session_id required"}}, status=400)
             return
-        if reviewer_provider not in {"claude", "codex", "omp"}:
-            self._send_json({"ok": False, "error": {"code": "unsupported_provider", "message": f"reviewer must be claude, codex, or omp (got {reviewer_provider or 'empty'})"}}, status=400)
+        if reviewer_provider not in {"claude", "codex", "omp", "antigravity"}:
+            self._send_json({"ok": False, "error": {"code": "unsupported_provider", "message": f"reviewer must be claude, codex, omp, or antigravity (got {reviewer_provider or 'empty'})"}}, status=400)
             return
         src_provider, src_native = _parse_agent_session_ref(source_ref)
         project_input = str(payload.get("project") or "").strip() or (self._resolve_session_project_for_ref(src_provider, src_native) or "")
@@ -60758,7 +61680,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as e:
                 self.send_error(500, f"read failed: {e}")
                 return
-            filename = f"{session_id}.jsonl"
+            filename = f"{session_id.replace(':', '-')}.jsonl"
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -60769,6 +61691,36 @@ class Handler(BaseHTTPRequestHandler):
 
         def clean_text(text: str) -> str:
             return _clean_transcript_export_text(text)
+
+        def clean_agy_generic_output(raw_text: object) -> str:
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                return ""
+            kept = [
+                ln for ln in raw_text.splitlines()
+                if not ln.startswith("Created At: ") and not ln.startswith("Completed At: ")
+            ]
+            return "\n".join(kept).strip()
+
+        def format_tool_one_liner(name: str, inp: dict) -> str:
+            desc = (
+                inp.get("description")
+                or inp.get("toolSummary")
+                or inp.get("command")
+                or inp.get("CommandLine")
+                or inp.get("path")
+                or inp.get("file_path")
+                or inp.get("Path")
+                or inp.get("TargetFile")
+                or inp.get("query")
+                or inp.get("pattern")
+                or inp.get("Prompt")
+                or ""
+            )
+            if isinstance(desc, str):
+                desc = desc.replace("\n", " ").strip()[:120]
+            else:
+                desc = ""
+            return f"*{name}: {desc}*" if desc else f"*{name}*"
 
         # Walk JSONL once. For each turn collect text/tool/image fragments
         # transformed per verbosity. Track session metadata for front matter.
@@ -60785,21 +61737,106 @@ class Handler(BaseHTTPRequestHandler):
                         obj = json.loads(raw)
                     except (ValueError, json.JSONDecodeError):
                         continue
+                    if not isinstance(obj, dict):
+                        continue
+
+                    if provider == "antigravity":
+                        ts = obj.get("created_at") or obj.get("timestamp")
+                        if isinstance(ts, str) and ts:
+                            if first_ts is None:
+                                first_ts = ts
+                            last_ts = ts
+                        step_type = str(obj.get("type") or "").strip().upper()
+                        source_kind = str(obj.get("source") or "").strip().upper()
+                        if step_type == "USER_INPUT" and (not source_kind or source_kind == "USER_EXPLICIT"):
+                            if _extract_antigravity_user_text is not None:
+                                user_txt = _extract_antigravity_user_text(obj.get("content")) or ""
+                            else:
+                                raw_content = str(obj.get("content") or "")
+                                m_req = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw_content, re.DOTALL)
+                                user_txt = m_req.group(1) if m_req else raw_content
+                            cleaned = clean_text(user_txt)
+                            if cleaned:
+                                sections.append(("user", [cleaned]))
+                        elif step_type == "PLANNER_RESPONSE":
+                            if seen_model is None:
+                                m = obj.get("model")
+                                if isinstance(m, str) and m.strip():
+                                    seen_model = m.strip()
+                            parts: list[str] = []
+                            if verbosity == "full":
+                                thinking = obj.get("thinking")
+                                if isinstance(thinking, str) and thinking.strip():
+                                    t = thinking.strip()
+                                    parts.append(f"_(thinking)_\n\n> {t.replace(chr(10), chr(10) + '> ')}")
+                            content_txt = obj.get("content")
+                            if isinstance(content_txt, str) and content_txt.strip():
+                                cleaned = clean_text(content_txt)
+                                if cleaned:
+                                    parts.append(cleaned)
+                            if verbosity != "prose":
+                                raw_calls = obj.get("tool_calls")
+                                if isinstance(raw_calls, str):
+                                    try:
+                                        raw_calls = json.loads(raw_calls)
+                                    except (TypeError, ValueError):
+                                        raw_calls = []
+                                if isinstance(raw_calls, list):
+                                    for call in raw_calls:
+                                        if not isinstance(call, dict):
+                                            continue
+                                        name = str(call.get("name") or "tool").strip() or "tool"
+                                        raw_args = call.get("args")
+                                        if _normalize_antigravity_tool_input is not None:
+                                            inp = _normalize_antigravity_tool_input(name, raw_args)
+                                        elif isinstance(raw_args, dict):
+                                            inp = raw_args
+                                        elif isinstance(raw_args, str):
+                                            try:
+                                                parsed_args = json.loads(raw_args)
+                                                inp = parsed_args if isinstance(parsed_args, dict) else {}
+                                            except (TypeError, ValueError):
+                                                inp = {}
+                                        else:
+                                            inp = {}
+                                        if verbosity == "full":
+                                            try:
+                                                args_str = json.dumps(inp, indent=2)[:2000]
+                                            except (TypeError, ValueError):
+                                                args_str = "{}"
+                                            parts.append(f"**→ {name}**\n\n```json\n{args_str}\n```")
+                                        else:
+                                            parts.append(format_tool_one_liner(name, inp))
+                            if parts:
+                                sections.append(("assistant", parts))
+                        elif step_type == "GENERIC" and verbosity == "full":
+                            out_txt = clean_agy_generic_output(obj.get("content"))
+                            if not out_txt and isinstance(obj.get("error"), str):
+                                out_txt = obj["error"].strip()
+                            out_txt = clean_text(out_txt[:4000])
+                            if out_txt:
+                                sections.append(("assistant", [f"**← result**\n\n```\n{out_txt}\n```"]))
+                        continue
+
                     line_kind = obj.get("type")
                     ts = obj.get("timestamp")
                     if isinstance(ts, str):
                         if first_ts is None:
                             first_ts = ts
                         last_ts = ts
+                    msg = obj.get("message") or {}
+                    if line_kind == "message" and isinstance(msg, dict):
+                        role_candidate = msg.get("role")
+                        if role_candidate in ("user", "assistant"):
+                            line_kind = role_candidate
                     if line_kind not in ("user", "assistant"):
                         continue
-                    msg = obj.get("message") or {}
                     if seen_model is None and line_kind == "assistant":
-                        m = msg.get("model")
+                        m = msg.get("model") or obj.get("model")
                         if isinstance(m, str) and m:
                             seen_model = m
                     content = msg.get("content")
-                    parts: list[str] = []
+                    parts = []
                     if isinstance(content, str):
                         cleaned = clean_text(content)
                         if cleaned:
@@ -60813,17 +61850,17 @@ class Handler(BaseHTTPRequestHandler):
                                 cleaned = clean_text(blk.get("text") or "")
                                 if cleaned:
                                     parts.append(cleaned)
-                            elif btype == "thinking":
+                            elif btype in ("thinking", "reasoning"):
                                 if verbosity == "full":
                                     t = (blk.get("thinking") or blk.get("text") or "").strip()
                                     if t:
                                         parts.append(f"_(thinking)_\n\n> {t.replace(chr(10), chr(10) + '> ')}")
                                 # prose / clean: drop thinking blocks
-                            elif btype == "tool_use":
+                            elif btype in ("tool_use", "toolCall"):
                                 if verbosity == "prose":
                                     continue
                                 name = blk.get("name") or "tool"
-                                raw_inp = blk.get("input")
+                                raw_inp = blk.get("input") if "input" in blk else blk.get("arguments")
                                 inp: dict = raw_inp if isinstance(raw_inp, dict) else {}
                                 if verbosity == "full":
                                     try:
@@ -60832,25 +61869,7 @@ class Handler(BaseHTTPRequestHandler):
                                         args = "{}"
                                     parts.append(f"**→ {name}**\n\n```json\n{args}\n```")
                                 else:
-                                    # clean: condense to a one-liner using
-                                    # the most informative field available.
-                                    desc = (
-                                        inp.get("description")
-                                        or inp.get("command")
-                                        or inp.get("path")
-                                        or inp.get("file_path")
-                                        or inp.get("query")
-                                        or inp.get("pattern")
-                                        or ""
-                                    )
-                                    if isinstance(desc, str):
-                                        desc = desc.replace("\n", " ").strip()[:120]
-                                    else:
-                                        desc = ""
-                                    if desc:
-                                        parts.append(f"*{name}: {desc}*")
-                                    else:
-                                        parts.append(f"*{name}*")
+                                    parts.append(format_tool_one_liner(name, inp))
                             elif btype == "tool_result":
                                 if verbosity == "full":
                                     c = blk.get("content")
@@ -60885,6 +61904,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 merged.append((role, list(parts)))
 
+        assistant_label = {
+            "claude": "Claude",
+            "codex": "Codex",
+            "omp": "OMP",
+            "antigravity": "Antigravity",
+        }.get(provider, provider.replace("_", " ").title() if provider else "Assistant")
+        safe_stem = session_id.replace(":", "-")
+
         if fmt == "md":
             lines: list[str] = []
             # YAML front matter — useful for tools that key on metadata.
@@ -60901,13 +61928,13 @@ class Handler(BaseHTTPRequestHandler):
             lines.append(f"# Session {session_id}")
             lines.append("")
             for role, parts in merged:
-                heading = "### You" if role == "user" else "### Claude"
+                heading = "### You" if role == "user" else f"### {assistant_label}"
                 lines.append(heading)
                 lines.append("")
                 lines.append("\n\n".join(parts))
                 lines.append("")
             data = ("\n".join(lines).rstrip() + "\n").encode("utf-8")
-            filename = f"{session_id}.md"
+            filename = f"{safe_stem}.md"
             self.send_response(200)
             self.send_header("Content-Type", "text/markdown; charset=utf-8")
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -60939,8 +61966,8 @@ class Handler(BaseHTTPRequestHandler):
         body_parts = [f"<h1>Session {esc(session_id)}</h1>"]
         for role, parts_list in sections:
             klass = "user" if role == "user" else "assistant"
-            heading_text = "You" if role == "user" else "Claude"
-            body_parts.append(f'<h2 class="{klass}">{heading_text}</h2>')
+            heading_text = "You" if role == "user" else assistant_label
+            body_parts.append(f'<h2 class="{klass}">{esc(heading_text)}</h2>')
             # parts_list is now a list[str] per turn (post-cleanup). Join
             # them and run the same naive markdown→HTML pass we did before.
             text = esc("\n\n".join(parts_list))
@@ -60959,7 +61986,7 @@ class Handler(BaseHTTPRequestHandler):
             + "</body></html>"
         )
         data = html_doc.encode("utf-8")
-        filename = f"{session_id}.html"
+        filename = f"{safe_stem}.html"
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -61347,6 +62374,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_outbox_think_distill(self):
         return _outbox_http.handle_outbox_think_distill(self, sys.modules[__name__])
+
+    # ----- /fileprovider/*: allowlisted Mac project & PairDrop Files.app bridge -----
+    def _handle_fileprovider_get_roots(self):
+        return _fileprovider_http.handle_get_roots(self)
+
+    def _handle_fileprovider_get_list(self, q):
+        return _fileprovider_http.handle_get_list(self, q)
+
+    def _handle_fileprovider_get_item(self, q):
+        return _fileprovider_http.handle_get_item(self, q)
+
+    def _handle_fileprovider_get_read(self, q):
+        return _fileprovider_http.handle_get_read(self, q)
+
+    def _handle_fileprovider_post_roots(self):
+        return _fileprovider_http.handle_post_roots(self)
+
+    def _handle_fileprovider_post_write(self, q):
+        return _fileprovider_http.handle_post_write(self, q)
 
     # ----- /pairdrop/*: private Mac-backed Pairling Connect file vault -----
     def _pairdrop_store(self):

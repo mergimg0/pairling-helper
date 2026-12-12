@@ -182,6 +182,20 @@ protocol TerminalControlling {
 
 final class AppleTerminalAdapter: TerminalControlling {
     static let defaultSendTextSubmitDelaySeconds: TimeInterval = 0.45
+    static let multilineExtraSubmitDelaySeconds: TimeInterval = 0.25
+
+    static func effectiveSubmitDelaySeconds(
+        baseDelay: TimeInterval,
+        text: String,
+        bracketedPaste: Bool
+    ) -> TimeInterval {
+        guard baseDelay > 0 else { return 0 }
+        guard bracketedPaste,
+              text.contains("\n") || text.contains("\r") || text.utf8.count > 240 else {
+            return baseDelay
+        }
+        return baseDelay + multilineExtraSubmitDelaySeconds
+    }
 
     private struct TabLocation: Equatable {
         let windowID: String
@@ -336,8 +350,13 @@ final class AppleTerminalAdapter: TerminalControlling {
 
             // Sleep outside `SystemTerminalScriptExecutor.lock` so other tabs and helper queries
             // are not blocked while Terminal processes the bracketed paste payload.
-            if sendTextSubmitDelaySeconds > 0 {
-                sleepHandler(sendTextSubmitDelaySeconds)
+            let submitDelay = Self.effectiveSubmitDelaySeconds(
+                baseDelay: sendTextSubmitDelaySeconds,
+                text: text,
+                bracketedPaste: bracketedPaste
+            )
+            if submitDelay > 0 {
+                sleepHandler(submitDelay)
             }
             let submitResult = try run(
                 TerminalScriptTemplate.submitTerminalText,

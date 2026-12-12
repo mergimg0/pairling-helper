@@ -43,6 +43,7 @@ CANONICAL_DAEMON_SOURCE_PATHS = (
     "mac/companiond/managed_provider_sessions.py",
     "mac/companiond/pairlingd.py",
     "mac/companiond/provider_runtime_assets.py",
+    "mac/companiond/ptybroker_manifest.py",
     "mac/companiond/route_registry.py",
     "mac/companiond/runtime_contract.py",
     "mac/companiond/runtime_manifest.py",

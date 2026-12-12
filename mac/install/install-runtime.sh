@@ -59,6 +59,7 @@ while [[ "$APP_SUPPORT" != "/" && "$APP_SUPPORT" == */ ]]; do
 done
 RUNTIME_ROOT="$APP_SUPPORT/runtime"
 RELEASES_ROOT="$RUNTIME_ROOT/releases"
+STORE_ROOT="$RUNTIME_ROOT/store"
 SOURCE_SNAPSHOT_ROOT="$RUNTIME_ROOT/source-snapshots"
 STATE_ROOT="$APP_SUPPORT/state"
 PAIR_ROOT="$APP_SUPPORT/pair"
@@ -77,8 +78,12 @@ PAIRDROP_ROOT="$PAIRDROP_ROOT_INPUT"
 PLIST_BUILD_DIR="$RUNTIME_ROOT/plists"
 CURRENT_LINK="$RUNTIME_ROOT/current"
 PREVIOUS_LINK="$RUNTIME_ROOT/previous"
+PTYBROKER_CURRENT_LINK="$RUNTIME_ROOT/ptybroker-current"
+PTYBROKER_PYTHON_CURRENT_LINK="$RUNTIME_ROOT/ptybroker-python-current"
 RELEASE_NAME="$VERSION-$REVISION"
 RELEASE_ROOT=""
+PTYBROKER_STORE_ROOT=""
+PTYBROKER_PYTHON_STORE_ROOT=""
 CONFIG_FILE="$APP_SUPPORT/config.json"
 DEVICES_DB="$APP_SUPPORT/devices.sqlite"
 MCP_CREDENTIAL="$APP_SUPPORT/mcp-bridge.json"
@@ -2186,11 +2191,15 @@ validate_install_transaction_root_entries() {
 
 write_install_transaction_journal() {
   local operation="$1" expected_target="${2:-}"
+  local ptybroker_current_link="${PTYBROKER_CURRENT_LINK:-${RUNTIME_ROOT:-$(dirname "$CURRENT_LINK")}/ptybroker-current}"
+  local ptybroker_python_current_link="${PTYBROKER_PYTHON_CURRENT_LINK:-${RUNTIME_ROOT:-$(dirname "$CURRENT_LINK")}/ptybroker-python-current}"
+  local store_root="${STORE_ROOT:-${RUNTIME_ROOT:-$(dirname "$CURRENT_LINK")}/store}"
   "$PYTHON3_BIN" - \
     "$INSTALL_TRANSACTION_DIR" "$operation" "$expected_target" "$RELEASE_NAME" \
     "$CONFIG_FILE" "$CURRENT_LINK" "$PREVIOUS_LINK" \
+    "$ptybroker_current_link" "$ptybroker_python_current_link" \
     "$USER_PLIST" "$CONNECTD_USER_PLIST" "$PTYBROKER_USER_PLIST" "$AUTOMATION_USER_PLIST" \
-    "$MCP_SERVER_SHIM" "$USER_PAIRLING_WRAPPER" "$RELEASES_ROOT" \
+    "$MCP_SERVER_SHIM" "$USER_PAIRLING_WRAPPER" "$RELEASES_ROOT" "$store_root" \
     "$MCP_CREDENTIAL" "$DEVICES_DB" <<'PY'
 import hashlib
 import json
@@ -2208,6 +2217,8 @@ from pathlib import Path
     config,
     current,
     previous,
+    ptybroker_current,
+    ptybroker_python_current,
     companiond_plist,
     connectd_plist,
     ptybroker_plist,
@@ -2215,6 +2226,7 @@ from pathlib import Path
     mcp_server_shim,
     shell_wrapper,
     releases_root,
+    store_root,
     mcp_credential_value,
     devices_db_value,
 ) = sys.argv[1:]
@@ -2267,10 +2279,13 @@ journal = {
     "expected_target": expected_target or None,
     "expected_target_identity": None,
     "releases_root": releases_root,
+    "store_root": store_root,
     "destinations": {
         "config": config,
         "current": current,
         "previous": previous,
+        "ptybroker_current": ptybroker_current,
+        "ptybroker_python_current": ptybroker_python_current,
         "companiond_plist": companiond_plist,
         "connectd_plist": connectd_plist,
         "ptybroker_plist": ptybroker_plist,
@@ -2306,10 +2321,14 @@ PY
 
 validate_install_transaction_directory() {
   local directory="$1"
+  local ptybroker_current_link="${PTYBROKER_CURRENT_LINK:-${RUNTIME_ROOT:-$(dirname "$CURRENT_LINK")}/ptybroker-current}"
+  local ptybroker_python_current_link="${PTYBROKER_PYTHON_CURRENT_LINK:-${RUNTIME_ROOT:-$(dirname "$CURRENT_LINK")}/ptybroker-python-current}"
+  local store_root="${STORE_ROOT:-${RUNTIME_ROOT:-$(dirname "$CURRENT_LINK")}/store}"
   "$PYTHON3_BIN" - \
     "$directory" "$CONFIG_FILE" "$CURRENT_LINK" "$PREVIOUS_LINK" \
+    "$ptybroker_current_link" "$ptybroker_python_current_link" \
     "$USER_PLIST" "$CONNECTD_USER_PLIST" "$PTYBROKER_USER_PLIST" "$AUTOMATION_USER_PLIST" \
-    "$MCP_SERVER_SHIM" "$USER_PAIRLING_WRAPPER" "$RELEASES_ROOT" "$HOME" \
+    "$MCP_SERVER_SHIM" "$USER_PAIRLING_WRAPPER" "$RELEASES_ROOT" "$store_root" "$HOME" \
     "$MCP_CREDENTIAL" "$DEVICES_DB" <<'PY'
 import hashlib
 import json
@@ -2323,6 +2342,8 @@ from pathlib import Path
     config,
     current,
     previous,
+    ptybroker_current,
+    ptybroker_python_current,
     companiond_plist,
     connectd_plist,
     ptybroker_plist,
@@ -2330,6 +2351,7 @@ from pathlib import Path
     mcp_server_shim,
     shell_wrapper,
     releases_root_value,
+    store_root_value,
     home_value,
     mcp_credential_value,
     devices_db_value,
@@ -2367,6 +2389,8 @@ expected_destinations = {
     "config": config,
     "current": current,
     "previous": previous,
+    "ptybroker_current": ptybroker_current,
+    "ptybroker_python_current": ptybroker_python_current,
     "companiond_plist": companiond_plist,
     "connectd_plist": connectd_plist,
     "ptybroker_plist": ptybroker_plist,
@@ -2378,6 +2402,8 @@ if journal.get("destinations") != expected_destinations:
     raise SystemExit("install transaction destinations do not match this install")
 if journal.get("releases_root") != releases_root_value:
     raise SystemExit("install transaction release root does not match this install")
+if journal.get("store_root") != store_root_value:
+    raise SystemExit("install transaction store root does not match this install")
 
 mcp_record = journal.get("mcp_credential")
 if not isinstance(mcp_record, dict) or set(mcp_record) != {
@@ -2486,6 +2512,11 @@ for name in install_names:
             release = Path(link_target)
             if not release.is_absolute() or release.parent.resolve(strict=True) != releases_root.resolve(strict=True):
                 raise SystemExit(f"install transaction runtime link target is outside releases: {name}")
+        elif name in {"ptybroker_current", "ptybroker_python_current"}:
+            store_target = Path(link_target)
+            store_root = Path(store_root_value)
+            if not store_target.is_absolute() or store_target.parent.resolve(strict=True) != store_root.resolve(strict=True):
+                raise SystemExit(f"install transaction store link target is outside store: {name}")
     elif file_path.exists() or file_path.is_symlink() or target_path.exists() or target_path.is_symlink():
         raise SystemExit(f"install transaction has data for an absent snapshot: {name}")
 
@@ -3364,9 +3395,13 @@ begin_install_transaction() {
   INSTALL_TRANSACTION_DIR="$staging"
   INSTALL_TRANSACTION_OPERATION="$operation"
 
+  local ptybroker_current_link="${PTYBROKER_CURRENT_LINK:-${RUNTIME_ROOT:-$(dirname "$CURRENT_LINK")}/ptybroker-current}"
+  local ptybroker_python_current_link="${PTYBROKER_PYTHON_CURRENT_LINK:-${RUNTIME_ROOT:-$(dirname "$CURRENT_LINK")}/ptybroker-python-current}"
   if ! snapshot_install_path "$CONFIG_FILE" config ||
      ! snapshot_install_path "$CURRENT_LINK" current ||
      ! snapshot_install_path "$PREVIOUS_LINK" previous ||
+     ! snapshot_install_path "$ptybroker_current_link" ptybroker_current ||
+     ! snapshot_install_path "$ptybroker_python_current_link" ptybroker_python_current ||
 	     ! snapshot_install_path "$USER_PLIST" companiond_plist ||
 	     ! snapshot_install_path "$CONNECTD_USER_PLIST" connectd_plist ||
 	     ! snapshot_install_path "$PTYBROKER_USER_PLIST" ptybroker_plist ||
@@ -3398,10 +3433,14 @@ begin_install_transaction() {
 
 restore_install_transaction_snapshot() {
   local rollback_failed=0
+  local ptybroker_current_link="${PTYBROKER_CURRENT_LINK:-${RUNTIME_ROOT:-$(dirname "$CURRENT_LINK")}/ptybroker-current}"
+  local ptybroker_python_current_link="${PTYBROKER_PYTHON_CURRENT_LINK:-${RUNTIME_ROOT:-$(dirname "$CURRENT_LINK")}/ptybroker-python-current}"
   restore_automation_helper_promotion || rollback_failed=1
   restore_install_path "$CONFIG_FILE" config || rollback_failed=1
   restore_install_path "$CURRENT_LINK" current || rollback_failed=1
   restore_install_path "$PREVIOUS_LINK" previous || rollback_failed=1
+  restore_install_path "$ptybroker_current_link" ptybroker_current || rollback_failed=1
+  restore_install_path "$ptybroker_python_current_link" ptybroker_python_current || rollback_failed=1
   restore_install_path "$USER_PLIST" companiond_plist || rollback_failed=1
   restore_install_path "$CONNECTD_USER_PLIST" connectd_plist || rollback_failed=1
   restore_install_path "$PTYBROKER_USER_PLIST" ptybroker_plist || rollback_failed=1
@@ -3413,6 +3452,8 @@ restore_install_transaction_snapshot() {
   verify_restored_install_path "$CONFIG_FILE" config || rollback_failed=1
   verify_restored_install_path "$CURRENT_LINK" current || rollback_failed=1
   verify_restored_install_path "$PREVIOUS_LINK" previous || rollback_failed=1
+  verify_restored_install_path "$ptybroker_current_link" ptybroker_current || rollback_failed=1
+  verify_restored_install_path "$ptybroker_python_current_link" ptybroker_python_current || rollback_failed=1
   verify_restored_install_path "$USER_PLIST" companiond_plist || rollback_failed=1
   verify_restored_install_path "$CONNECTD_USER_PLIST" connectd_plist || rollback_failed=1
   verify_restored_install_path "$PTYBROKER_USER_PLIST" ptybroker_plist || rollback_failed=1
@@ -4080,6 +4121,199 @@ copy_release() {
     fsync_release_tree "$RELEASE_ROOT"
     fsync_directory "$RELEASES_ROOT"
   fi
+  stage_ptybroker_store "$RELEASE_ROOT"
+}
+
+stage_ptybroker_store() {
+  local source_release="$1"
+  [[ -n "$source_release" && ! -L "$source_release" && -d "$source_release" ]] || {
+    log "ERROR: cannot stage PTY broker store from invalid release root: $source_release" >&2
+    return 1
+  }
+  mkdir -p "$STORE_ROOT"
+  local store_info broker_store_dir python_store_dir
+  if ! store_info="$("$PYTHON3_BIN" - "$REPO_ROOT/mac/companiond" "$source_release" "$STORE_ROOT" <<'PY'
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+module_root = Path(sys.argv[1])
+release_root = Path(sys.argv[2]).resolve(strict=True)
+store_root = Path(sys.argv[3]).resolve(strict=False)
+sys.path.insert(0, str(module_root))
+
+from ptybroker_manifest import (
+    PTY_BROKER_PAYLOAD_RELATIVE_PATHS,
+    ptybroker_payload_sha256,
+    ptybroker_python_tree_sha256,
+    sha256_file,
+)
+
+
+def remove_tree_force(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+        return
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            if not os.path.islink(fpath):
+                try:
+                    os.chmod(fpath, 0o600)
+                except OSError:
+                    pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def seal_tree(root: Path, *, seal_root_dir: bool = True) -> None:
+    entries = sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True)
+    for item in entries:
+        meta = item.lstat()
+        if stat.S_ISLNK(meta.st_mode):
+            continue
+        if stat.S_ISDIR(meta.st_mode):
+            os.chmod(item, 0o555, follow_symlinks=False)
+        elif stat.S_ISREG(meta.st_mode):
+            mode = 0o555 if (meta.st_mode & 0o111) else 0o444
+            os.chmod(item, mode, follow_symlinks=False)
+    if seal_root_dir:
+        os.chmod(root, 0o555, follow_symlinks=False)
+
+
+def fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def copy_file_cow(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(["/bin/cp", "-c", str(src), str(dst)], capture_output=True, check=False)
+    if res.returncode != 0:
+        shutil.copy2(src, dst)
+
+
+def is_sealed_readonly(root: Path) -> bool:
+    if root.is_symlink() or not root.is_dir():
+        return False
+    if root.lstat().st_mode & 0o222:
+        return False
+    for item in root.rglob("*"):
+        meta = item.lstat()
+        if stat.S_ISLNK(meta.st_mode):
+            continue
+        if meta.st_mode & 0o222:
+            return False
+    return True
+
+
+store_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+broker_sha = ptybroker_payload_sha256(release_root)
+if not broker_sha:
+    raise SystemExit("could not compute PTY broker payload digest from staged release")
+
+broker_dest = store_root / f"ptybroker-{broker_sha[:16]}"
+broker_ready = (
+    broker_dest.is_dir()
+    and not broker_dest.is_symlink()
+    and ptybroker_payload_sha256(broker_dest) == broker_sha
+    and (broker_dest / "store-manifest.json").is_file()
+    and is_sealed_readonly(broker_dest)
+)
+if not broker_ready:
+    if broker_dest.exists() or broker_dest.is_symlink():
+        remove_tree_force(broker_dest)
+    staging = Path(tempfile.mkdtemp(prefix=f".ptybroker-{broker_sha[:16]}.staging.", dir=str(store_root)))
+    try:
+        files_meta = []
+        for rel in PTY_BROKER_PAYLOAD_RELATIVE_PATHS:
+            src = release_root / rel
+            dst = staging / rel
+            copy_file_cow(src, dst)
+            os.chmod(dst, 0o644, follow_symlinks=False)
+            files_meta.append({
+                "path": rel,
+                "kind": "file",
+                "mode": "0444",
+                "sha256": sha256_file(dst),
+            })
+        manifest_payload = {
+            "schema_version": 2,
+            "kind": "ptybroker",
+            "payload_sha256": broker_sha,
+            "files": files_meta,
+        }
+        manifest_path = staging / "store-manifest.json"
+        manifest_path.write_text(json.dumps(manifest_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(manifest_path, 0o444, follow_symlinks=False)
+        seal_tree(staging, seal_root_dir=False)
+        os.replace(staging, broker_dest)
+        os.chmod(broker_dest, 0o555, follow_symlinks=False)
+        fsync_dir(store_root)
+    except BaseException:
+        remove_tree_force(staging)
+        raise
+
+python_dest_str = ""
+release_python = release_root / "python"
+if (release_python / "bin" / "python3").is_file() and not release_python.is_symlink():
+    py_sha = ptybroker_python_tree_sha256(release_python)
+    if not py_sha:
+        raise SystemExit("could not compute vendored Python tree digest from staged release")
+    python_dest = store_root / f"python-{py_sha[:16]}"
+    python_ready = (
+        python_dest.is_dir()
+        and not python_dest.is_symlink()
+        and ptybroker_python_tree_sha256(python_dest) == py_sha
+        and is_sealed_readonly(python_dest)
+    )
+    if not python_ready:
+        if python_dest.exists() or python_dest.is_symlink():
+            remove_tree_force(python_dest)
+        py_staging = Path(tempfile.mkdtemp(prefix=f".python-{py_sha[:16]}.staging.", dir=str(store_root)))
+        try:
+            cloned = py_staging / "tree"
+            res = subprocess.run(["/bin/cp", "-cR", str(release_python), str(cloned)], capture_output=True, check=False)
+            if res.returncode != 0:
+                subprocess.run(["/bin/cp", "-R", str(release_python), str(cloned)], check=True)
+            # release_python is already sealed 0555; make the cloned root owner-writable
+            # before cross-directory rename on APFS, then seal it 0555 after publish.
+            os.chmod(cloned, 0o755, follow_symlinks=False)
+            seal_tree(cloned, seal_root_dir=False)
+            os.chmod(cloned, 0o755, follow_symlinks=False)
+            os.replace(cloned, python_dest)
+            os.chmod(python_dest, 0o555, follow_symlinks=False)
+            fsync_dir(store_root)
+        finally:
+            remove_tree_force(py_staging)
+    python_dest_str = str(python_dest.resolve(strict=True))
+
+print(json.dumps({
+    "broker_store_root": str(broker_dest.resolve(strict=True)),
+    "python_store_root": python_dest_str,
+}))
+PY
+)"; then
+    log "ERROR: failed to stage content-addressed PTY broker store." >&2
+    return 1
+  fi
+  broker_store_dir="$("$PYTHON3_BIN" -c 'import json,sys; print(json.loads(sys.argv[1])["broker_store_root"])' "$store_info")"
+  python_store_dir="$("$PYTHON3_BIN" -c 'import json,sys; print(json.loads(sys.argv[1])["python_store_root"])' "$store_info")"
+  PTYBROKER_STORE_ROOT="$broker_store_dir"
+  PTYBROKER_PYTHON_STORE_ROOT="$python_store_dir"
 }
 
 copy_runtime_source_tree() {
@@ -4453,17 +4687,28 @@ PY
 }
 
 switch_current() {
-  if [[ -L "$CURRENT_LINK" && "$(readlink "$CURRENT_LINK")" == "$RELEASE_ROOT" ]]; then
-    return
+  if [[ ! -L "$CURRENT_LINK" || "$(readlink "$CURRENT_LINK")" != "$RELEASE_ROOT" ]]; then
+    if [[ -L "$CURRENT_LINK" ]]; then
+      local old
+      old="$(readlink "$CURRENT_LINK")"
+      if [[ -n "$old" ]]; then
+        atomic_symlink_switch "$old" "$PREVIOUS_LINK"
+      fi
+    fi
+    atomic_symlink_switch "$RELEASE_ROOT" "$CURRENT_LINK"
   fi
-  if [[ -L "$CURRENT_LINK" ]]; then
-    local old
-    old="$(readlink "$CURRENT_LINK")"
-    if [[ -n "$old" ]]; then
-      atomic_symlink_switch "$old" "$PREVIOUS_LINK"
+  if [[ -n "${PTYBROKER_STORE_ROOT:-}" && -d "$PTYBROKER_STORE_ROOT" ]]; then
+    if [[ ! -L "$PTYBROKER_CURRENT_LINK" || "$(readlink "$PTYBROKER_CURRENT_LINK")" != "$PTYBROKER_STORE_ROOT" ]]; then
+      atomic_symlink_switch "$PTYBROKER_STORE_ROOT" "$PTYBROKER_CURRENT_LINK"
     fi
   fi
-  atomic_symlink_switch "$RELEASE_ROOT" "$CURRENT_LINK"
+  if [[ -n "${PTYBROKER_PYTHON_STORE_ROOT:-}" && -d "$PTYBROKER_PYTHON_STORE_ROOT" ]]; then
+    if [[ ! -L "$PTYBROKER_PYTHON_CURRENT_LINK" || "$(readlink "$PTYBROKER_PYTHON_CURRENT_LINK")" != "$PTYBROKER_PYTHON_STORE_ROOT" ]]; then
+      atomic_symlink_switch "$PTYBROKER_PYTHON_STORE_ROOT" "$PTYBROKER_PYTHON_CURRENT_LINK"
+    fi
+  elif [[ -L "$PTYBROKER_PYTHON_CURRENT_LINK" ]]; then
+    rm -f "$PTYBROKER_PYTHON_CURRENT_LINK"
+  fi
 }
 
 install_mcp_adapter_shim() {
@@ -4611,8 +4856,11 @@ SH
 }
 
 prune_old_releases() {
-  [[ -d "$RELEASES_ROOT" && ! -L "$RELEASES_ROOT" ]] || return 0
-  "$PYTHON3_BIN" - "$RELEASES_ROOT" "$CURRENT_LINK" "$PREVIOUS_LINK" "${RELEASE_ROOT:-}" <<'PY' || true
+  "$PYTHON3_BIN" - \
+    "$RELEASES_ROOT" "$STORE_ROOT" \
+    "$CURRENT_LINK" "$PREVIOUS_LINK" "${RELEASE_ROOT:-}" \
+    "$PTYBROKER_CURRENT_LINK" "$PTYBROKER_PYTHON_CURRENT_LINK" \
+    "${PTYBROKER_STORE_ROOT:-}" "${PTYBROKER_PYTHON_STORE_ROOT:-}" <<'PY' || true
 import os
 import shutil
 import stat
@@ -4621,11 +4869,9 @@ import sys
 from pathlib import Path
 
 releases_root = Path(sys.argv[1])
-if releases_root.is_symlink() or not releases_root.is_dir():
-    raise SystemExit(0)
-resolved_root = releases_root.resolve()
+store_root = Path(sys.argv[2])
 protected: set[Path] = set()
-for raw in sys.argv[2:]:
+for raw in sys.argv[3:]:
     if not raw:
         continue
     candidate = Path(raw)
@@ -4635,7 +4881,7 @@ for raw in sys.argv[2:]:
         except OSError:
             pass
 
-# Protect any release directory still referenced by a running user process
+# Protect any release or store directory still referenced by a running user process
 # (e.g. a preserved pty_broker_service.py holding live terminal sessions).
 try:
     ps_out = subprocess.run(
@@ -4647,43 +4893,48 @@ try:
     ).stdout
 except Exception:
     ps_out = ""
-prefix_str = str(resolved_root) + "/"
-for line in ps_out.splitlines():
-    idx = line.find(prefix_str)
-    while idx != -1:
-        rest = line[idx + len(prefix_str):]
-        name = rest.split("/", 1)[0].split(None, 1)[0]
-        if name:
-            protected.add((resolved_root / name).resolve())
-        idx = line.find(prefix_str, idx + len(prefix_str))
 
-for entry in sorted(resolved_root.iterdir()):
-    name = entry.name
-    if name.startswith(".") or ".staging." in name:
+for container in (releases_root, store_root):
+    if container.is_symlink() or not container.is_dir():
         continue
-    try:
-        meta = entry.lstat()
-    except OSError:
-        continue
-    if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
-        continue
-    if int(meta.st_uid) != os.getuid():
-        continue
-    if entry.resolve() in protected:
-        continue
-    for sub_root, dirs, files in os.walk(entry, followlinks=False):
+    resolved_root = container.resolve()
+    prefix_str = str(resolved_root) + "/"
+    for line in ps_out.splitlines():
+        idx = line.find(prefix_str)
+        while idx != -1:
+            rest = line[idx + len(prefix_str):]
+            name = rest.split("/", 1)[0].split(None, 1)[0]
+            if name:
+                protected.add((resolved_root / name).resolve())
+            idx = line.find(prefix_str, idx + len(prefix_str))
+
+    for entry in sorted(resolved_root.iterdir()):
+        name = entry.name
+        if name.startswith(".") or ".staging." in name:
+            continue
         try:
-            os.chmod(sub_root, 0o700)
+            meta = entry.lstat()
         except OSError:
-            pass
-        for fname in files:
-            fpath = os.path.join(sub_root, fname)
+            continue
+        if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+            continue
+        if int(meta.st_uid) != os.getuid():
+            continue
+        if entry.resolve() in protected:
+            continue
+        for sub_root, dirs, files in os.walk(entry, followlinks=False):
             try:
-                if not os.path.islink(fpath):
-                    os.chmod(fpath, 0o600)
+                os.chmod(sub_root, 0o700)
             except OSError:
                 pass
-    shutil.rmtree(entry, ignore_errors=True)
+            for fname in files:
+                fpath = os.path.join(sub_root, fname)
+                try:
+                    if not os.path.islink(fpath):
+                        os.chmod(fpath, 0o600)
+                except OSError:
+                    pass
+        shutil.rmtree(entry, ignore_errors=True)
 PY
 }
 
@@ -4707,11 +4958,21 @@ render_plists() {
   if [[ -x "$CURRENT_LINK/python/bin/python3" ]]; then
     daemon_python="$CURRENT_LINK/python/bin/python3"
   fi
+  local ptybroker_root="$CURRENT_LINK" ptybroker_python="$daemon_python"
+  if [[ -L "$PTYBROKER_CURRENT_LINK" || -d "$PTYBROKER_CURRENT_LINK" ]]; then
+    ptybroker_root="$PTYBROKER_CURRENT_LINK"
+  fi
+  if [[ -x "$PTYBROKER_PYTHON_CURRENT_LINK/bin/python3" ]]; then
+    ptybroker_python="$PTYBROKER_PYTHON_CURRENT_LINK/bin/python3"
+  fi
   local -a render_args=(
     --current-root "$CURRENT_LINK"
     --logs-root "$LOGS_ROOT"
     --output-dir "$PLIST_BUILD_DIR"
     --daemon-python "$daemon_python"
+    --ptybroker-root "$ptybroker_root"
+    --ptybroker-python "$ptybroker_python"
+    --app-support-root "$APP_SUPPORT"
     --pairdrop-root "$PAIRDROP_ROOT"
   )
   # SPEC-p5 §2.1: `pairling setup --ssh` (or a prior enable) renders connectd
@@ -5137,15 +5398,19 @@ PY
 }
 
 ptybroker_deployment_state_json() {
-  "$PYTHON3_BIN" - "$REPO_ROOT/mac/companiond" "${2:-$CURRENT_LINK}" "${1:-{}}" <<'PY'
+  local status_arg="${1:-{}}" target_root="${2:-$CURRENT_LINK}" plist_arg="${3:-$PTYBROKER_USER_PLIST}"
+  "$PYTHON3_BIN" - \
+    "$REPO_ROOT/mac/companiond" "$target_root" "$status_arg" "$APP_SUPPORT" "$plist_arg" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 module_root = Path(sys.argv[1])
 current = Path(sys.argv[2])
+app_support = Path(sys.argv[4])
+plist_path_raw = sys.argv[5]
 sys.path.insert(0, str(module_root))
-from runtime_manifest import classify_ptybroker_identity, ptybroker_payload_sha256
+from runtime_manifest import classify_ptybroker_identity, desired_ptybroker_identity, ptybroker_payload_sha256
 
 def load_json_arg(raw):
     text = str(raw or "").strip()
@@ -5177,14 +5442,15 @@ def read_revision(root: Path):
     return None
 
 desired_root = current.resolve()
-desired = {
-    "runtime_root": str(desired_root),
-    "script_path": str(desired_root / "companiond" / "pty_broker_service.py"),
-    "source_revision": read_revision(desired_root),
-    "protocol_version": 2,
-    "code_version": "pty-broker-v2",
-    "payload_sha256": ptybroker_payload_sha256(desired_root),
-}
+plist_candidate = Path(plist_path_raw) if plist_path_raw else None
+desired = desired_ptybroker_identity(
+    desired_root,
+    app_support_root=app_support,
+    plist_path=plist_candidate if (plist_candidate is not None and plist_candidate.is_file()) else None,
+    source_revision=read_revision(desired_root),
+)
+if not desired.get("payload_sha256"):
+    desired["payload_sha256"] = ptybroker_payload_sha256(desired_root)
 state, reasons = classify_ptybroker_identity(live, desired)
 print(json.dumps({
     "state": state,
@@ -5307,22 +5573,86 @@ require_idle_ptybroker_for_runtime_change() {
   if launchd_skipped || ! launchctl print "gui/$(id -u)/$PAIRLING_PTYBROKER_LABEL" >/dev/null 2>&1; then
     return 0
   fi
-  local status_json state_json state live_count blocker_count
+  local status_json state_json state live_count blocker_count supports_reexec
   if ! status_json="$(ptybroker_status_json 2>/dev/null)"; then
     log "ERROR: the loaded PTY broker cannot prove whether it owns live sessions; current runtime was not changed." >&2
     return 1
   fi
-  state_json="$(ptybroker_deployment_state_json "$status_json" "$RELEASE_ROOT")"
+  state_json="$(ptybroker_deployment_state_json "$status_json" "$RELEASE_ROOT" "")"
   state="$(ptybroker_state_field "$state_json" "state")"
   live_count="$(ptybroker_state_field "$state_json" "live.live_session_count")"
+  supports_reexec="$(ptybroker_state_field "$state_json" "live.supports_hot_reexec")"
   if ! blocker_count="$(ptybroker_restart_blocker_count "$state_json" "live")"; then
     log "ERROR: the loaded PTY broker returned an invalid restart-blocker count; current runtime was not changed." >&2
     return 1
   fi
   if [[ "$blocker_count" != "0" && "$state" != "current" ]]; then
+    if [[ "$state" == "stale_deferred" && "$supports_reexec" == "True" ]]; then
+      log "Live PTY broker supports in-place hot-reexec (live_sessions=${live_count:-unknown}); sessions will be preserved across upgrade."
+      return 0
+    fi
     log "ERROR: Pairling cannot update the PTY broker while it owns active work (restart_blocker_count=$blocker_count live_session_count=${live_count:-unknown} live_pid=$(ptybroker_state_field "$status_json" "status.pid")). Finish or close those sessions, then run setup again. The current runtime was not changed." >&2
     return 1
   fi
+}
+
+ptybroker_hot_reexec() {
+  local rendered_plist="$1"
+  "$PYTHON3_BIN" - \
+    "$REPO_ROOT/mac/companiond" "$CURRENT_LINK" "$APP_SUPPORT" "$rendered_plist" <<'PY'
+import json
+import os
+import plistlib
+import sys
+from pathlib import Path
+
+module_root = Path(sys.argv[1])
+current_link = Path(sys.argv[2])
+app_support = Path(sys.argv[3])
+rendered_plist_path = Path(sys.argv[4])
+sys.path.insert(0, str(module_root))
+
+from pty_broker_client import PTYBrokerClient, ensure_pty_broker_token
+from ptybroker_manifest import (
+    PTYBROKER_CONFIG_SHA256_ENV,
+    desired_ptybroker_identity,
+    ptybroker_plist_sha256,
+)
+
+plist_payload = plistlib.loads(rendered_plist_path.read_bytes())
+prog_args = plist_payload.get("ProgramArguments") or []
+if len(prog_args) < 2:
+    raise SystemExit("rendered ptybroker plist missing ProgramArguments")
+target_python = Path(prog_args[0]).resolve(strict=True)
+target_script = Path(prog_args[1]).resolve(strict=True)
+plist_env = dict(plist_payload.get("EnvironmentVariables") or {})
+plist_sha = ptybroker_plist_sha256(plist_payload)
+plist_env[PTYBROKER_CONFIG_SHA256_ENV] = plist_sha
+
+desired = desired_ptybroker_identity(
+    current_link.resolve(strict=True),
+    app_support_root=app_support,
+    python_bin=target_python,
+    plist_path=rendered_plist_path,
+)
+
+companion = Path.home() / ".claude" / "companion"
+client = PTYBrokerClient(
+    companion / "pty-broker.sock",
+    ensure_pty_broker_token(companion),
+    timeout=25.0,
+)
+response = client.reexec(
+    python_bin=str(target_python),
+    script_path=str(target_script),
+    expected_payload_sha256=desired.get("payload_sha256"),
+    expected_python_sha256=desired.get("python_sha256"),
+    plist_sha256=plist_sha,
+    env=plist_env,
+    timeout=25.0,
+)
+print(json.dumps(response, sort_keys=True))
+PY
 }
 
 ensure_ptybroker_agent() {
@@ -5346,22 +5676,27 @@ ensure_ptybroker_agent() {
     reload_launch_agent "$PAIRLING_PTYBROKER_LABEL" "$PTYBROKER_USER_PLIST"
     return
   fi
-  local status_json state_json state live_count blocker_count live_pid
+  local status_json state_json state live_count blocker_count live_pid supports_reexec
   if status_json="$(ptybroker_status_json 2>/dev/null)"; then
-    state_json="$(ptybroker_deployment_state_json "$status_json")"
+    state_json="$(ptybroker_deployment_state_json "$status_json" "$CURRENT_LINK" "$PTYBROKER_USER_PLIST")"
     state="$(ptybroker_state_field "$state_json" "state")"
     live_count="$(ptybroker_state_field "$state_json" "live.live_session_count")"
     blocker_count="$(ptybroker_state_field "$state_json" "live.restart_blocker_count")"
     live_pid="$(ptybroker_state_field "$state_json" "live.pid")"
+    supports_reexec="$(ptybroker_state_field "$state_json" "live.supports_hot_reexec")"
     if ! blocker_count="$(ptybroker_restart_blocker_count "$state_json" "live")"; then
       log "ERROR: ptybroker status did not prove its restart blockers." >&2
       return 1
+    fi
+    if [[ "$state" == "current" ]]; then
+      log "PTY broker is already current (content-addressed match live_pid=$live_pid live_sessions=${live_count:-0}); skipping restart"
+      return 0
     fi
     if [[ ( "$state" == "stale_deferred" || "$state" == "incompatible" ) && "$blocker_count" == "0" ]]; then
       local handover_state="$state"
       sleep 0.1
       status_json="$(ptybroker_status_json)"
-      state_json="$(ptybroker_deployment_state_json "$status_json")"
+      state_json="$(ptybroker_deployment_state_json "$status_json" "$CURRENT_LINK" "$PTYBROKER_USER_PLIST")"
       state="$(ptybroker_state_field "$state_json" "state")"
       live_count="$(ptybroker_state_field "$state_json" "live.live_session_count")"
       blocker_count="$(ptybroker_state_field "$state_json" "live.restart_blocker_count")"
@@ -5379,7 +5714,7 @@ ensure_ptybroker_agent() {
       state=""
       for attempt in $(seq 1 50); do
         if status_json="$(ptybroker_status_json 2>/dev/null)"; then
-          state_json="$(ptybroker_deployment_state_json "$status_json")"
+          state_json="$(ptybroker_deployment_state_json "$status_json" "$CURRENT_LINK" "$PTYBROKER_USER_PLIST")"
           state="$(ptybroker_state_field "$state_json" "state")"
           new_pid="$(ptybroker_state_field "$state_json" "live.pid")"
           if [[ "$state" == "current" && "$new_pid" != "$live_pid" ]]; then
@@ -5394,6 +5729,24 @@ ensure_ptybroker_agent() {
       fi
       log "Activated current ptybroker after an idle handover"
       return
+    elif [[ "$state" == "stale_deferred" && "$blocker_count" != "0" && "$supports_reexec" == "True" ]]; then
+      local prev_gen reexec_json post_state_json post_state post_pid post_gen
+      prev_gen="$(ptybroker_state_field "$state_json" "live.exec_generation")"
+      log "Hot-reexecing live ptybroker in place (live_pid=$live_pid live_sessions=${live_count:-unknown} exec_generation=${prev_gen:-0})"
+      if ! reexec_json="$(ptybroker_hot_reexec "$rendered")"; then
+        log "ERROR: live ptybroker hot-reexec failed; existing PTYs were preserved and activation will abort." >&2
+        return 1
+      fi
+      post_state_json="$(ptybroker_deployment_state_json "$reexec_json" "$CURRENT_LINK" "$PTYBROKER_USER_PLIST")"
+      post_state="$(ptybroker_state_field "$post_state_json" "state")"
+      post_pid="$(ptybroker_state_field "$post_state_json" "live.pid")"
+      post_gen="$(ptybroker_state_field "$post_state_json" "live.exec_generation")"
+      if [[ "$post_state" != "current" || "$post_pid" != "$live_pid" ]]; then
+        log "ERROR: live ptybroker hot-reexec did not confirm current identity: $post_state_json" >&2
+        return 1
+      fi
+      log "Activated current ptybroker via in-place hot-reexec (pid=$post_pid exec_generation=$post_gen live_sessions=$(ptybroker_state_field "$post_state_json" "live.live_session_count"))"
+      return 0
     else
       ptybroker_report_deferred_restart "$status_json"
     fi
@@ -5925,8 +6278,19 @@ rollback() {
   RELEASE_ROOT="$rollback_root"
   pin_control_python
   begin_install_transaction rollback
+  if declare -F stage_ptybroker_store >/dev/null 2>&1; then
+    stage_ptybroker_store "$rollback_root"
+  fi
   atomic_symlink_switch "$current_target" "$PREVIOUS_LINK"
   atomic_symlink_switch "$rollback_root" "$CURRENT_LINK"
+  if [[ -n "${PTYBROKER_STORE_ROOT:-}" && -d "$PTYBROKER_STORE_ROOT" && -n "${PTYBROKER_CURRENT_LINK:-}" ]]; then
+    atomic_symlink_switch "$PTYBROKER_STORE_ROOT" "$PTYBROKER_CURRENT_LINK"
+  fi
+  if [[ -n "${PTYBROKER_PYTHON_STORE_ROOT:-}" && -d "$PTYBROKER_PYTHON_STORE_ROOT" && -n "${PTYBROKER_PYTHON_CURRENT_LINK:-}" ]]; then
+    atomic_symlink_switch "$PTYBROKER_PYTHON_STORE_ROOT" "$PTYBROKER_PYTHON_CURRENT_LINK"
+  elif [[ -n "${PTYBROKER_PYTHON_CURRENT_LINK:-}" && -L "$PTYBROKER_PYTHON_CURRENT_LINK" ]]; then
+    rm -f "$PTYBROKER_PYTHON_CURRENT_LINK"
+  fi
   install_transaction_fault_point rollback_links_switched
   render_plists
   prepare_automation_helper_promotion

@@ -5,8 +5,10 @@ import json
 import os
 import select
 import socket
+import struct
 import sys
 import termios
+import time
 import tty
 from pathlib import Path
 
@@ -29,6 +31,60 @@ def _broker_token() -> str:
         return ""
 
 
+def _read_exact(conn: socket.socket, count: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining > 0:
+        chunk = conn.recv(remaining)
+        if not chunk:
+            raise EOFError("broker closed connection")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _session_still_live(sock_path: Path, session_id: str, token: str, *, timeout: float = 2.5) -> bool:
+    """Probe the broker after an EOF to distinguish a brief hot-reexec from real session exit."""
+    payload = json.dumps(
+        {"op": "get", "session_id": session_id, "token": token},
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    frame = struct.pack(">I", len(payload)) + payload
+    deadline = time.monotonic() + max(0.2, timeout)
+    while time.monotonic() < deadline:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.settimeout(0.5)
+            probe.connect(str(sock_path))
+            probe.sendall(frame)
+            header = _read_exact(probe, 4)
+            length = struct.unpack(">I", header)[0]
+            if 0 < length <= 1024 * 1024:
+                body = json.loads(_read_exact(probe, length).decode("utf-8"))
+                if body.get("ok"):
+                    session = body.get("session")
+                    return bool(isinstance(session, dict) and session.get("alive") is not False)
+        except Exception:
+            time.sleep(0.05)
+        finally:
+            try:
+                probe.close()
+            except OSError:
+                pass
+    return False
+
+
+def _connect_attach(sock_path: Path, session_id: str, token: str, *, resume: bool) -> socket.socket:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(str(sock_path))
+    hello: dict[str, object] = {"op": "attach", "session_id": session_id, "token": token}
+    if resume:
+        hello["resume"] = True
+    sock.sendall(json.dumps(hello).encode() + b"\n")
+    return sock
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 1 or not argv[0].strip():
         print("usage: pairling attach <session-id>", file=sys.stderr)
@@ -43,9 +99,7 @@ def main(argv: list[str]) -> int:
         print("pairling attach: broker token not found; update Pairling runtime and retry", file=sys.stderr)
         return 1
 
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect(str(sock_path))
-    sock.sendall(json.dumps({"op": "attach", "session_id": session_id, "token": token}).encode() + b"\n")
+    sock = _connect_attach(sock_path, session_id, token, resume=False)
 
     stdin_fd = sys.stdin.fileno()
     old_attrs = termios.tcgetattr(stdin_fd) if sys.stdin.isatty() else None
@@ -55,19 +109,49 @@ def main(argv: list[str]) -> int:
         while True:
             readable, _, _ = select.select([stdin_fd, sock], [], [])
             if sock in readable:
-                data = sock.recv(8192)
+                try:
+                    data = sock.recv(8192)
+                except OSError:
+                    data = b""
                 if not data:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    if _session_still_live(sock_path, session_id, token):
+                        try:
+                            sock = _connect_attach(sock_path, session_id, token, resume=True)
+                            continue
+                        except OSError:
+                            pass
                     return 0
                 os.write(sys.stdout.fileno(), data)
             if stdin_fd in readable:
                 data = os.read(stdin_fd, 8192)
                 if not data:
                     return 0
-                sock.sendall(data)
+                try:
+                    sock.sendall(data)
+                except OSError:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    if _session_still_live(sock_path, session_id, token):
+                        try:
+                            sock = _connect_attach(sock_path, session_id, token, resume=True)
+                            sock.sendall(data)
+                            continue
+                        except OSError:
+                            pass
+                    return 0
     finally:
         if old_attrs is not None:
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_attrs)
-        sock.close()
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

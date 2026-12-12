@@ -403,6 +403,58 @@ class PTYBrokerClient:
         status = self._read_rpc("status").get("status")
         return status if isinstance(status, dict) else {}
 
+    def reexec(
+        self,
+        *,
+        python_bin: str,
+        script_path: str,
+        expected_payload_sha256: str | None = None,
+        expected_python_sha256: str | None = None,
+        plist_sha256: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout: float = 25.0,
+    ) -> dict:
+        """Request an in-place os.execve handover and wait synchronously for post-adoption reply."""
+        request: dict[str, Any] = {
+            "op": "reexec",
+            "token": self.token,
+            "python_bin": str(python_bin),
+            "script_path": str(script_path),
+        }
+        if expected_payload_sha256:
+            request["expected_payload_sha256"] = str(expected_payload_sha256)
+        if expected_python_sha256:
+            request["expected_python_sha256"] = str(expected_python_sha256)
+        if plist_sha256:
+            request["plist_sha256"] = str(plist_sha256)
+        if env:
+            request["env"] = {str(k): str(v) for k, v in env.items()}
+
+        request_frame = _encode_frame(request)
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn.settimeout(max(1.0, float(timeout)))
+            conn.connect(str(self.socket_path))
+            conn.sendall(request_frame)
+            response = _read_frame(conn)
+        except Exception as exc:
+            raise PTYBrokerOutcomeUnknownError(
+                f"PTY broker reexec failed before confirmation: {type(exc).__name__}: {exc}"
+            ) from exc
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        # Any pooled sockets from before reexec may belong to the previous image.
+        self.close()
+        if not response.get("ok"):
+            error = response.get("error") if isinstance(response.get("error"), dict) else {}
+            code = str(error.get("code") or "reexec_failed")
+            message = str(error.get("message") or code)
+            raise RuntimeError(f"{code}: {message}")
+        return response
+
     def list_sessions(self) -> list[dict]:
         sessions = self._read_rpc("list_sessions").get("sessions")
         return sessions if isinstance(sessions, list) else []

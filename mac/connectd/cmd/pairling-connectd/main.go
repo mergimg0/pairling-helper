@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"dev.pairling/connectd/internal/e2eerelay"
 	"dev.pairling/connectd/internal/gateway"
 	runtimecfg "dev.pairling/connectd/internal/runtime"
 	"dev.pairling/connectd/internal/status"
@@ -99,6 +100,7 @@ func run(args []string) int {
 	funnelEnabled := fs.Bool("funnel", funnelDefault, "expose a public Tailscale Funnel listener for the pre-pair bootstrap claim (off by default)")
 	sshGatewayEnabled := fs.Bool("ssh-gateway", sshGatewayEnabledFromEnv(os.Getenv("PAIRLING_SSH_GATEWAY")), "open the loopback SSH-tunnel gateway listener (off by default)")
 	sshGatewayAddr := fs.String("ssh-gateway-addr", "127.0.0.1:7775", "loopback address the SSH-tunnel gateway listens on")
+	e2eeRelayURL := fs.String("e2ee-relay-url", defaultE2EERelayURL(), "E2EE reverse-stream relay base URL for short iOS extensions (set to 'off' to disable)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -210,6 +212,7 @@ func run(args []string) int {
 		upstreamHealthyProbeInterval,
 		upstreamRecoveryProbeInterval,
 	)
+	startE2EERelayWorker(ctx, appSupport, *hostname, upstream.String(), *e2eeRelayURL, statusStore)
 
 	// Optional public Funnel listener for the pre-pair bootstrap claim, off by
 	// default. A SEPARATE handler in ExposureModeFunnelBootstrap,
@@ -360,6 +363,58 @@ func defaultAuthKeyTag() string {
 		return tag
 	}
 	return "tag:pairling-connect"
+}
+
+func defaultE2EERelayURL() string {
+	if raw := strings.TrimSpace(os.Getenv("PAIRLING_E2EE_RELAY_URL")); raw != "" {
+		return raw
+	}
+	return "https://relay.pairling.dev"
+}
+
+func startE2EERelayWorker(
+	ctx context.Context,
+	appSupport string,
+	hostname string,
+	upstreamBaseURL string,
+	relayURL string,
+	statusStore *status.Store,
+) {
+	trimmedURL := strings.TrimSpace(relayURL)
+	switch strings.ToLower(trimmedURL) {
+	case "", "off", "disabled", "none", "0", "false":
+		statusStore.SetE2EERelayState("disabled")
+		return
+	}
+	identityDir := filepath.Join(appSupport, "connectd")
+	identity, err := e2eerelay.LoadOrCreateIdentity(identityDir)
+	if err != nil {
+		log.Printf("e2ee relay identity unavailable: %v", err)
+		statusStore.SetE2EERelayState("identity_error")
+		return
+	}
+	macID := strings.TrimSpace(runtimecfg.LoadInstallID(appSupport))
+	if macID == "" {
+		macID = strings.TrimSpace(hostname)
+	}
+	statusStore.SetE2EERelayConfig(macID, identity.PublicKeyB64, trimmedURL)
+	statusStore.SetE2EERelayState("connecting")
+
+	client := &e2eerelay.Client{
+		RelayBaseURL:    trimmedURL,
+		UpstreamBaseURL: upstreamBaseURL,
+		MacID:           macID,
+		StreamToken:     identity.StreamToken,
+		PrivateKey:      identity.PrivateKey,
+		OnStateChange: func(state string, err error) {
+			statusStore.SetE2EERelayState(state)
+			if err != nil && state == "backoff" {
+				log.Printf("e2ee relay stream disconnected (will retry): %v", err)
+			}
+		},
+	}
+	log.Printf("pairling-connectd e2ee relay worker started mac_id=%s relay=%s", macID, trimmedURL)
+	go client.RunLoop(ctx)
 }
 
 // loadTailscaleAuthKey resolves a tagged auth key, preferring the environment

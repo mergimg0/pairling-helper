@@ -5,9 +5,70 @@ from __future__ import annotations
 
 import json
 import secrets
+import threading
 import traceback
 from pathlib import Path
 from typing import Any
+
+
+def _wants_event_stream(handler: Any) -> bool:
+    headers = getattr(handler, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
+        return False
+    accept = str(headers.get("Accept") or "").lower()
+    return "text/event-stream" in accept
+
+
+class _OutboxSSEWriter:
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+        self._lock = threading.Lock()
+        self.opened = False
+
+    def open(self) -> None:
+        with self._lock:
+            if self.opened:
+                return
+            self._handler.send_response(200)
+            self._handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self._handler.send_header("Cache-Control", "no-cache")
+            self._handler.send_header("Connection", "keep-alive")
+            self._handler.send_header("X-Accel-Buffering", "no")
+            self._handler.end_headers()
+            self.opened = True
+
+    def _write_event(self, event: str, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        frame = f"event: {event}\ndata: {raw}\n\n".encode("utf-8")
+        with self._lock:
+            if not self.opened:
+                return
+            try:
+                self._handler.wfile.write(frame)
+                self._handler.wfile.flush()
+            except OSError:
+                pass
+
+    def send_progress(self, payload: dict[str, Any]) -> None:
+        self._write_event("progress", payload)
+
+    def send_result(self, payload: dict[str, Any]) -> None:
+        self._write_event("result", payload)
+        self._write_event("done", {})
+
+    def send_error(self, error: Any, *, status: int | None = None) -> None:
+        code = str(getattr(error, "code", None) or "outbox_error")
+        message = str(getattr(error, "message", None) or str(error) or code.replace("_", " "))
+        resolved_status = int(status or getattr(error, "status", 400) or 400)
+        self._write_event(
+            "error",
+            {
+                "ok": False,
+                "status": resolved_status,
+                "error": {"code": code, "message": message},
+            },
+        )
+        self._write_event("done", {})
 
 
 def send_outbox_error(handler: Any, error: Any, *, status: int | None = None) -> None:
@@ -363,6 +424,7 @@ def handle_outbox_think_turn(handler: Any, daemon: Any) -> None:
     outbox_cleanup = daemon._outbox_cleanup
     outbox_ideation = daemon._outbox_ideation
     store = handler._outbox_store()
+    sse = _OutboxSSEWriter(handler) if _wants_event_stream(handler) else None
     try:
         draft_id = outbox_store_cls.validate_id(payload.get("draft_id"), field="draft_id")
         req_provider = outbox_store_cls.validate_optional_provider(payload.get("provider"))
@@ -386,6 +448,9 @@ def handle_outbox_think_turn(handler: Any, daemon: Any) -> None:
             available_providers=available,
         )
         draft_dir = store.draft_directory(draft_id)
+        if sse is not None:
+            sse.open()
+            sse.send_progress({"phase": "starting", "step": 1, "provider": provider_id, "model": model, "message": "Preparing notebook context…"})
         display_label, reply = outbox_ideation.run_think_turn(
             provider_id=provider_id,
             model=model,
@@ -394,6 +459,7 @@ def handle_outbox_think_turn(handler: Any, daemon: Any) -> None:
             materials=materials,
             history=history,
             draft_dir=draft_dir,
+            progress_callback=sse.send_progress if sse is not None else None,
             pairdrop_path_resolver=handler._resolve_outbox_pairdrop_local_path,
         )
         now = outbox_store_cls._now_iso()
@@ -419,26 +485,35 @@ def handle_outbox_think_turn(handler: Any, daemon: Any) -> None:
             ],
         )
     except (outbox_store_err, outbox_cleanup.OutboxCleanupError, outbox_ideation.OutboxIdeationError) as error:
-        handler._send_outbox_error(error)
+        if sse is not None and sse.opened:
+            sse.send_error(error)
+        else:
+            handler._send_outbox_error(error)
         return
     except Exception:
         traceback.print_exc()
-        handler._send_outbox_error(RuntimeError("outbox_think_turn_failed"), status=500)
+        err = RuntimeError("outbox_think_turn_failed")
+        if sse is not None and sse.opened:
+            sse.send_error(err, status=500)
+        else:
+            handler._send_outbox_error(err, status=500)
         return
 
-    handler._send_json(
-        {
-            "ok": True,
-            "draft_id": draft_id,
-            "turn_id": turn_id,
-            "user_label": display_label,
-            "provider": provider_id,
-            "model": model,
-            "content": reply,
-            "created_at": now,
-            "think_path": persisted["think_path"],
-        }
-    )
+    response_payload = {
+        "ok": True,
+        "draft_id": draft_id,
+        "turn_id": turn_id,
+        "user_label": display_label,
+        "provider": provider_id,
+        "model": model,
+        "content": reply,
+        "created_at": now,
+        "think_path": persisted["think_path"],
+    }
+    if sse is not None and sse.opened:
+        sse.send_result(response_payload)
+    else:
+        handler._send_json(response_payload)
 
 
 def handle_outbox_think_compare(handler: Any, daemon: Any) -> None:
@@ -450,6 +525,7 @@ def handle_outbox_think_compare(handler: Any, daemon: Any) -> None:
     outbox_cleanup = daemon._outbox_cleanup
     outbox_ideation = daemon._outbox_ideation
     store = handler._outbox_store()
+    sse = _OutboxSSEWriter(handler) if _wants_event_stream(handler) else None
     try:
         draft_id = outbox_store_cls.validate_id(payload.get("draft_id"), field="draft_id")
         req_provider_a = outbox_store_cls.validate_optional_provider(payload.get("provider_a"))
@@ -491,6 +567,9 @@ def handle_outbox_think_compare(handler: Any, daemon: Any) -> None:
                 provider_b, model_b = provider_a, model_a
 
         draft_dir = store.draft_directory(draft_id)
+        if sse is not None:
+            sse.open()
+            sse.send_progress({"phase": "starting", "step": 1, "provider": provider_a, "message": "Comparing both models…"})
         display_label, side_a, side_b = outbox_ideation.run_think_compare(
             provider_a=provider_a,
             model_a=model_a,
@@ -501,6 +580,7 @@ def handle_outbox_think_compare(handler: Any, daemon: Any) -> None:
             materials=materials,
             history=history,
             draft_dir=draft_dir,
+            progress_callback=sse.send_progress if sse is not None else None,
             pairdrop_path_resolver=handler._resolve_outbox_pairdrop_local_path,
         )
         now = outbox_store_cls._now_iso()
@@ -520,25 +600,34 @@ def handle_outbox_think_compare(handler: Any, daemon: Any) -> None:
             ],
         )
     except (outbox_store_err, outbox_cleanup.OutboxCleanupError, outbox_ideation.OutboxIdeationError) as error:
-        handler._send_outbox_error(error)
+        if sse is not None and sse.opened:
+            sse.send_error(error)
+        else:
+            handler._send_outbox_error(error)
         return
     except Exception:
         traceback.print_exc()
-        handler._send_outbox_error(RuntimeError("outbox_think_compare_failed"), status=500)
+        err = RuntimeError("outbox_think_compare_failed")
+        if sse is not None and sse.opened:
+            sse.send_error(err, status=500)
+        else:
+            handler._send_outbox_error(err, status=500)
         return
 
-    handler._send_json(
-        {
-            "ok": True,
-            "draft_id": draft_id,
-            "comparison_id": comparison_id,
-            "user_label": display_label,
-            "side_a": side_a,
-            "side_b": side_b,
-            "created_at": now,
-            "think_path": persisted["think_path"],
-        }
-    )
+    response_payload = {
+        "ok": True,
+        "draft_id": draft_id,
+        "comparison_id": comparison_id,
+        "user_label": display_label,
+        "side_a": side_a,
+        "side_b": side_b,
+        "created_at": now,
+        "think_path": persisted["think_path"],
+    }
+    if sse is not None and sse.opened:
+        sse.send_result(response_payload)
+    else:
+        handler._send_json(response_payload)
 
 
 def handle_outbox_think_merge(handler: Any, daemon: Any) -> None:
@@ -550,6 +639,7 @@ def handle_outbox_think_merge(handler: Any, daemon: Any) -> None:
     outbox_cleanup = daemon._outbox_cleanup
     outbox_ideation = daemon._outbox_ideation
     store = handler._outbox_store()
+    sse = _OutboxSSEWriter(handler) if _wants_event_stream(handler) else None
     try:
         draft_id = outbox_store_cls.validate_id(payload.get("draft_id"), field="draft_id")
         prompt = outbox_store_cls.validate_text(
@@ -593,6 +683,9 @@ def handle_outbox_think_merge(handler: Any, daemon: Any) -> None:
             available_providers=available,
         )
         draft_dir = store.draft_directory(draft_id)
+        if sse is not None:
+            sse.open()
+            sse.send_progress({"phase": "starting", "step": 1, "provider": merge_provider, "model": merge_model, "message": "Synthesizing both perspectives…"})
         merged = outbox_ideation.run_think_merge(
             merge_provider=merge_provider,
             merge_model=merge_model,
@@ -606,6 +699,7 @@ def handle_outbox_think_merge(handler: Any, daemon: Any) -> None:
             materials=materials,
             history=history,
             draft_dir=draft_dir,
+            progress_callback=sse.send_progress if sse is not None else None,
             pairdrop_path_resolver=handler._resolve_outbox_pairdrop_local_path,
         )
         now = outbox_store_cls._now_iso()
@@ -624,25 +718,34 @@ def handle_outbox_think_merge(handler: Any, daemon: Any) -> None:
             ],
         )
     except (outbox_store_err, outbox_cleanup.OutboxCleanupError, outbox_ideation.OutboxIdeationError) as error:
-        handler._send_outbox_error(error)
+        if sse is not None and sse.opened:
+            sse.send_error(error)
+        else:
+            handler._send_outbox_error(error)
         return
     except Exception:
         traceback.print_exc()
-        handler._send_outbox_error(RuntimeError("outbox_think_merge_failed"), status=500)
+        err = RuntimeError("outbox_think_merge_failed")
+        if sse is not None and sse.opened:
+            sse.send_error(err, status=500)
+        else:
+            handler._send_outbox_error(err, status=500)
         return
 
-    handler._send_json(
-        {
-            "ok": True,
-            "draft_id": draft_id,
-            "turn_id": turn_id,
-            "provider": merge_provider,
-            "model": merge_model,
-            "content": merged,
-            "created_at": now,
-            "think_path": persisted["think_path"],
-        }
-    )
+    response_payload = {
+        "ok": True,
+        "draft_id": draft_id,
+        "turn_id": turn_id,
+        "provider": merge_provider,
+        "model": merge_model,
+        "content": merged,
+        "created_at": now,
+        "think_path": persisted["think_path"],
+    }
+    if sse is not None and sse.opened:
+        sse.send_result(response_payload)
+    else:
+        handler._send_json(response_payload)
 
 
 def handle_outbox_think_distill(handler: Any, daemon: Any) -> None:
@@ -655,6 +758,7 @@ def handle_outbox_think_distill(handler: Any, daemon: Any) -> None:
     outbox_ideation = daemon._outbox_ideation
     outbox_audio = daemon._outbox_audio_overview
     store = handler._outbox_store()
+    sse = _OutboxSSEWriter(handler) if _wants_event_stream(handler) else None
     try:
         draft_id = outbox_store_cls.validate_id(payload.get("draft_id"), field="draft_id")
         req_provider = outbox_store_cls.validate_optional_provider(payload.get("provider"))
@@ -683,12 +787,16 @@ def handle_outbox_think_distill(handler: Any, daemon: Any) -> None:
         )
         draft_dir = store.draft_directory(draft_id)
         if artifact_kind == "notebook_overview":
+            if sse is not None:
+                sse.open()
+                sse.send_progress({"phase": "starting", "step": 1, "provider": provider_id, "model": model, "message": "Summarizing notebook sources…"})
             overview = outbox_ideation.run_notebook_overview(
                 provider_id=provider_id,
                 model=model,
                 materials=materials,
                 draft_dir=draft_dir,
                 home_dir=daemon.HOME,
+                progress_callback=sse.send_progress if sse is not None else None,
                 pairdrop_path_resolver=handler._resolve_outbox_pairdrop_local_path,
             )
             persisted = store.record_notebook_overview(
@@ -700,27 +808,32 @@ def handle_outbox_think_distill(handler: Any, daemon: Any) -> None:
                 provider=provider_id,
                 model=model,
             )
-            handler._send_json(
-                {
-                    "ok": True,
-                    "draft_id": draft_id,
-                    "artifact_kind": "notebook_overview",
-                    "brief_text": persisted["overview_summary"],
-                    "title": persisted["title"],
-                    "overview_summary": persisted["overview_summary"],
-                    "suggested_prompts": persisted["suggested_prompts"],
-                    "source_summaries": persisted["source_summaries"],
-                    "provider": provider_id,
-                    "model": model,
-                    "distilled_at": persisted["distilled_at"],
-                    "library_path": persisted["library_path"],
-                }
-            )
+            overview_payload = {
+                "ok": True,
+                "draft_id": draft_id,
+                "artifact_kind": "notebook_overview",
+                "brief_text": persisted["overview_summary"],
+                "title": persisted["title"],
+                "overview_summary": persisted["overview_summary"],
+                "suggested_prompts": persisted["suggested_prompts"],
+                "source_summaries": persisted["source_summaries"],
+                "provider": provider_id,
+                "model": model,
+                "distilled_at": persisted["distilled_at"],
+                "library_path": persisted["library_path"],
+            }
+            if sse is not None and sse.opened:
+                sse.send_result(overview_payload)
+            else:
+                handler._send_json(overview_payload)
             return
 
         if artifact_kind == "audio_overview":
             if outbox_audio is None:
                 raise RuntimeError("outbox_audio_overview_unavailable")
+            if sse is not None:
+                sse.open()
+                sse.send_progress({"phase": "starting", "step": 1, "provider": provider_id, "model": model, "message": "Writing spoken Audio Overview script…"})
             audio_result = outbox_audio.run_audio_overview(
                 provider_id=provider_id,
                 model=model,
@@ -731,6 +844,8 @@ def handle_outbox_think_distill(handler: Any, daemon: Any) -> None:
                 focus_instruction=focus_instruction,
                 pairdrop_path_resolver=handler._resolve_outbox_pairdrop_local_path,
             )
+            if sse is not None and sse.opened:
+                sse.send_progress({"phase": "packaging", "step": 3, "provider": provider_id, "model": model, "message": "Staging Audio Overview for iPhone…"})
             pairdrop_file_id: str | None = None
             try:
                 pd_store = handler._pairdrop_store()
@@ -750,24 +865,29 @@ def handle_outbox_think_distill(handler: Any, daemon: Any) -> None:
                 pairdrop_file_id = None
 
             distilled_at = outbox_store_cls._now_iso()
-            handler._send_json(
-                {
-                    "ok": True,
-                    "draft_id": draft_id,
-                    "artifact_kind": "audio_overview",
-                    "title": audio_result["title"],
-                    "brief_text": audio_result["script_markdown"],
-                    "pairdrop_file_id": pairdrop_file_id,
-                    "audio_duration_seconds": audio_result["duration_seconds"],
-                    "tts_engine": audio_result["tts_engine"],
-                    "provider": provider_id,
-                    "model": model,
-                    "distilled_at": distilled_at,
-                    "library_path": f"{store.display_root}/{draft_id}",
-                }
-            )
+            audio_payload = {
+                "ok": True,
+                "draft_id": draft_id,
+                "artifact_kind": "audio_overview",
+                "title": audio_result["title"],
+                "brief_text": audio_result["script_markdown"],
+                "pairdrop_file_id": pairdrop_file_id,
+                "audio_duration_seconds": audio_result["duration_seconds"],
+                "tts_engine": audio_result["tts_engine"],
+                "provider": provider_id,
+                "model": model,
+                "distilled_at": distilled_at,
+                "library_path": f"{store.display_root}/{draft_id}",
+            }
+            if sse is not None and sse.opened:
+                sse.send_result(audio_payload)
+            else:
+                handler._send_json(audio_payload)
             return
 
+        if sse is not None:
+            sse.open()
+            sse.send_progress({"phase": "starting", "step": 1, "provider": provider_id, "model": model, "message": f"Preparing {artifact_kind.replace('_', ' ')}…"})
         output_text = outbox_ideation.run_think_distill_brief(
             provider_id=provider_id,
             model=model,
@@ -776,6 +896,7 @@ def handle_outbox_think_distill(handler: Any, daemon: Any) -> None:
             draft_dir=draft_dir,
             artifact_kind=artifact_kind,
             focus_instruction=focus_instruction,
+            progress_callback=sse.send_progress if sse is not None else None,
             pairdrop_path_resolver=handler._resolve_outbox_pairdrop_local_path,
         )
         if artifact_kind == "brief":
@@ -791,22 +912,31 @@ def handle_outbox_think_distill(handler: Any, daemon: Any) -> None:
             library_path = f"{store.display_root}/{draft_id}"
             distilled_at = outbox_store_cls._now_iso()
     except (outbox_store_err, outbox_cleanup.OutboxCleanupError, outbox_ideation.OutboxIdeationError) as error:
-        handler._send_outbox_error(error)
+        if sse is not None and sse.opened:
+            sse.send_error(error)
+        else:
+            handler._send_outbox_error(error)
         return
     except Exception:
         traceback.print_exc()
-        handler._send_outbox_error(RuntimeError("outbox_think_distill_failed"), status=500)
+        err = RuntimeError("outbox_think_distill_failed")
+        if sse is not None and sse.opened:
+            sse.send_error(err, status=500)
+        else:
+            handler._send_outbox_error(err, status=500)
         return
 
-    handler._send_json(
-        {
-            "ok": True,
-            "draft_id": draft_id,
-            "artifact_kind": artifact_kind,
-            "brief_text": output_text,
-            "provider": provider_id,
-            "model": model,
-            "distilled_at": distilled_at,
-            "library_path": library_path,
-        }
-    )
+    final_payload = {
+        "ok": True,
+        "draft_id": draft_id,
+        "artifact_kind": artifact_kind,
+        "brief_text": output_text,
+        "provider": provider_id,
+        "model": model,
+        "distilled_at": distilled_at,
+        "library_path": library_path,
+    }
+    if sse is not None and sse.opened:
+        sse.send_result(final_payload)
+    else:
+        handler._send_json(final_payload)

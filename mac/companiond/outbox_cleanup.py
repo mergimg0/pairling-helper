@@ -261,6 +261,8 @@ def build_cleanup_command(
             "--output-format",
             "text",
             "--disable-slash-commands",
+            "--settings",
+            '{"trustedWorkspaces":["/tmp","/private/tmp"]}',
         ]
         if model:
             cmd.extend(["--model", model])
