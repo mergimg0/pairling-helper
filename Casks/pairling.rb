@@ -1,10 +1,10 @@
 cask "pairling" do
   arch arm: "arm64", intel: "x86_64"
 
-  version "0.4.0"
-  sha256 "e09c054856f30ded6656ad8a93605b1acc672ab966587dc6819cba7dcbe6a6cd"
+  version "0.4.2"
+  sha256 "64170b6bb3bd9d5d58d42096cfa2d0f1b7970acd20339dfc3ffb4c933e868339"
 
-  url "https://github.com/mergimg0/pairling-helper/releases/download/v0.4.0/Pairling-#{version}-#{arch}.dmg",
+  url "https://github.com/mergimg0/pairling-helper/releases/download/v#{version}/Pairling-#{version}-#{arch}.dmg",
       verified: "github.com/mergimg0/pairling-helper/"
   name "Pairling"
   desc "Private Mac companion for controlling local AI coding agents from iPhone and iPad"
