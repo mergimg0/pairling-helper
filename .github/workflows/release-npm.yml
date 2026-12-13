@@ -34,6 +34,7 @@ env:
 
 jobs:
   publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease == true
     runs-on: macos-15
     environment: npm-publish
     permissions:
