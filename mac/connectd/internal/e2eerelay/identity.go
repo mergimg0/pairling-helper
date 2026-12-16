@@ -31,7 +31,9 @@ type persistedIdentity struct {
 }
 
 // LoadOrCreateIdentity loads `<dir>/e2ee-identity.json` or generates and
-// atomically persists a new 0600 X25519 identity when absent.
+// atomically persists a new 0600 X25519 identity only when the file does not
+// exist. Any read, permission, or decode failure fails closed without rotating
+// or overwriting an existing identity file.
 func LoadOrCreateIdentity(dir string) (*Identity, error) {
 	cleanDir := strings.TrimSpace(dir)
 	if cleanDir == "" {
@@ -41,10 +43,16 @@ func LoadOrCreateIdentity(dir string) (*Identity, error) {
 		return nil, fmt.Errorf("create e2ee identity dir: %w", err)
 	}
 	path := filepath.Join(cleanDir, identityFileName)
-	if raw, err := os.ReadFile(path); err == nil {
-		if id, parseErr := decodePersistedIdentity(raw); parseErr == nil {
-			return id, nil
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		id, parseErr := decodePersistedIdentity(raw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("decode e2ee identity %s: %w", path, parseErr)
 		}
+		return id, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read e2ee identity %s: %w", path, err)
 	}
 
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -70,23 +78,61 @@ func LoadOrCreateIdentity(dir string) (*Identity, error) {
 	}
 	encoded = append(encoded, '\n')
 
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, encoded, 0o600); err != nil {
-		return nil, fmt.Errorf("write e2ee identity temp: %w", err)
-	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return nil, fmt.Errorf("commit e2ee identity: %w", err)
+	if err := writeFileAtomic0600(cleanDir, path, ".e2ee-identity-*.tmp", encoded); err != nil {
+		return nil, fmt.Errorf("persist e2ee identity: %w", err)
 	}
 	return &Identity{
 		PrivateKey:   priv,
 		PublicKeyB64: pubB64,
 		StreamToken:  tokenHex,
 	}, nil
+}
+
+func writeFileAtomic0600(dir, targetPath, pattern string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	cleanup = false
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync parent dir: %w", err)
+	}
+	return nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func decodePersistedIdentity(raw []byte) (*Identity, error) {

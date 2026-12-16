@@ -9,25 +9,11 @@ through status/audit responses.
 
 from __future__ import annotations
 
-import json
-import math
-import os
-import stat
-import base64
-import copy
-import email.utils
-import fcntl
-import hashlib
-import hmac
-import subprocess
-import tempfile
-import threading
-import time
-import urllib.error
-import urllib.request
-import uuid
+import base64, copy, email.utils, fcntl, hashlib, hmac, json, math, os, stat, subprocess, tempfile, threading, time, urllib.error, urllib.request, uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
+import runtime_observability as _runtime_obs
 
 try:
     from cryptography.hazmat.primitives import hashes, serialization
@@ -80,6 +66,10 @@ OUTBOX_ACTIVE_STATES = {"pending", "sending", "credential_blocked"}
 OUTBOX_ACTIVE_GLOBAL_LIMIT = 256
 OUTBOX_ACTIVE_DEVICE_LIMIT = 128
 OUTBOX_ACTIVE_RETENTION_SECONDS = 24 * 60 * 60
+OUTBOX_CREDENTIAL_BLOCKED_MAX_ATTEMPTS = 3
+OUTBOX_CREDENTIAL_BLOCKED_RETENTION_SECONDS = 30 * 60
+OUTBOX_LIVE_ACTIVITY_CREDENTIAL_BLOCKED_MAX_ATTEMPTS = 1
+OUTBOX_LIVE_ACTIVITY_CREDENTIAL_BLOCKED_RETENTION_SECONDS = 5 * 60
 RELAY_RESPONSE_MAX_BYTES = 64 * 1024
 RELAY_NONTERMINAL_STATES = frozenset({"queued", "pending", "sending", "credential_blocked"})
 
@@ -1408,6 +1398,123 @@ class PairlingPushDispatcher:
                 cleaned += 1
         return cleaned
 
+    @staticmethod
+    def _credential_blocked_limits(push_type: str | None) -> tuple[int, float]:
+        if str(push_type or "") == "liveactivity":
+            return (
+                OUTBOX_LIVE_ACTIVITY_CREDENTIAL_BLOCKED_MAX_ATTEMPTS,
+                float(OUTBOX_LIVE_ACTIVITY_CREDENTIAL_BLOCKED_RETENTION_SECONDS),
+            )
+        return (
+            OUTBOX_CREDENTIAL_BLOCKED_MAX_ATTEMPTS,
+            float(OUTBOX_CREDENTIAL_BLOCKED_RETENTION_SECONDS),
+        )
+
+    def _coalesce_live_activity_outbox(
+        self,
+        data: dict[str, Any],
+        *,
+        device_id: str,
+        route: str,
+        token_hash: str | None,
+        target_activity_id: str | None,
+        keep_event_id: str,
+        now: float,
+        delete_secrets: bool = True,
+    ) -> int:
+        coalesced = 0
+        payload_keys: list[str] = []
+        for item in data.setdefault("delivery_outbox", []):
+            if (
+                not isinstance(item, dict)
+                or item.get("device_id") != device_id
+                or item.get("push_type") != "liveactivity"
+                or item.get("state") not in OUTBOX_ACTIVE_STATES
+                or item.get("event_id") == keep_event_id
+            ):
+                continue
+            same_route = bool(route) and item.get("route") == route
+            same_token = bool(token_hash) and item.get("token_hash") == token_hash
+            same_activity = (
+                bool(target_activity_id)
+                and item.get("target_activity_id") == target_activity_id
+            )
+            if not (same_route or same_token or same_activity):
+                continue
+            item["state"] = "superseded"
+            item["last_outcome"] = "superseded_by_newer_live_activity"
+            item["next_attempt_at"] = None
+            item["locked_at"] = None
+            item["lock_id"] = None
+            item["updated_at"] = now
+            retry_key = str(item.get("retry_payload_key") or "")
+            if delete_secrets and retry_key:
+                payload_keys.append(retry_key)
+                item["retry_payload_present"] = False
+            elif not retry_key:
+                item["retry_payload_present"] = False
+            coalesced += 1
+        if delete_secrets and payload_keys and self.secret_path.exists():
+            for retry_key in payload_keys:
+                self._delete_retry_payload(retry_key)
+        if coalesced:
+            self._prune_terminal_outbox(data)
+        return coalesced
+
+    def _self_heal_stuck_outbox_on_load(self, data: dict[str, Any]) -> bool:
+        now = float(self.now_fn())
+        repaired = self._expire_active_outbox_current(data, now=now) > 0
+        # Collapse any accumulated duplicate active liveactivity rows per (device_id, route),
+        # keeping only the most recently updated row for each Live Activity stream.
+        latest_by_stream: dict[tuple[str, str], tuple[float, int]] = {}
+        rows = data.setdefault("delivery_outbox", [])
+        for idx, row in enumerate(rows):
+            if (
+                not isinstance(row, dict)
+                or row.get("push_type") != "liveactivity"
+                or row.get("state") not in OUTBOX_ACTIVE_STATES
+            ):
+                continue
+            device_id = str(row.get("device_id") or "")
+            route = str(row.get("route") or row.get("target_activity_id") or row.get("token_hash") or "")
+            if not device_id or not route:
+                continue
+            try:
+                stamp = float(row.get("updated_at") or row.get("created_at") or 0.0)
+            except (TypeError, ValueError):
+                stamp = 0.0
+            key = (device_id, route)
+            prev = latest_by_stream.get(key)
+            if prev is None or (stamp, idx) >= prev:
+                latest_by_stream[key] = (stamp, idx)
+        superseded = 0
+        for idx, row in enumerate(rows):
+            if (
+                not isinstance(row, dict)
+                or row.get("push_type") != "liveactivity"
+                or row.get("state") not in OUTBOX_ACTIVE_STATES
+            ):
+                continue
+            device_id = str(row.get("device_id") or "")
+            route = str(row.get("route") or row.get("target_activity_id") or row.get("token_hash") or "")
+            if not device_id or not route:
+                continue
+            winner = latest_by_stream.get((device_id, route))
+            if winner is not None and winner[1] != idx:
+                row["state"] = "superseded"
+                row["last_outcome"] = "superseded_by_newer_live_activity"
+                row["next_attempt_at"] = None
+                row["locked_at"] = None
+                row["lock_id"] = None
+                if not row.get("retry_payload_key"):
+                    row["retry_payload_present"] = False
+                row["updated_at"] = now
+                superseded += 1
+        if superseded:
+            repaired = True
+            self._prune_terminal_outbox(data)
+        return repaired
+
     def _expire_active_outbox_current(self, data: dict[str, Any], *, now: float | None = None) -> int:
         current = self.now_fn() if now is None else float(now)
         expired = 0
@@ -1417,18 +1524,34 @@ class PairlingPushDispatcher:
                 or row.get("state") not in OUTBOX_ACTIVE_STATES
             ):
                 continue
+            state = str(row.get("state") or "")
+            push_type = str(row.get("push_type") or "")
+            max_attempts, cred_retention = self._credential_blocked_limits(push_type)
+            retention_seconds = (
+                cred_retention
+                if state == "credential_blocked"
+                else float(OUTBOX_ACTIVE_RETENTION_SECONDS)
+            )
+            created_at: float | None = None
             try:
-                created_at = float(row.get("created_at"))
+                if row.get("created_at") is not None:
+                    created_at = float(row.get("created_at"))
             except (TypeError, ValueError):
-                continue
-            if current < created_at + OUTBOX_ACTIVE_RETENTION_SECONDS:
+                created_at = None
+            time_expired = created_at is not None and current >= created_at + retention_seconds
+            attempt_count = int(row.get("attempt_count") or 0)
+            attempts_exhausted = state == "credential_blocked" and attempt_count >= max_attempts
+            if not time_expired and not attempts_exhausted:
                 continue
             row["state"] = "dead_letter"
-            row["last_outcome"] = (
-                "relay_delivery_expired"
-                if row.get("provider_mode") == "relay"
-                else "credential_delivery_expired"
-            )
+            if time_expired:
+                row["last_outcome"] = (
+                    "relay_delivery_expired"
+                    if row.get("provider_mode") == "relay"
+                    else "credential_delivery_expired"
+                )
+            else:
+                row["last_outcome"] = "credential_blocked_retry_exhausted"
             row["next_attempt_at"] = None
             row["locked_at"] = None
             row["lock_id"] = None
@@ -1484,11 +1607,23 @@ class PairlingPushDispatcher:
             public_identities.add(ident)
             state = str(row.get("state") or "")
             if state in OUTBOX_ACTIVE_STATES:
+                push_type = str(row.get("push_type") or "")
+                max_attempts, cred_retention = self._credential_blocked_limits(push_type)
+                retention_seconds = (
+                    cred_retention
+                    if state == "credential_blocked"
+                    else float(OUTBOX_ACTIVE_RETENTION_SECONDS)
+                )
                 try:
                     created_at = float(row.get("created_at"))
                 except (TypeError, ValueError):
                     created_at = now
-                if now >= created_at + OUTBOX_ACTIVE_RETENTION_SECONDS:
+                if now >= created_at + retention_seconds:
+                    return False
+                if (
+                    state == "credential_blocked"
+                    and int(row.get("attempt_count") or 0) >= max_attempts
+                ):
                     return False
                 next_attempt_at = row.get("next_attempt_at")
                 if (
@@ -1990,6 +2125,18 @@ class PairlingPushDispatcher:
             "events": events[-bounded:],
             "updated_at": payload.get("updated_at"),
         }
+
+    def health_axis(self) -> Mapping[str, object]:
+        payload = self._read()
+        return _runtime_obs.to_payload_push_health_axis(
+            contract_version=PUSH_HEALTH_CONTRACT_VERSION,
+            provider=self._provider_status(),
+            outbox=payload.get("delivery_outbox", []) or (),
+            deliveries=payload.get("deliveries", []) or (),
+            device_count=len(payload.get("devices", []) or ()),
+            ok_outcomes=frozenset(PUSH_HEALTH_OK_OUTCOMES),
+            neutral_outcomes=frozenset(PUSH_HEALTH_NEUTRAL_OUTCOMES),
+        )
 
     def drop_device(self, *, device_id: str, reason: str = "revoked") -> dict[str, Any]:
         """Remove a device's push registration and secrets entirely.
@@ -2685,7 +2832,7 @@ class PairlingPushDispatcher:
                 state=self._state_for_outcome(
                     sent=sent,
                     outcome=outcome,
-                    delivery_extra=delivery_extra,
+                    delivery_extra={**delivery_extra, "push_type": "alert"},
                 ),
                 increment_attempt=False,
                 metadata=context["metadata"],
@@ -3272,7 +3419,7 @@ class PairlingPushDispatcher:
                 state=self._state_for_outcome(
                     sent=sent,
                     outcome=outcome,
-                    delivery_extra=delivery_extra,
+                    delivery_extra={**delivery_extra, "push_type": "liveactivity"},
                 ),
                 increment_attempt=False,
                 metadata=context["metadata"],
@@ -3424,6 +3571,16 @@ class PairlingPushDispatcher:
             push_type=push_type,
         )
         if row is None:
+            if push_type == "liveactivity":
+                self._coalesce_live_activity_outbox(
+                    data,
+                    device_id=device_id,
+                    route=route,
+                    token_hash=token_hash,
+                    target_activity_id=target_activity_id,
+                    keep_event_id=event_id,
+                    now=now,
+                )
             active_rows = [
                 item
                 for item in data.setdefault("delivery_outbox", [])
@@ -3536,6 +3693,7 @@ class PairlingPushDispatcher:
                 "attempt_count": attempt_count,
                 "created_at": row.get("created_at"),
                 "provider_mode": row.get("provider_mode"),
+                "push_type": row.get("push_type"),
             },
         )
         now = self.now_fn()
@@ -3589,10 +3747,14 @@ class PairlingPushDispatcher:
         if delivery_extra.get("invalid_token"):
             return "invalidated"
         if outcome == "credential_blocked":
-            if delivery_extra.get("provider_mode") == "relay":
-                created_at = float(delivery_extra.get("created_at") or self.now_fn())
-                if self.now_fn() >= created_at + OUTBOX_ACTIVE_RETENTION_SECONDS:
-                    return "dead_letter"
+            push_type = str(delivery_extra.get("push_type") or "")
+            max_attempts, retention_seconds = self._credential_blocked_limits(push_type)
+            attempt_count = int(delivery_extra.get("attempt_count") or 0)
+            if push_type == "liveactivity" or attempt_count >= max_attempts:
+                return "dead_letter"
+            created_at = float(delivery_extra.get("created_at") or self.now_fn())
+            if self.now_fn() >= created_at + retention_seconds:
+                return "dead_letter"
             return "credential_blocked"
         if outcome in RELAY_NONTERMINAL_STATES:
             created_at = float(delivery_extra.get("created_at") or self.now_fn())
@@ -3612,6 +3774,14 @@ class PairlingPushDispatcher:
             "relay_pair_secret_missing",
             "relay_url_missing",
         }:
+            push_type = str(delivery_extra.get("push_type") or "")
+            max_attempts, retention_seconds = self._credential_blocked_limits(push_type)
+            attempt_count = int(delivery_extra.get("attempt_count") or 0)
+            if attempt_count >= max_attempts:
+                return "dead_letter"
+            created_at = float(delivery_extra.get("created_at") or self.now_fn())
+            if self.now_fn() >= created_at + retention_seconds:
+                return "dead_letter"
             return "credential_blocked"
         return "dead_letter"
 
@@ -3816,6 +3986,8 @@ class PairlingPushDispatcher:
         data.setdefault("deliveries", [])
         repaired = self._rehydrate_registry_from_quarantine_backup(data)
         if self._quarantine_malformed_registry_records(data):
+            repaired = True
+        if self._self_heal_stuck_outbox_on_load(data):
             repaired = True
         if repaired:
             data["updated_at"] = self.now_fn()
@@ -4421,6 +4593,10 @@ ALERT_PAIRLING_EXTRA_KEYS = frozenset({
     "health_summary",
     "mac_install_id",
     "request_nonce",
+    "wait_id",
+    "permission_tool",
+    "permission_risk",
+    "urgent_bypass_snooze",
     "authorization_contract",
     "authorization_control",
     "authorization_device_id",

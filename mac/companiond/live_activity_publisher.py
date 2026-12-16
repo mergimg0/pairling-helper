@@ -20,6 +20,21 @@ from typing import Any, Callable, Iterator
 from push_event_catalog import build_push_event, live_activity_content_state, live_activity_payload
 
 
+BACKOFF_SCHEDULE_SECONDS: tuple[float, ...] = (60.0, 120.0, 300.0)
+ERROR_LOG_INTERVAL_SECONDS: float = 60.0
+_BACKOFF_ERROR_CODES = frozenset({"push_outbox_capacity", "credential_blocked"})
+
+
+def _is_backoff_exception(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and code in _BACKOFF_ERROR_CODES:
+        return True
+    if type(exc).__name__ == "PushDispatcherError":
+        return True
+    text = str(exc)
+    return "push_outbox_capacity" in text or "credential_blocked" in text
+
+
 class LiveActivityTurnStatePublisher:
     def __init__(
         self,
@@ -32,7 +47,10 @@ class LiveActivityTurnStatePublisher:
         poll_interval: float = 1.0,
         failed_retry_interval: float = 30.0,
         token_update_interval: float = 15.0,
+        background_activity_fn: Callable[[str], dict[str, Any] | None] | None = None,
         logger: Callable[[str], None] | None = None,
+        backoff_schedule: tuple[float, ...] = BACKOFF_SCHEDULE_SECONDS,
+        error_log_interval: float = ERROR_LOG_INTERVAL_SECONDS,
     ) -> None:
         self.turn_state_dir = turn_state_dir
         self.push_dispatcher = push_dispatcher
@@ -42,10 +60,15 @@ class LiveActivityTurnStatePublisher:
         self.poll_interval = poll_interval
         self.failed_retry_interval = failed_retry_interval
         self.token_update_interval = token_update_interval
+        self.background_activity_fn = background_activity_fn
         self.logger = logger
+        self._backoff_schedule = tuple(backoff_schedule) or BACKOFF_SCHEDULE_SECONDS
+        self._error_log_interval = max(0.0, float(error_log_interval))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_attempts: dict[tuple[str, str], dict[str, Any]] = {}
+        self._device_backoff: dict[str, dict[str, Any]] = {}
+        self._error_log_state: dict[str, dict[str, Any]] = {}
         self._attempts_lock = threading.RLock()
         self._key_locks_guard = threading.Lock()
         self._key_locks: dict[tuple[str, str], threading.Lock] = {}
@@ -70,25 +93,34 @@ class LiveActivityTurnStatePublisher:
             try:
                 self.scan_once()
             except Exception as exc:  # pragma: no cover - defensive daemon boundary.
-                self._log(f"live activity publisher scan failed: {type(exc).__name__}: {exc}")
+                self._log_error(
+                    f"scan:{type(exc).__name__}",
+                    f"live activity publisher scan failed: {type(exc).__name__}: {exc}",
+                )
             self.sleep_fn(self.poll_interval)
 
     def scan_once(self) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         active = self._active_live_activities()
         seen_keys = {(item["device_id"], item["session_id"]) for item in active}
+        seen_devices = {item["device_id"] for item in active}
         with self._attempts_lock:
             for key in list(self._last_attempts):
                 if key not in seen_keys:
                     self._last_attempts.pop(key, None)
+            for device_id in list(self._device_backoff):
+                if device_id not in seen_devices:
+                    self._device_backoff.pop(device_id, None)
 
         for item in active:
             try:
                 result = self._publish_for_activity(item)
             except Exception as exc:  # noqa: BLE001 - one device must not starve the rest
-                self._log(
+                err_code = getattr(exc, "code", None)
+                self._log_error(
+                    f"deliver:{item['device_id']}:{item['session_id']}:{type(exc).__name__}:{err_code or str(exc)}",
                     f"live activity delivery failed for {item['device_id']}/{item['session_id']}: "
-                    f"{type(exc).__name__}: {exc}"
+                    f"{type(exc).__name__}: {exc}",
                 )
                 continue
             if result is not None:
@@ -111,9 +143,11 @@ class LiveActivityTurnStatePublisher:
             try:
                 result = self._publish_state_to_activity(item, state_payload)
             except Exception as exc:  # noqa: BLE001 - one device must not starve the rest
-                self._log(
+                err_code = getattr(exc, "code", None)
+                self._log_error(
+                    f"deliver:{item['device_id']}:{item['session_id']}:{type(exc).__name__}:{err_code or str(exc)}",
                     f"live activity delivery failed for {item['device_id']}/{item['session_id']}: "
-                    f"{type(exc).__name__}: {exc}"
+                    f"{type(exc).__name__}: {exc}",
                 )
                 continue
             if result is not None:
@@ -124,7 +158,10 @@ class LiveActivityTurnStatePublisher:
         try:
             status = self.push_dispatcher.status()
         except Exception as exc:
-            self._log(f"push status unavailable for live activity publisher: {type(exc).__name__}: {exc}")
+            self._log_error(
+                f"status:{type(exc).__name__}:{exc}",
+                f"push status unavailable for live activity publisher: {type(exc).__name__}: {exc}",
+            )
             return []
         if not _provider_can_deliver(status):
             return []
@@ -178,6 +215,9 @@ class LiveActivityTurnStatePublisher:
             })
             now = float(self.now_fn())
             with self._attempts_lock:
+                backoff = self._device_backoff.get(item["device_id"])
+                if backoff and now < float(backoff.get("until") or 0.0):
+                    return None
                 previous = self._last_attempts.get(key)
             if previous and previous.get("signature") == signature:
                 if previous.get("ok"):
@@ -200,8 +240,14 @@ class LiveActivityTurnStatePublisher:
                     device_id=item["device_id"],
                     payload=payload,
                 )
-            except Exception:
+            except Exception as exc:
                 with self._attempts_lock:
+                    if _is_backoff_exception(exc):
+                        self._record_device_backoff_locked(
+                            item["device_id"],
+                            now=now,
+                            reason=str(getattr(exc, "code", None) or type(exc).__name__),
+                        )
                     self._last_attempts[key] = {
                         "signature": signature,
                         "visible": signature_visible,
@@ -216,6 +262,14 @@ class LiveActivityTurnStatePublisher:
             ).strip()
             ok = bool(delivery.get("ok")) or delivery_outcome in {"queued", "pending", "sending"}
             with self._attempts_lock:
+                if ok:
+                    self._device_backoff.pop(item["device_id"], None)
+                elif delivery_outcome in _BACKOFF_ERROR_CODES:
+                    self._record_device_backoff_locked(
+                        item["device_id"],
+                        now=now,
+                        reason=delivery_outcome,
+                    )
                 self._last_attempts[key] = {
                     "signature": signature,
                     "visible": signature_visible,
@@ -225,6 +279,17 @@ class LiveActivityTurnStatePublisher:
                     "registration_id": item.get("registration_id"),
                 }
             return delivery
+
+    def _record_device_backoff_locked(self, device_id: str, *, now: float, reason: str) -> float:
+        entry = self._device_backoff.get(device_id) or {"failures": 0}
+        failures = int(entry.get("failures") or 0)
+        delay = self._backoff_schedule[min(failures, len(self._backoff_schedule) - 1)]
+        self._device_backoff[device_id] = {
+            "failures": failures + 1,
+            "until": now + delay,
+            "reason": reason,
+        }
+        return delay
 
     @contextmanager
     def _key_lock(self, key: tuple[str, str]) -> Iterator[None]:
@@ -271,14 +336,30 @@ class LiveActivityTurnStatePublisher:
         raw_state = str(payload.get("state") or "starting").strip().lower()
         raw_event = str(payload.get("event") or "").strip().lower()
         done = raw_state in {"idle", "done", "completed"} or raw_event in {"stop", "session_end"}
-        state = "done" if done else _activity_state(raw_state)
+        bg_summary: dict[str, Any] | None = None
+        if done and self.background_activity_fn is not None:
+            try:
+                candidate = self.background_activity_fn(session_id)
+                if isinstance(candidate, dict) and int(candidate.get("active_ephemeral_count") or 0) > 0:
+                    bg_summary = candidate
+            except Exception:
+                bg_summary = None
+        if bg_summary is not None:
+            done = False
+            state = "waiting"
+        else:
+            state = "done" if done else _activity_state(raw_state)
         tool = _bounded_optional(payload.get("tool"), 80)
         effort = _bounded_optional(payload.get("effort"), 40)
         tokens = _optional_int(payload.get("tokens", payload.get("total_tokens")))
         last_update = _optional_float(payload.get("last_update")) or float(self.now_fn())
         freshness = max(0, int(float(self.now_fn()) - last_update))
         kind = _catalog_kind_for_state(state)
-        current_step = _current_step_for_state(state, tool, payload)
+        if state == "waiting" and bg_summary is not None:
+            bg_primary = _bounded_optional(bg_summary.get("primary_label") or bg_summary.get("summary"), 60)
+            current_step = f"Waiting: {bg_primary}"[:60] if bg_primary else "Waiting on background task"
+        else:
+            current_step = _current_step_for_state(state, tool, payload)
         event = build_push_event(
             kind=kind,
             source="turn-state",
@@ -337,6 +418,24 @@ class LiveActivityTurnStatePublisher:
         new_tokens = new.pop("tokens", None)
         return prior == new and prior_tokens != new_tokens
 
+    def _log_error(self, key: str, message: str) -> None:
+        now = float(self.now_fn())
+        with self._attempts_lock:
+            state = self._error_log_state.get(key)
+            if (
+                state is not None
+                and self._error_log_interval > 0
+                and (now - float(state.get("logged_at") or 0.0)) < self._error_log_interval
+            ):
+                state["suppressed"] = int(state.get("suppressed") or 0) + 1
+                return
+            suppressed = int(state.get("suppressed") or 0) if state is not None else 0
+            if len(self._error_log_state) >= 128 and key not in self._error_log_state:
+                self._error_log_state.clear()
+            self._error_log_state[key] = {"logged_at": now, "suppressed": 0}
+        suffix = f" (suppressed {suppressed} repeated errors)" if suppressed > 0 else ""
+        self._log(message + suffix)
+
     def _log(self, message: str) -> None:
         if self.logger:
             self.logger(message)
@@ -346,7 +445,7 @@ def _parse_session_ref(session_id: str) -> tuple[str, str]:
     text = str(session_id or "").strip()
     if ":" in text:
         provider, native_id = text.split(":", 1)
-        if provider in {"claude", "codex"}:
+        if provider and native_id and re.fullmatch(r"[a-z][a-z0-9_-]*", provider):
             return provider, native_id
     return "claude", text
 
@@ -357,7 +456,7 @@ def _provider_can_deliver(status: dict[str, Any]) -> bool:
 
 
 def _activity_state(state: str) -> str:
-    if state in {"starting", "thinking", "tool", "responding", "attention", "stale", "done", "failed", "idle"}:
+    if state in {"starting", "thinking", "tool", "responding", "waiting", "attention", "stale", "done", "failed", "idle"}:
         return state
     return "starting"
 
@@ -373,6 +472,8 @@ def _attention_level(state: str) -> str | None:
 def _catalog_kind_for_state(state: str) -> str:
     if state == "done":
         return "turn_result"
+    if state == "waiting":
+        return "waiting_background"
     if state == "failed":
         return "turn_failed"
     if state == "attention":
@@ -386,6 +487,8 @@ def _current_step_for_state(state: str, tool: str | None, payload: dict[str, Any
     explicit = _bounded_optional(payload.get("current_step"), 60)
     if explicit:
         return explicit
+    if state == "waiting":
+        return "Waiting on background task"
     if state == "tool" and tool:
         return f"Running {tool}"[:60]
     if state == "responding":
@@ -398,6 +501,8 @@ def _current_step_for_state(state: str, tool: str | None, payload: dict[str, Any
 def _verb_for_state(state: str, tool: str | None) -> str:
     if state == "done":
         return "Done"
+    if state == "waiting":
+        return "Waiting"
     if state == "attention":
         return "Review"
     if state == "failed":

@@ -28,6 +28,7 @@ IPHONE_TIMEOUT_MS_DEFAULT = 2_500
 IPHONE_TIMEOUT_MS_MAX = 5_000
 FAST_VIBE_CHECK_TIMEOUT_SECONDS = max(1, min(int(os.environ.get("PAIRLING_FAST_VIBE_TIMEOUT_SECONDS", "6")), 9))
 WORKER_LEASE_SECONDS = 60
+WORKER_IDLE_SUPERSEDE_SECONDS = 5.0
 REVOKED_WORKER_TTL_SECONDS = 10 * 60
 COMPLETION_TOMBSTONE_TTL_SECONDS = 10 * 60
 MAX_TRACKED_PHONE_DEVICES = 64
@@ -185,7 +186,9 @@ class PhoneToolWorkQueue:
         self._results: dict[str, ToolResult] = {}
         self._pollers: dict[str, dict[str, Any]] = {}
         self._active_workers: dict[str, dict[str, Any]] = {}
+        self._active_waiter_counts: dict[tuple[str, str], int] = {}
         self._revoked_workers: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._revoked_reasons: dict[tuple[str, str], str] = {}
         self._completion_tombstones: OrderedDict[str, float] = OrderedDict()
 
     @staticmethod
@@ -226,12 +229,27 @@ class PhoneToolWorkQueue:
                 return False
             # Replacement is a compare-and-swap against the worker lifecycle
             # remembered by the phone. A delayed start for an older lifecycle
-            # cannot replace a newer worker merely because its request arrived
-            # last.
+            # cannot replace a live/recently-active newer worker merely because
+            # its request arrived last. However, if the prior worker crashed or
+            # was Jetsam-killed (no active /phone-tools/next long-poll waiter
+            # connected AND idle >= WORKER_IDLE_SUPERSEDE_SECONDS), allow a
+            # fresh worker from the same authenticated device to supersede it
+            # cleanly rather than trapping the phone in a 60s 409 storm.
             if active_worker:
                 if supersedes != active_worker:
-                    return False
-                self._revoke_worker_locked(normalized_device, active_worker, current)
+                    has_active_waiter = (
+                        self._active_waiter_counts.get((normalized_device, active_worker), 0) > 0
+                    )
+                    last_activity = max(
+                        float(active_state.get("last_seen_at") or 0.0),
+                        float(active_state.get("activated_at") or 0.0),
+                    )
+                    idle_seconds = current - last_activity
+                    if has_active_waiter or idle_seconds < WORKER_IDLE_SUPERSEDE_SECONDS:
+                        return False
+                self._revoke_worker_locked(
+                    normalized_device, active_worker, current, reason="worker_superseded"
+                )
                 self._cancel_worker_locked(
                     normalized_device,
                     active_worker,
@@ -245,6 +263,44 @@ class PhoneToolWorkQueue:
             self._bound_devices_locked(current)
             self._condition.notify_all()
             return True
+
+    def worker_rejection_details(
+        self,
+        *,
+        device_id: str | None,
+        worker_id: str | None,
+        supersedes_worker_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        normalized_device = self._device_id(device_id)
+        normalized_worker = self._worker_id(worker_id)
+        current = time.time() if now is None else now
+        with self._condition:
+            self._prune_lifecycle_locked(current)
+            active_state = self._active_workers.get(normalized_device)
+            active_worker = str(active_state.get("worker_id") or "") if active_state else ""
+            if active_state:
+                last_seen = float(
+                    active_state.get("last_seen_at") or active_state.get("activated_at") or current
+                )
+                expires_in = max(0.0, round((last_seen + WORKER_LEASE_SECONDS) - current, 3))
+            else:
+                expires_in = 0.0
+            worker_key = (normalized_device, normalized_worker) if normalized_worker else None
+            if worker_key is not None and worker_key in self._revoked_workers:
+                reason = self._revoked_reasons.get(worker_key) or (
+                    "worker_superseded"
+                    if active_worker and active_worker != normalized_worker
+                    else "worker_revoked"
+                )
+            elif active_worker and active_worker != normalized_worker:
+                reason = "cas_conflict"
+            else:
+                reason = "worker_revoked"
+            return {
+                "reason": reason,
+                "active_worker_expires_in": expires_in,
+            }
 
     def deactivate_worker(
         self,
@@ -334,14 +390,21 @@ class PhoneToolWorkQueue:
         for worker_id in workers:
             self._cancel_worker_locked(device_id, worker_id, reason=reason)
 
-    def worker_is_active(self, *, device_id: str | None, worker_id: str | None) -> bool:
+    def worker_is_active(
+        self,
+        *,
+        device_id: str | None,
+        worker_id: str | None,
+        now: float | None = None,
+    ) -> bool:
         if not device_id:
             return False
         normalized_worker = self._worker_id(worker_id)
         if normalized_worker is None:
             return False
+        current = time.time() if now is None else now
         with self._condition:
-            self._prune_lifecycle_locked(time.time())
+            self._prune_lifecycle_locked(current)
             active = self._active_workers.get(self._device_id(device_id))
             return bool(active and active.get("worker_id") == normalized_worker)
 
@@ -438,6 +501,8 @@ class PhoneToolWorkQueue:
         normalized_worker = self._worker_id(worker_id)
         if normalized_worker is None:
             return None
+        normalized_device = self._device_id(device_id)
+        waiter_key = (normalized_device, normalized_worker)
         with self._condition:
             self.report_poller(
                 device_id=device_id,
@@ -446,35 +511,46 @@ class PhoneToolWorkQueue:
                 now=now(),
                 expires_in_seconds=wait_seconds + 20,
             )
-            while True:
-                active = self._active_workers.get(self._device_id(device_id))
-                if not device_id or not active or active.get("worker_id") != normalized_worker:
-                    return None
-                self._prune_locked(now())
-                active = self._active_workers.get(self._device_id(device_id))
-                if not active or active.get("worker_id") != normalized_worker:
-                    return None
-                for idx, request in enumerate(self._pending):
-                    if (
-                        request["tool"] in normalized_tools
-                        and request.get("target_device_id") == device_id
-                        and request.get("target_worker_id") == normalized_worker
-                    ):
-                        request = self._pending.pop(idx)
-                        request["assigned_device_id"] = device_id
-                        request["assigned_worker_id"] = normalized_worker
-                        self._inflight[request["request_id"]] = request
-                        return {
-                            "request_id": request["request_id"],
-                            "tool": request["tool"],
-                            "input": request["input"],
-                            "created_at": request["created_at"],
-                            "deadline_at": request["expires_at"],
-                        }
-                remaining = deadline - now()
-                if remaining <= 0:
-                    return None
-                self._condition.wait(timeout=remaining)
+            self._active_waiter_counts[waiter_key] = self._active_waiter_counts.get(waiter_key, 0) + 1
+            try:
+                while True:
+                    active = self._active_workers.get(normalized_device)
+                    if not device_id or not active or active.get("worker_id") != normalized_worker:
+                        return None
+                    self._prune_locked(now())
+                    active = self._active_workers.get(normalized_device)
+                    if not active or active.get("worker_id") != normalized_worker:
+                        return None
+                    for idx, request in enumerate(self._pending):
+                        if (
+                            request["tool"] in normalized_tools
+                            and request.get("target_device_id") == device_id
+                            and request.get("target_worker_id") == normalized_worker
+                        ):
+                            request = self._pending.pop(idx)
+                            request["assigned_device_id"] = device_id
+                            request["assigned_worker_id"] = normalized_worker
+                            self._inflight[request["request_id"]] = request
+                            return {
+                                "request_id": request["request_id"],
+                                "tool": request["tool"],
+                                "input": request["input"],
+                                "created_at": request["created_at"],
+                                "deadline_at": request["expires_at"],
+                            }
+                    remaining = deadline - now()
+                    if remaining <= 0:
+                        return None
+                    self._condition.wait(timeout=remaining)
+            finally:
+                remaining_waiters = self._active_waiter_counts.get(waiter_key, 1) - 1
+                if remaining_waiters <= 0:
+                    self._active_waiter_counts.pop(waiter_key, None)
+                else:
+                    self._active_waiter_counts[waiter_key] = remaining_waiters
+                active = self._active_workers.get(normalized_device)
+                if active and active.get("worker_id") == normalized_worker:
+                    active["last_seen_at"] = now()
 
     def complete(
         self,
@@ -643,6 +719,7 @@ class PhoneToolWorkQueue:
             if revoked_at > revoked_before and len(self._revoked_workers) <= MAX_REVOKED_WORKERS:
                 break
             self._revoked_workers.pop(key, None)
+            self._revoked_reasons.pop(key, None)
         tombstone_before = current - COMPLETION_TOMBSTONE_TTL_SECONDS
         while self._completion_tombstones:
             request_id, cancelled_at = next(iter(self._completion_tombstones.items()))
@@ -650,12 +727,20 @@ class PhoneToolWorkQueue:
                 break
             self._completion_tombstones.pop(request_id, None)
 
-    def _revoke_worker_locked(self, device_id: str, worker_id: str, current: float) -> None:
+    def _revoke_worker_locked(
+        self,
+        device_id: str,
+        worker_id: str,
+        current: float,
+        *,
+        reason: str = "worker_revoked",
+    ) -> None:
         if not worker_id:
             return
         key = (device_id, worker_id)
         self._revoked_workers[key] = current
         self._revoked_workers.move_to_end(key)
+        self._revoked_reasons[key] = reason
 
     def _mark_completion_tombstone_locked(self, request_id: str, current: float) -> None:
         if not request_id:

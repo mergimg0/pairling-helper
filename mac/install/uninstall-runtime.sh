@@ -449,7 +449,11 @@ bootout_user() {
 remove_automation_helper_state() {
   local python_bin="${PAIRLING_DAEMON_PYTHON:-}"
   if [[ -z "$python_bin" || ! -x "$python_bin" ]]; then
-    python_bin="$(command -v python3 2>/dev/null || true)"
+    if [[ -x "$RUNTIME_ROOT/current/python/bin/python3" ]]; then
+      python_bin="$RUNTIME_ROOT/current/python/bin/python3"
+    else
+      python_bin="$(command -v python3 2>/dev/null || true)"
+    fi
   fi
   if [[ -z "$python_bin" || ! -x "$python_bin" || ! -f "$AUTOMATION_HELPER_LIFECYCLE" ]]; then
     printf 'ERROR: Pairling could not remove the automation helper safely.\n' >&2

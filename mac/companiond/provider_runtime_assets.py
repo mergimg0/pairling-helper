@@ -9,7 +9,7 @@ from pathlib import Path
 PROVIDER_RUNTIME_ASSETS = (
     (
         "claude_agent_sidecar.mjs",
-        "a856e5f57198134a0f2e11b6e4ad70572575c6b6f61c27c2b0bb3bda7d41e63c",
+        "7da46dd7b1110c382d9deddc0ffd642a9b96ad2e166f321fe1f7a21d6affb0a6",
     ),
     (
         "copilot_sdk_sidecar.mjs",
@@ -25,7 +25,7 @@ PROVIDER_RUNTIME_ASSETS = (
     ),
     (
         "omp_ask_extension.mjs",
-        "63ddd5cb06c8e59327462b7270776c97a68dcd4100bd80c5334fde70ffdd9fd3",
+        "22260d76b920907dd71cbc6f570c8ca8905b1fc7415f22f151ee48c843eb3e77",
     ),
 )
 PROVIDER_RUNTIME_ASSET_DIGESTS = dict(PROVIDER_RUNTIME_ASSETS)

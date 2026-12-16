@@ -123,7 +123,7 @@ def cleanup_inventory(handler: Any, daemon: Any) -> list[dict[str, Any]]:
             if isinstance(candidate, str) and candidate.strip() and candidate.strip() not in seen:
                 seen.add(candidate.strip())
                 merged.append(candidate.strip())
-        if not default_model and merged:
+        if not default_model and merged and pid != "omp":
             default_model = merged[0]
         enriched.append(
             {

@@ -12,6 +12,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import weakref
@@ -50,6 +51,12 @@ INSTALL_ID_MAX_LENGTH = 256
 PHONE_TOOL_ACTIVITY_EVENT = "pairling_tools.run"
 PHONE_TOOL_ACTIVITY_MAX_ITEMS = 100
 PHONE_TOOL_ACTIVITY_READ_BYTES = 2 * 1024 * 1024
+PHONE_TOOL_CAPABILITY_TOOLS = frozenset({
+    "second_opinion",
+    "vibe_check",
+    "user_likely_prefers",
+    "corpus_recall",
+})
 
 def _device_role_for_scopes(
     *,
@@ -283,18 +290,15 @@ def _write_private_text(
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(fd, "w") as fh:
+        fh = os.fdopen(fd, "w")
+        fd = -1
+        with fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
         try:
-            directory_fd = os.open(
-                path.parent,
-                os.O_RDONLY
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0),
-            )
+            directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
             try:
                 os.fsync(directory_fd)
             finally:
@@ -302,6 +306,11 @@ def _write_private_text(
         except OSError:
             pass
     finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             tmp.unlink()
         except FileNotFoundError:
@@ -881,10 +890,35 @@ class _DeviceConnectionProxy:
         return getattr(self._raw, name)
 
 
+class _ThreadConnOwner:
+    """Per-thread sentinel whose GC triggers automatic SQLite connection cleanup."""
+
+    __slots__ = ("__weakref__",)
+
+
+def _close_device_sqlite_conn(
+    conn: sqlite3.Connection,
+    open_connections: set[sqlite3.Connection],
+    connections_lock: threading.Lock,
+) -> None:
+    with connections_lock:
+        open_connections.discard(conn)
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
 class DeviceRegistry:
-    def __init__(self, db_path: Path | None = None, audit_path: Path | None = None):
-        self.db_path = db_path or devices_db_path()
-        self.audit_path = audit_path or audit_log_path()
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        audit_path: Path | None = None,
+        *,
+        async_audit_enqueuer: Callable[[Callable[[], None]], bool | None] | None = None,
+        on_revoke: Callable[[str, str | None], None] | None = None,
+    ):
+        self.db_path, self.audit_path = db_path or devices_db_path(), audit_path or audit_log_path()
         self._last_seen_lock = threading.Lock()
         self._last_seen_marks: dict[str, float] = {}
         self._flushed_marks: dict[str, float] = {}
@@ -893,6 +927,85 @@ class DeviceRegistry:
         self._open_connections: set[sqlite3.Connection] = set()
         self._local_mutation_generation = 0
         self._last_disk_signature: tuple[int, ...] | None = None
+        self._async_audit_enqueuer: Callable[[Callable[[], None]], bool | None] | None = async_audit_enqueuer
+        self._denied_audit_lock = threading.Lock()
+        self._denied_audit_window_seconds = 2.0
+        self._denied_audit_seen: dict[tuple[str, str, str], tuple[float, int]] = {}
+        self._denied_auth_cache: dict[str, tuple[str, str | None, int, float]] = {}
+        self._resolved_db_path_src: Path | None = None
+        self._resolved_db_path_str: str = ""
+        self._on_revoke_lock = threading.Lock()
+        self._on_revoke_callback: Callable[[str, str | None], None] | None = on_revoke
+
+    def set_async_audit_enqueuer(self, enqueuer: Callable[[Callable[[], None]], bool | None] | None) -> None:
+        self._async_audit_enqueuer = enqueuer
+
+    def set_on_revoke_callback(self, callback: Callable[[str, str | None], None] | None) -> None:
+        with self._on_revoke_lock:
+            self._on_revoke_callback = callback
+
+    def _notify_revoked(self, device_id: str, token_hash: str | None) -> None:
+        with self._on_revoke_lock:
+            callback = self._on_revoke_callback
+        if callback is None:
+            return
+        try:
+            callback(device_id, token_hash)
+        except Exception as exc:
+            _ = sys.stderr.write(f"[pairling_devices] on_revoke callback error for {device_id}: {exc}\n")
+
+    def _record_auth_denied(
+        self, *, token_hash: str, device_id: str | None, outcome: str, path: str | None,
+        missing_scopes: list[str] | None = None,
+        conn: sqlite3.Connection | _DeviceConnectionProxy | None = None,
+    ) -> None:
+        enqueuer = self._async_audit_enqueuer
+        if enqueuer is None:
+            raw_conn = conn._raw if isinstance(conn, _DeviceConnectionProxy) else conn
+            self.record_audit("auth.denied", device_id=device_id, outcome=outcome, path=path, detail={"missing": missing_scopes} if missing_scopes else None, conn=raw_conn)
+            return
+        dedup_key, now_mono, suppressed = (token_hash, outcome, path or ""), time.monotonic(), 0
+        with self._denied_audit_lock:
+            prev = self._denied_audit_seen.get(dedup_key)
+            if prev is not None and (now_mono - prev[0]) < self._denied_audit_window_seconds:
+                self._denied_audit_seen[dedup_key] = (prev[0], prev[1] + 1)
+                return
+            if prev is not None:
+                suppressed = prev[1]
+            if len(self._denied_audit_seen) >= 512:
+                cutoff = now_mono - self._denied_audit_window_seconds
+                self._denied_audit_seen = {k: v for k, v in self._denied_audit_seen.items() if v[0] >= cutoff}
+                if len(self._denied_audit_seen) >= 512:
+                    self._denied_audit_seen.clear()
+            self._denied_audit_seen[dedup_key] = (now_mono, 0)
+        detail: dict[str, Any] = {}
+        if missing_scopes:
+            detail["missing"] = list(missing_scopes)
+        if suppressed > 0:
+            detail["coalesced_count"] = suppressed
+        final_detail = detail or None
+        def _write_denied() -> None:
+            with self.connect() as bg_conn:
+                self.record_audit("auth.denied", device_id=device_id, outcome=outcome, path=path, detail=final_detail, conn=bg_conn._raw)
+        try:
+            _ = enqueuer(_write_denied)
+        except Exception as exc:
+            _ = sys.stderr.write(f"[pairling_devices] async auth.denied enqueue error: {exc}\n")
+
+    def _cache_denied_auth(self, token_hash: str, outcome: str, device_id: str | None) -> None:
+        now_mono, gen_now = time.monotonic(), _DEVICE_GLOBAL_MUTATION_GENERATION
+        with self._denied_audit_lock:
+            if len(self._denied_auth_cache) >= 256:
+                cutoff = now_mono - self._denied_audit_window_seconds
+                self._denied_auth_cache = {k: v for k, v in self._denied_auth_cache.items() if v[3] >= cutoff}
+                if len(self._denied_auth_cache) >= 256:
+                    self._denied_auth_cache.clear()
+            self._denied_auth_cache[token_hash] = (outcome, device_id, gen_now, now_mono)
+
+    @staticmethod
+    def _credential_expires_at(lease_expires_at: float | None, activation_state: str, pending_expires_at: float | None) -> float | None:
+        vals = [float(v) for v in (lease_expires_at, pending_expires_at if activation_state == "pending" else None) if v is not None]
+        return min(vals) if vals else None
 
     def _disk_signature(self) -> tuple[int, ...]:
         parts: list[int] = []
@@ -907,6 +1020,8 @@ class DeviceRegistry:
     def _bump_mutation_generation(self) -> int:
         global _DEVICE_GLOBAL_MUTATION_GENERATION
         disk_sig = self._disk_signature()
+        with self._denied_audit_lock:
+            self._denied_auth_cache.clear()
         with _DEVICE_MUTATION_LOCK:
             _DEVICE_GLOBAL_MUTATION_GENERATION += 1
             self._local_mutation_generation = max(
@@ -950,7 +1065,6 @@ class DeviceRegistry:
         try:
             conn.row_factory = sqlite3.Row
             conn.execute(f"PRAGMA busy_timeout={busy_ms}")
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA journal_size_limit=8388608")
             st = os.stat(self.db_path)
@@ -959,6 +1073,7 @@ class DeviceRegistry:
             if inode_key not in _DEVICE_SCHEMA_BOOTSTRAPPED:
                 with _DEVICE_SCHEMA_LOCK:
                     if inode_key not in _DEVICE_SCHEMA_BOOTSTRAPPED:
+                        conn.execute("PRAGMA journal_mode=WAL")
                         self._ensure_schema(conn)
                         conn.commit()
                         try:
@@ -993,6 +1108,7 @@ class DeviceRegistry:
         finalizer = getattr(self._local, "finalizer", None)
         self._local.conn = None
         self._local.conn_key = None
+        self._local.conn_owner = None
         self._local.finalizer = None
         self._local.in_use = False
         if finalizer is not None:
@@ -1001,17 +1117,22 @@ class DeviceRegistry:
             except Exception:
                 pass
         if cached_conn is not None:
-            with self._connections_lock:
-                self._open_connections.discard(cached_conn)
-            try:
-                cached_conn.close()
-            except sqlite3.Error:
-                pass
+            _close_device_sqlite_conn(
+                cached_conn, self._open_connections, self._connections_lock
+            )
 
     def close_all(self) -> None:
+        finalizer = getattr(self._local, "finalizer", None)
         self._local.conn = None
         self._local.conn_key = None
+        self._local.conn_owner = None
+        self._local.finalizer = None
         self._local.in_use = False
+        if finalizer is not None:
+            try:
+                finalizer.detach()
+            except Exception:
+                pass
         with self._connections_lock:
             conns = list(self._open_connections)
             self._open_connections.clear()
@@ -1028,7 +1149,10 @@ class DeviceRegistry:
             pass
 
     def connect(self, *, immediate: bool = False) -> _DeviceConnectionProxy:
-        resolved_path = str(self.db_path.resolve(strict=False))
+        if self._resolved_db_path_src != self.db_path:
+            self._resolved_db_path_str = str(self.db_path.resolve(strict=False))
+            self._resolved_db_path_src = self.db_path
+        resolved_path = self._resolved_db_path_str
         try:
             current_ino: int | None = int(os.stat(self.db_path).st_ino)
         except OSError:
@@ -1061,9 +1185,17 @@ class DeviceRegistry:
             self.close_thread_connection()
 
         fresh_conn, inode = self._open_configured_connection(resolved_path)
-        finalizer = weakref.finalize(self, lambda c=fresh_conn: c.close())
+        owner = _ThreadConnOwner()
+        finalizer = weakref.finalize(
+            owner,
+            _close_device_sqlite_conn,
+            fresh_conn,
+            self._open_connections,
+            self._connections_lock,
+        )
         self._local.conn = fresh_conn
         self._local.conn_key = (resolved_path, inode)
+        self._local.conn_owner = owner
         self._local.finalizer = finalizer
         self._local.in_use = True
         with self._connections_lock:
@@ -2164,39 +2296,28 @@ class DeviceRegistry:
             return DeviceAuthResult(False, 401, "missing_token")
         required = set(required_scopes)
         token_hash = hash_token(token)
+        if self._async_audit_enqueuer is not None:
+            gen_now, now_mono, cache = _DEVICE_GLOBAL_MUTATION_GENERATION, time.monotonic(), self._denied_auth_cache
+            cached = cache.get(token_hash)
+            if cached is not None and cached[2] == gen_now and (now_mono - cached[3]) < self._denied_audit_window_seconds:
+                self._record_auth_denied(token_hash=token_hash, device_id=cached[1], outcome=cached[0], path=path)
+                return DeviceAuthResult(False, 403, cached[0])
         with self.connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM devices WHERE token_hash = ?",
-                (token_hash,),
-            ).fetchone()
+            row = conn.execute("SELECT * FROM devices WHERE token_hash = ?", (token_hash,)).fetchone()
             if row is None:
-                self.record_audit(
-                    "auth.denied",
-                    device_id=None,
-                    outcome="invalid_token",
-                    path=path,
-                    conn=conn,
-                )
+                self._record_auth_denied(token_hash=token_hash, device_id=None, outcome="invalid_token", path=path, conn=conn)
                 return DeviceAuthResult(False, 403, "invalid_token")
             now = time.time()
             lease_expires_at = row["lease_expires_at"]
             if lease_expires_at is not None and now >= float(lease_expires_at):
-                self.record_audit(
-                    "auth.denied",
-                    device_id=row["device_id"],
-                    outcome="lease_expired",
-                    path=path,
-                    conn=conn,
-                )
+                if self._async_audit_enqueuer is not None:
+                    self._cache_denied_auth(token_hash, "lease_expired", row["device_id"])
+                self._record_auth_denied(token_hash=token_hash, device_id=row["device_id"], outcome="lease_expired", path=path, conn=conn)
                 return DeviceAuthResult(False, 403, "lease_expired")
             if row["revoked_at"] is not None:
-                self.record_audit(
-                    "auth.denied",
-                    device_id=row["device_id"],
-                    outcome="revoked",
-                    path=path,
-                    conn=conn,
-                )
+                if self._async_audit_enqueuer is not None:
+                    self._cache_denied_auth(token_hash, "revoked", row["device_id"])
+                self._record_auth_denied(token_hash=token_hash, device_id=row["device_id"], outcome="revoked", path=path, conn=conn)
                 return DeviceAuthResult(False, 403, "revoked")
             activation_state = str(row["activation_state"] or "active")
             pending_expires_at = row["pending_expires_at"]
@@ -2210,55 +2331,21 @@ class DeviceRegistry:
                 if not pending_usable:
                     reason = (
                         "pending_expired"
-                        if activation_state == "pending"
-                        and pending_expires_at is not None
-                        and now >= float(pending_expires_at)
+                        if activation_state == "pending" and pending_expires_at is not None and now >= float(pending_expires_at)
                         else "pending_activation"
                     )
-                    self.record_audit(
-                        "auth.denied",
-                        device_id=row["device_id"],
-                        outcome=reason,
-                        path=path,
-                        conn=conn,
-                    )
+                    self._record_auth_denied(token_hash=token_hash, device_id=row["device_id"], outcome=reason, path=path, conn=conn)
                     return DeviceAuthResult(False, 403, reason)
             scopes = frozenset(json.loads(row["scopes_json"] or "[]"))
             missing = sorted(required.difference(scopes))
+            cred_expires_at = self._credential_expires_at(lease_expires_at, activation_state, pending_expires_at)
             if missing:
-                self.record_audit(
-                    "auth.denied",
-                    device_id=row["device_id"],
-                    outcome="missing_scope",
-                    path=path,
-                    detail={"missing": missing},
-                    conn=conn,
-                )
+                self._record_auth_denied(token_hash=token_hash, device_id=row["device_id"], outcome="missing_scope", path=path, missing_scopes=missing, conn=conn)
                 return DeviceAuthResult(
-                    False,
-                    403,
-                    "missing_scope",
-                    device_id=row["device_id"],
-                    install_id=row["install_id"],
-                    proof_secret=row["proof_secret"],
-                    scopes=scopes,
-                    activation_state=activation_state,
-                    role=str(row["role"] or "") or None,
-                    credential_expires_at=(
-                        min(
-                            value
-                            for value in (
-                                float(lease_expires_at) if lease_expires_at is not None else None,
-                                float(pending_expires_at)
-                                if activation_state == "pending" and pending_expires_at is not None
-                                else None,
-                            )
-                            if value is not None
-                        )
-                        if lease_expires_at is not None
-                        or (activation_state == "pending" and pending_expires_at is not None)
-                        else None
-                    ),
+                    False, 403, "missing_scope",
+                    device_id=row["device_id"], install_id=row["install_id"], proof_secret=row["proof_secret"],
+                    scopes=scopes, activation_state=activation_state, role=str(row["role"] or "") or None,
+                    credential_expires_at=cred_expires_at,
                 )
             # Record the sighting in memory only. The auth hot path is pinned
             # write-free (test_device_registry_uses_wal_and_no_successful_auth
@@ -2268,31 +2355,10 @@ class DeviceRegistry:
             with self._last_seen_lock:
                 self._last_seen_marks[row["device_id"]] = time.time()
             return DeviceAuthResult(
-                True,
-                200,
-                "ok",
-                device_id=row["device_id"],
-                install_id=row["install_id"],
-                proof_secret=row["proof_secret"],
-                token_hash=token_hash,
-                scopes=scopes,
-                activation_state=activation_state,
-                role=str(row["role"] or "") or None,
-                credential_expires_at=(
-                    min(
-                        value
-                        for value in (
-                            float(lease_expires_at) if lease_expires_at is not None else None,
-                            float(pending_expires_at)
-                            if activation_state == "pending" and pending_expires_at is not None
-                            else None,
-                        )
-                        if value is not None
-                    )
-                    if lease_expires_at is not None
-                    or (activation_state == "pending" and pending_expires_at is not None)
-                    else None
-                ),
+                True, 200, "ok",
+                device_id=row["device_id"], install_id=row["install_id"], proof_secret=row["proof_secret"],
+                token_hash=token_hash, scopes=scopes, activation_state=activation_state,
+                role=str(row["role"] or "") or None, credential_expires_at=cred_expires_at,
             )
 
     def tailnet_node_id(self, device_id: str) -> str | None:
@@ -2426,44 +2492,31 @@ class DeviceRegistry:
             return [str(row["device_id"]) for row in rows]
 
     def revoke_device(self, device_id: str, *, reason: str = "revoked") -> bool:
+        token_hash: str | None = None
         with self.connect() as conn:
-            cur = conn.execute(
-                "UPDATE devices SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL",
-                (utc_epoch(), device_id),
-            )
+            row = conn.execute("SELECT token_hash FROM devices WHERE device_id = ? AND revoked_at IS NULL", (device_id,)).fetchone()
+            cur = conn.execute("UPDATE devices SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL", (utc_epoch(), device_id))
             changed = cur.rowcount > 0
-            self.record_audit(
-                "device.revoked",
-                device_id=device_id,
-                outcome="ok" if changed else "not_found",
-                detail={"reason": reason},
-                conn=conn,
-            )
-            return changed
+            if changed and row is not None:
+                token_hash = str(row["token_hash"])
+            self.record_audit("device.revoked", device_id=device_id, outcome="ok" if changed else "not_found", detail={"reason": reason}, conn=conn)
+        if changed:
+            self._notify_revoked(device_id, token_hash)
+        return changed
 
-    def revoke_device_if_named(
-        self,
-        device_id: str,
-        device_name: str,
-        *,
-        reason: str = "revoked",
-    ) -> bool:
+    def revoke_device_if_named(self, device_id: str, device_name: str, *, reason: str = "revoked") -> bool:
         now = utc_epoch()
+        token_hash: str | None = None
         with self.connect() as conn:
-            changed = conn.execute(
-                "UPDATE devices SET revoked_at = ? "
-                "WHERE device_id = ? AND device_name = ? AND revoked_at IS NULL",
-                (now, device_id, device_name),
-            ).rowcount
+            row = conn.execute("SELECT token_hash FROM devices WHERE device_id = ? AND device_name = ? AND revoked_at IS NULL", (device_id, device_name)).fetchone()
+            changed = conn.execute("UPDATE devices SET revoked_at = ? WHERE device_id = ? AND device_name = ? AND revoked_at IS NULL", (now, device_id, device_name)).rowcount
             if changed:
-                self.record_audit(
-                    "device.revoked",
-                    device_id=device_id,
-                    outcome="ok",
-                    detail={"reason": reason, "device_name": device_name},
-                    conn=conn,
-                )
-            return changed > 0
+                if row is not None:
+                    token_hash = str(row["token_hash"])
+                self.record_audit("device.revoked", device_id=device_id, outcome="ok", detail={"reason": reason, "device_name": device_name}, conn=conn)
+        if changed:
+            self._notify_revoked(device_id, token_hash)
+        return changed > 0
 
     def canonicalize_legacy_device_for_credential(
         self,
@@ -2664,34 +2717,20 @@ class DeviceRegistry:
             )
             return True
 
-    def revoke_devices_by_purpose_except(
-        self,
-        purpose: str,
-        keep_device_id: str,
-        *,
-        reason: str = "revoked",
-    ) -> int:
+    def revoke_devices_by_purpose_except(self, purpose: str, keep_device_id: str, *, reason: str = "revoked") -> int:
         now = utc_epoch()
+        revoked: list[tuple[str, str | None]] = []
         with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT device_id FROM devices "
-                "WHERE purpose = ? AND device_id != ? AND revoked_at IS NULL",
-                (purpose, keep_device_id),
-            ).fetchall()
+            rows = conn.execute("SELECT device_id, token_hash FROM devices WHERE purpose = ? AND device_id != ? AND revoked_at IS NULL", (purpose, keep_device_id)).fetchall()
             for row in rows:
                 device_id = str(row["device_id"])
-                conn.execute(
-                    "UPDATE devices SET revoked_at = ? WHERE device_id = ?",
-                    (now, device_id),
-                )
-                self.record_audit(
-                    "device.revoked",
-                    device_id=device_id,
-                    outcome="ok",
-                    detail={"reason": reason, "purpose": purpose},
-                    conn=conn,
-                )
-            return len(rows)
+                token_hash = str(row["token_hash"]) if row["token_hash"] is not None else None
+                conn.execute("UPDATE devices SET revoked_at = ? WHERE device_id = ?", (now, device_id))
+                self.record_audit("device.revoked", device_id=device_id, outcome="ok", detail={"reason": reason, "purpose": purpose}, conn=conn)
+                revoked.append((device_id, token_hash))
+        for device_id, token_hash in revoked:
+            self._notify_revoked(device_id, token_hash)
+        return len(revoked)
 
     def active_device_ids_for_purpose(self, purpose: str) -> tuple[str, ...]:
         with self.connect() as conn:
@@ -2744,25 +2783,18 @@ class DeviceRegistry:
 
     def revoke_devices_named(self, device_name: str, *, reason: str = "revoked") -> int:
         now = utc_epoch()
+        revoked: list[tuple[str, str | None]] = []
         with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT device_id FROM devices WHERE device_name = ? AND revoked_at IS NULL",
-                (device_name,),
-            ).fetchall()
+            rows = conn.execute("SELECT device_id, token_hash FROM devices WHERE device_name = ? AND revoked_at IS NULL", (device_name,)).fetchall()
             for row in rows:
-                device_id = row["device_id"]
-                conn.execute(
-                    "UPDATE devices SET revoked_at = ? WHERE device_id = ?",
-                    (now, device_id),
-                )
-                self.record_audit(
-                    "device.revoked",
-                    device_id=device_id,
-                    outcome="ok",
-                    detail={"reason": reason, "device_name": device_name},
-                    conn=conn,
-                )
-            return len(rows)
+                device_id = str(row["device_id"])
+                token_hash = str(row["token_hash"]) if row["token_hash"] is not None else None
+                conn.execute("UPDATE devices SET revoked_at = ? WHERE device_id = ?", (now, device_id))
+                self.record_audit("device.revoked", device_id=device_id, outcome="ok", detail={"reason": reason, "device_name": device_name}, conn=conn)
+                revoked.append((device_id, token_hash))
+        for device_id, token_hash in revoked:
+            self._notify_revoked(device_id, token_hash)
+        return len(revoked)
 
     def rotation_token_hash(self, device_id: str) -> str | None:
         """Return the credential generation for one currently rotatable device."""
@@ -2910,6 +2942,184 @@ class DeviceRegistry:
             return None
         value = str(row["vouched_by_device_id"] or "").strip()
         return value or None
+
+    def list_paired_devices(self, *, include_revoked: bool = False) -> list[dict[str, Any]]:
+        """Return paired operator/viewer devices for the native Mac control surface."""
+        now = utc_epoch()
+        query = """
+            SELECT device_id, device_name, device_display_name, role, purpose,
+                   activation_state, created_at, activated_at, last_seen_at,
+                   revoked_at, lease_expires_at, vouched_by_device_id,
+                   se_public_key_der, tailnet_node_id
+            FROM devices
+            WHERE COALESCE(purpose, '') = ''
+        """
+        if not include_revoked:
+            query += " AND revoked_at IS NULL AND activation_state = 'active'"
+        query += " ORDER BY COALESCE(last_seen_at, activated_at, created_at) DESC"
+        with self.connect() as conn:
+            rows = conn.execute(query).fetchall()
+        devices: list[dict[str, Any]] = []
+        for row in rows:
+            lease_expires_at = row["lease_expires_at"]
+            if (
+                not include_revoked
+                and lease_expires_at is not None
+                and now >= float(lease_expires_at)
+            ):
+                continue
+            display_name = (
+                str(row["device_display_name"] or row["device_name"] or "Paired Device").strip()
+                or "Paired Device"
+            )
+            devices.append(
+                {
+                    "device_id": str(row["device_id"]),
+                    "device_name": str(row["device_name"] or display_name),
+                    "display_name": display_name,
+                    "role": str(row["role"] or DEVICE_ROLE_OPERATOR),
+                    "activation_state": str(row["activation_state"] or "active"),
+                    "created_at": float(row["created_at"]) if row["created_at"] is not None else None,
+                    "activated_at": float(row["activated_at"]) if row["activated_at"] is not None else None,
+                    "last_seen_at": float(row["last_seen_at"]) if row["last_seen_at"] is not None else None,
+                    "revoked_at": float(row["revoked_at"]) if row["revoked_at"] is not None else None,
+                    "vouched_by_device_id": (
+                        str(row["vouched_by_device_id"]).strip() or None
+                        if row["vouched_by_device_id"]
+                        else None
+                    ),
+                    "has_se_key": bool(str(row["se_public_key_der"] or "").strip()),
+                    "tailnet_bound": bool(str(row["tailnet_node_id"] or "").strip()),
+                }
+            )
+        return devices
+
+    def rename_device(self, device_id: str, display_name: str) -> dict[str, Any] | None:
+        """Update the user-visible display name of an active paired device."""
+        clean_id = str(device_id or "").strip()
+        clean_name = " ".join(str(display_name or "").strip().split())
+        if not clean_id or not clean_name:
+            return None
+        if len(clean_name) > 80:
+            clean_name = clean_name[:80].strip()
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT device_id, device_name, device_display_name, role, activation_state,
+                       created_at, activated_at, last_seen_at, revoked_at,
+                       vouched_by_device_id, se_public_key_der, tailnet_node_id
+                FROM devices
+                WHERE device_id = ? AND revoked_at IS NULL AND activation_state = 'active'
+                """,
+                (clean_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            previous = str(row["device_display_name"] or row["device_name"] or "").strip()
+            conn.execute(
+                "UPDATE devices SET device_display_name = ? WHERE device_id = ?",
+                (clean_name, clean_id),
+            )
+            self.record_audit(
+                "device.renamed_by_mac_app",
+                device_id=clean_id,
+                outcome="ok",
+                path="/local/devices/rename",
+                detail={"previous_name": previous[:80], "display_name": clean_name},
+                conn=conn,
+            )
+            return {
+                "device_id": str(row["device_id"]),
+                "device_name": str(row["device_name"] or clean_name),
+                "display_name": clean_name,
+                "role": str(row["role"] or DEVICE_ROLE_OPERATOR),
+                "activation_state": str(row["activation_state"] or "active"),
+                "created_at": float(row["created_at"]) if row["created_at"] is not None else None,
+                "activated_at": float(row["activated_at"]) if row["activated_at"] is not None else None,
+                "last_seen_at": float(row["last_seen_at"]) if row["last_seen_at"] is not None else None,
+                "revoked_at": None,
+                "vouched_by_device_id": (
+                    str(row["vouched_by_device_id"]).strip() or None
+                    if row["vouched_by_device_id"]
+                    else None
+                ),
+                "has_se_key": bool(str(row["se_public_key_der"] or "").strip()),
+                "tailnet_bound": bool(str(row["tailnet_node_id"] or "").strip()),
+            }
+
+    def list_recent_audit_events(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        """Return recent redacted device audit rows for the Mac Safety & Activity timeline."""
+        bounded = max(1, min(int(limit), 100))
+        items: list[dict[str, Any]] = []
+        if self.audit_path.is_file():
+            try:
+                size = self.audit_path.stat().st_size
+                read_bytes = min(size, 96 * 1024)
+                with self.audit_path.open("rb") as fh:
+                    if size > read_bytes:
+                        fh.seek(size - read_bytes)
+                        _ = fh.readline()  # discard partial leading line
+                    lines = fh.read().decode("utf-8", errors="replace").splitlines()
+                for idx, raw_line in enumerate(reversed(lines)):
+                    if len(items) >= bounded:
+                        break
+                    text = raw_line.strip()
+                    if not text:
+                        continue
+                    try:
+                        obj = json.loads(text)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    detail_obj = obj.get("detail") if isinstance(obj.get("detail"), dict) else {}
+                    items.append(
+                        {
+                            "id": idx + 1,
+                            "ts": float(obj.get("ts") or 0.0),
+                            "event": str(obj.get("event") or ""),
+                            "device_id": str(obj["device_id"]) if obj.get("device_id") else None,
+                            "outcome": str(obj.get("outcome") or ""),
+                            "path": str(obj["path"]) if obj.get("path") else None,
+                            "detail": detail_obj,
+                        }
+                    )
+            except OSError:
+                items = []
+        if items:
+            return items
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, ts, event, device_id, outcome, path, detail_json
+                FROM audit_events
+                ORDER BY ts DESC, id DESC
+                LIMIT ?
+                """,
+                (bounded,),
+            ).fetchall()
+        for row in rows:
+            detail_obj: dict[str, Any] = {}
+            raw_detail = row["detail_json"]
+            if isinstance(raw_detail, str) and raw_detail.strip():
+                try:
+                    parsed = json.loads(raw_detail)
+                    if isinstance(parsed, dict):
+                        detail_obj = parsed
+                except Exception:
+                    detail_obj = {}
+            items.append(
+                {
+                    "id": int(row["id"]),
+                    "ts": float(row["ts"]),
+                    "event": str(row["event"] or ""),
+                    "device_id": str(row["device_id"]) if row["device_id"] else None,
+                    "outcome": str(row["outcome"] or ""),
+                    "path": str(row["path"]) if row["path"] else None,
+                    "detail": detail_obj,
+                }
+            )
+        return items
 
     def delegation_eligibility(self, device_id: str) -> tuple[bool, str]:
         """Check whether an active paired device may vouch for another device.
@@ -3142,6 +3352,7 @@ class DeviceRegistry:
             lines = lines[1:]
 
         items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         unbound_count = 0
         for line in reversed(lines):
             try:
@@ -3151,6 +3362,10 @@ class DeviceRegistry:
             projected = _phone_tool_activity_projection(event)
             if projected is None:
                 continue
+            projected_id = str(projected.get("id") or "")
+            if projected_id in seen_ids:
+                continue
+            seen_ids.add(projected_id)
             if filtered:
                 projected_provider = projected.get("agent_provider")
                 projected_session = projected.get("session_identity")
@@ -3191,7 +3406,7 @@ def _phone_tool_activity_projection(event: Any) -> dict[str, Any] | None:
         maximum=80,
         pattern=r"[A-Za-z0-9_.-]+",
     )
-    if tool is None:
+    if tool is None or tool not in PHONE_TOOL_CAPABILITY_TOOLS:
         return None
     try:
         timestamp = float(event.get("ts"))

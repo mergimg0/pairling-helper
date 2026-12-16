@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 
 const (
 	screenStreamWSPath         = "/screen-stream/ws"
+	screenStreamAuthPath       = "/internal/screen-stream-auth"
 	screenTicketHeader         = "X-Pairling-Screen-Ticket"
 	screenRouteHintHeader      = "X-Pairling-Route-Hint"
 	screenChannelHeader        = "X-Pairling-Screen-Channel"
@@ -27,6 +29,7 @@ const (
 	screenPooledBufBytes       = 256 * 1024
 	screenMaxClientFrameBytes  = 512 * 1024
 	screenSocketWriteTimeout   = 2500 * time.Millisecond
+	screenPLICooldown          = 500 * time.Millisecond
 	screenHandshakeTag         = byte(0x00)
 	screenVideoFrameTag        = byte(0x01)
 	screenCursorUpdateTag      = byte(0x02)
@@ -97,10 +100,19 @@ func extractScreenChannel(r *http.Request) string {
 	return "media"
 }
 
-func (h *Handler) authorizeScreenStreamUpgrade(r *http.Request) (nodeID string, provenance string, status int, code string, ok bool) {
+type screenStreamAuthResult struct {
+	nodeID          string
+	provenance      string
+	deviceID        string
+	tokenHash       string
+	revocationEpoch uint64
+}
+
+func (h *Handler) authorizeScreenStreamUpgrade(r *http.Request) (auth screenStreamAuthResult, status int, code string, cause error, ok bool) {
 	if !hasBearer(r.Header) {
-		return "", "", http.StatusUnauthorized, "unauthorized", false
+		return screenStreamAuthResult{}, http.StatusUnauthorized, "unauthorized", nil, false
 	}
+	var nodeID, provenance string
 	if h.mode == ExposureModeSSH {
 		provenance = "ssh_gateway"
 	}
@@ -114,14 +126,14 @@ func (h *Handler) authorizeScreenStreamUpgrade(r *http.Request) (nodeID string, 
 	}
 
 	probeURL := *h.upstream
-	probeURL.Path = joinPath(h.upstream.Path, "/routez")
+	probeURL.Path = joinPath(h.upstream.Path, screenStreamAuthPath)
 	probeURL.RawQuery = ""
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL.String(), nil)
 	if err != nil {
-		return "", "", http.StatusBadGateway, "upstream_error", false
+		return screenStreamAuthResult{}, http.StatusBadGateway, "upstream_error", err, false
 	}
 	req.Header.Set("Authorization", r.Header.Get("Authorization"))
 	if nodeID != "" {
@@ -136,6 +148,14 @@ func (h *Handler) authorizeScreenStreamUpgrade(r *http.Request) (nodeID string, 
 			req.Header.Set(internalTokenHeader, token)
 		}
 	}
+	if h.busToken != nil {
+		if btok := strings.TrimSpace(h.busToken()); btok != "" {
+			req.Header.Set(busTokenHeader, btok)
+		}
+	}
+	if rc := getRequestLogContext(r); rc != nil && rc.requestID != "" {
+		req.Header.Set(requestIDHeader, rc.requestID)
+	}
 
 	httpClient := h.probeClient
 	if httpClient == nil {
@@ -143,21 +163,51 @@ func (h *Handler) authorizeScreenStreamUpgrade(r *http.Request) (nodeID string, 
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return "", "", http.StatusBadGateway, "upstream_error", false
+		return screenStreamAuthResult{}, http.StatusBadGateway, "upstream_error", err, false
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return "", "", http.StatusBadGateway, "upstream_error", false
+		return screenStreamAuthResult{}, http.StatusBadGateway, "upstream_error", err, false
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !routeResponseIsValid(body) {
+	if resp.StatusCode != http.StatusOK {
 		rejStatus := resp.StatusCode
 		if rejStatus < 400 {
 			rejStatus = http.StatusForbidden
 		}
-		return "", "", rejStatus, "screen_auth_rejected", false
+		rejCode := "screen_auth_rejected"
+		var errPayload struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(body, &errPayload) == nil && strings.TrimSpace(errPayload.Error.Code) != "" {
+			rejCode = strings.TrimSpace(errPayload.Error.Code)
+		}
+		return screenStreamAuthResult{}, rejStatus, rejCode, nil, false
 	}
-	return nodeID, provenance, http.StatusOK, "", true
+
+	var authPayload struct {
+		OK              bool   `json:"ok"`
+		DeviceID        string `json:"device_id"`
+		TokenHash       string `json:"token_hash"`
+		RevocationEpoch uint64 `json:"revocation_epoch"`
+	}
+	if err := json.Unmarshal(body, &authPayload); err != nil {
+		return screenStreamAuthResult{}, http.StatusBadGateway, "upstream_error", err, false
+	}
+	deviceID := strings.TrimSpace(authPayload.DeviceID)
+	tokenHash := strings.TrimSpace(authPayload.TokenHash)
+	if !authPayload.OK || deviceID == "" || tokenHash == "" {
+		return screenStreamAuthResult{}, http.StatusForbidden, "screen_auth_rejected", errors.New("screen-stream-auth missing device identity"), false
+	}
+	return screenStreamAuthResult{
+		nodeID:          nodeID,
+		provenance:      provenance,
+		deviceID:        deviceID,
+		tokenHash:       tokenHash,
+		revocationEpoch: authPayload.RevocationEpoch,
+	}, http.StatusOK, "", nil, true
 }
 
 func validateOwnedMediaSocket(socketPath string) error {
@@ -187,35 +237,54 @@ func (h *Handler) serveScreenStreamWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := validateOwnedMediaSocket(h.screenStreamSocketPath); err != nil {
-		h.reject(w, r, http.StatusServiceUnavailable, "screen_helper_unavailable")
+		h.rejectErr(w, r, http.StatusServiceUnavailable, "screen_helper_unavailable", err)
 		return
 	}
 
-	nodeID, provenance, rejStatus, rejCode, authorized := h.authorizeScreenStreamUpgrade(r)
+	auth, rejStatus, rejCode, authErr, authorized := h.authorizeScreenStreamUpgrade(r)
 	if !authorized {
-		h.reject(w, r, rejStatus, rejCode)
+		h.rejectErr(w, r, rejStatus, rejCode, authErr)
 		return
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	var revoked atomic.Bool
+	if h.sseHub != nil {
+		unregister := h.sseHub.RegisterRevokeHook(auth.deviceID, auth.tokenHash, auth.revocationEpoch, func() {
+			revoked.Store(true)
+			cancel()
+		})
+		defer unregister()
+		if revoked.Load() || ctx.Err() != nil {
+			h.reject(w, r, http.StatusUnauthorized, "stream_revoked")
+			return
+		}
 	}
 
 	routeHint := normalizeRouteHint(r.Header.Get(screenRouteHintHeader))
 	channel := extractScreenChannel(r)
 	dialer := net.Dialer{Timeout: 3 * time.Second}
-	unixConn, err := dialer.DialContext(r.Context(), "unix", h.screenStreamSocketPath)
+	unixConn, err := dialer.DialContext(ctx, "unix", h.screenStreamSocketPath)
 	if err != nil {
-		h.reject(w, r, http.StatusServiceUnavailable, "screen_helper_unreachable")
+		if revoked.Load() {
+			h.reject(w, r, http.StatusUnauthorized, "stream_revoked")
+			return
+		}
+		h.rejectErr(w, r, http.StatusServiceUnavailable, "screen_helper_unreachable", err)
 		return
 	}
 	defer unixConn.Close()
 
 	handshakeJSON, err := json.Marshal(screenMediaHandshake{
 		Ticket:         ticket,
-		PeerNodeID:     nodeID,
-		PeerProvenance: provenance,
+		PeerNodeID:     auth.nodeID,
+		PeerProvenance: auth.provenance,
 		RouteHint:      routeHint,
 		Channel:        channel,
 	})
 	if err != nil {
-		h.reject(w, r, http.StatusInternalServerError, "handshake_encode_failed")
+		h.rejectErr(w, r, http.StatusInternalServerError, "handshake_encode_failed", err)
 		return
 	}
 	handshakePayload := make([]byte, 1+len(handshakeJSON))
@@ -223,25 +292,22 @@ func (h *Handler) serveScreenStreamWS(w http.ResponseWriter, r *http.Request) {
 	copy(handshakePayload[1:], handshakeJSON)
 
 	if err := writeLengthPrefixedFrame(unixConn, handshakePayload, screenSocketWriteTimeout); err != nil {
-		h.reject(w, r, http.StatusServiceUnavailable, "screen_handshake_failed")
+		h.rejectErr(w, r, http.StatusServiceUnavailable, "screen_handshake_failed", err)
 		return
 	}
 
 	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		CompressionMode:    websocket.CompressionDisabled,
-		InsecureSkipVerify: true, // Authenticated by Bearer + Tailscale peer node + single-use ticket.
+		InsecureSkipVerify: true, // Authenticated by non-pending sessions:read + Tailscale peer node + single-use ticket.
 	})
 	if err != nil {
-		h.log(r, http.StatusBadRequest, "ws_accept_failed")
+		h.logWithErr(r, http.StatusBadRequest, "ws_accept_failed", err)
 		return
 	}
 	wsConn.SetReadLimit(screenMaxClientFrameBytes)
 	defer wsConn.CloseNow()
 
 	h.log(r, http.StatusSwitchingProtocols, "screen_stream_upgraded")
-
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
 
 	var unixWriteMu sync.Mutex
 	sendToHelper := func(payload []byte) error {
@@ -308,6 +374,11 @@ func (h *Handler) serveScreenStreamWS(w http.ResponseWriter, r *http.Request) {
 	}
 	cancel()
 	_ = unixConn.Close()
+	if revoked.Load() {
+		h.log(r, http.StatusUnauthorized, "screen_stream_revoked")
+		_ = wsConn.Close(websocket.StatusPolicyViolation, "device_revoked")
+		return
+	}
 	_ = wsConn.Close(websocket.StatusNormalClosure, "")
 }
 
@@ -336,6 +407,9 @@ type latestOnlyWSSender struct {
 	latestCursor *queuedScreenFrame
 	latestVideo  *queuedScreenFrame
 	onVideoDrop  func()
+	pliCooldown  time.Duration
+	lastPLINanos atomic.Int64
+	pliInFlight  atomic.Bool
 }
 
 func newLatestOnlyWSSender(ctx context.Context, ws *websocket.Conn, onVideoDrop func()) *latestOnlyWSSender {
@@ -343,6 +417,7 @@ func newLatestOnlyWSSender(ctx context.Context, ws *websocket.Conn, onVideoDrop 
 		wake:        make(chan struct{}, 1),
 		done:        make(chan struct{}),
 		onVideoDrop: onVideoDrop,
+		pliCooldown: screenPLICooldown,
 	}
 	go s.loop(ctx, ws)
 	return s
@@ -433,7 +508,22 @@ func (s *latestOnlyWSSender) EnqueueOwnedVideo(frame []byte, pooled *[]byte) {
 	s.latestVideo = &queuedScreenFrame{data: frame, pooled: pooled}
 	s.mu.Unlock()
 	if dropped && s.onVideoDrop != nil {
-		go s.onVideoDrop()
+		cooldown := s.pliCooldown
+		if cooldown <= 0 {
+			cooldown = screenPLICooldown
+		}
+		now := time.Now().UnixNano()
+		prev := s.lastPLINanos.Load()
+		if (prev == 0 || now-prev >= cooldown.Nanoseconds()) && s.pliInFlight.CompareAndSwap(false, true) {
+			if s.lastPLINanos.CompareAndSwap(prev, now) {
+				go func() {
+					defer s.pliInFlight.Store(false)
+					s.onVideoDrop()
+				}()
+			} else {
+				s.pliInFlight.Store(false)
+			}
+		}
 	}
 	s.signal()
 }

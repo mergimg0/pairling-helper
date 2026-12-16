@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"dev.pairling/connectd/internal/ssehub"
 )
 
 const (
@@ -22,6 +24,7 @@ const (
 	RouteKindTailnet       = "tailnet"
 	RouteKindFunnel        = "funnel"
 	RouteStatusReady       = "ready"
+	RouteStatusDegraded    = "degraded"
 	RouteIDFunnel          = "pairling-connect-funnel"
 	GatewayRecoveryProofs  = 2
 )
@@ -70,6 +73,7 @@ type Snapshot struct {
 	E2EEPublicKeyB64     string            `json:"e2ee_public_key_b64,omitempty"`
 	E2EERelayURL         string            `json:"e2ee_relay_url,omitempty"`
 	E2EERelayState       string            `json:"e2ee_relay_state,omitempty"`
+	SSEHub               *ssehub.HubStats  `json:"sse_hub,omitempty"`
 	UpdatedAt            string            `json:"updated_at"`
 }
 
@@ -79,6 +83,7 @@ type Store struct {
 	authURL              string
 	gatewaySuccessStreak int
 	upstreamEverReady    bool
+	sseHubStatsFn        func() ssehub.HubStats
 }
 
 func NewStore(hostname string) *Store {
@@ -212,17 +217,22 @@ func (s *Store) SetTailnetLockEnabled(enabled bool) {
 	})
 }
 
+func (s *Store) SetSSEHubStatsProvider(fn func() ssehub.HubStats) {
+	s.mu.Lock()
+	s.sseHubStatsFn = fn
+	s.mu.Unlock()
+}
+
 func (s *Store) SetUpstreamReachable(reachable bool) {
-	s.update(func(snapshot *Snapshot) {
+	s.updateRoutes(func(snapshot *Snapshot) {
 		snapshot.UpstreamReachable = reachable
 		if !reachable {
 			s.gatewaySuccessStreak = 0
 			snapshot.GatewayHealthy = false
-			if s.upstreamEverReady {
+			if snapshot.LastGatewayFailure == "" {
 				snapshot.LastGatewayFailure = "upstream semantic readiness failed"
 				snapshot.LastGatewayFailureAt = nowString()
 			}
-			return
 		}
 	})
 }
@@ -252,6 +262,8 @@ func (s *Store) RecordGatewayEvent(method, path string, status int, outcome stri
 		s.snapshot.GatewayHealthy = false
 		s.snapshot.LastGatewayFailure = redact(fmt.Sprintf("%s %s status=%d outcome=%s", method, path, status, outcome))
 		s.snapshot.LastGatewayFailureAt = now
+		s.snapshot.AdvertisedRoutes = advertisedRoutes(s.snapshot)
+		s.snapshot.OK = computeSnapshotOK(s.snapshot)
 		s.snapshot.UpdatedAt = now
 		return
 	}
@@ -266,6 +278,8 @@ func (s *Store) RecordGatewayEvent(method, path string, status int, outcome stri
 			s.snapshot.LastGatewayFailure = ""
 			s.snapshot.LastGatewayFailureAt = ""
 		}
+		s.snapshot.AdvertisedRoutes = advertisedRoutes(s.snapshot)
+		s.snapshot.OK = computeSnapshotOK(s.snapshot)
 		s.snapshot.UpdatedAt = now
 		return
 	}
@@ -274,6 +288,8 @@ func (s *Store) RecordGatewayEvent(method, path string, status int, outcome stri
 		s.snapshot.GatewayHealthy = false
 		s.snapshot.LastGatewayFailure = redact(fmt.Sprintf("%s %s status=%d outcome=%s", method, path, status, outcome))
 		s.snapshot.LastGatewayFailureAt = now
+		s.snapshot.AdvertisedRoutes = advertisedRoutes(s.snapshot)
+		s.snapshot.OK = computeSnapshotOK(s.snapshot)
 		s.snapshot.UpdatedAt = now
 	}
 }
@@ -281,15 +297,14 @@ func (s *Store) RecordGatewayEvent(method, path string, status int, outcome stri
 func (s *Store) SetLastError(message string) {
 	s.update(func(snapshot *Snapshot) {
 		snapshot.LastError = redact(message)
-		if message != "" {
-			snapshot.OK = false
-		}
+		snapshot.OK = computeSnapshotOK(*snapshot)
 	})
 }
 
 func (s *Store) Snapshot() Snapshot {
 	s.mu.RLock()
 	out := s.snapshot
+	statsFn := s.sseHubStatsFn
 	if s.snapshot.AdvertisedRoutes != nil {
 		routes := make([]AdvertisedRoute, len(s.snapshot.AdvertisedRoutes))
 		copy(routes, s.snapshot.AdvertisedRoutes)
@@ -312,6 +327,10 @@ func (s *Store) Snapshot() Snapshot {
 		out.TailnetLockEnabled = &v
 	}
 	s.mu.RUnlock()
+	if statsFn != nil {
+		stats := statsFn()
+		out.SSEHub = &stats
+	}
 	return out
 }
 
@@ -347,7 +366,18 @@ func (s *Store) updateRoutes(fn func(*Snapshot)) {
 	defer s.mu.Unlock()
 	fn(&s.snapshot)
 	s.snapshot.AdvertisedRoutes = advertisedRoutes(s.snapshot)
+	s.snapshot.OK = computeSnapshotOK(s.snapshot)
 	s.snapshot.UpdatedAt = nowString()
+}
+
+func computeSnapshotOK(snapshot Snapshot) bool {
+	if snapshot.LastError != "" || snapshot.LastGatewayFailure != "" {
+		return false
+	}
+	if snapshot.AuthState == "authenticated" && snapshot.ListenerRunning {
+		return snapshot.GatewayHealthy && snapshot.UpstreamReachable
+	}
+	return true
 }
 
 func advertisedRoutes(snapshot Snapshot) []AdvertisedRoute {
@@ -360,6 +390,10 @@ func advertisedRoutes(snapshot Snapshot) []AdvertisedRoute {
 	if port <= 0 {
 		port = DefaultListenPort
 	}
+	routeStatus := RouteStatusDegraded
+	if snapshot.GatewayHealthy && snapshot.UpstreamReachable {
+		routeStatus = RouteStatusReady
+	}
 	routes := []AdvertisedRoute{{
 		ID:       RouteIDPairlingConnect,
 		Kind:     RouteKindTailnet,
@@ -368,7 +402,7 @@ func advertisedRoutes(snapshot Snapshot) []AdvertisedRoute {
 		BaseURL:  fmt.Sprintf("http://%s:%d", snapshot.TailnetIP, port),
 		Host:     snapshot.TailnetIP,
 		Port:     port,
-		Status:   RouteStatusReady,
+		Status:   routeStatus,
 	}}
 	// Additive funnel route, lowest priority so it is used only for the off-LAN
 	// bootstrap and dropped once the tailnet route is reachable. Present only when
@@ -382,7 +416,7 @@ func advertisedRoutes(snapshot Snapshot) []AdvertisedRoute {
 			BaseURL:  "https://" + host,
 			Host:     host,
 			Port:     443,
-			Status:   RouteStatusReady,
+			Status:   routeStatus,
 		})
 	}
 	return routes

@@ -74,6 +74,8 @@ func TestSSHModeBlocksTheTrapListEvenWithBearer(t *testing.T) {
 		{http.MethodPost, "/pair/delegate-start"},
 		{http.MethodGet, "/pair/delegate-status"},
 		{http.MethodPost, "/pair/delegate-cancel"},
+		{http.MethodPost, "/pair/knock"},
+		{http.MethodGet, "/pair/knock-status"},
 		{http.MethodPost, "/internal/session-register"},
 		{http.MethodGet, "/auth/open"},
 		{http.MethodGet, "/sessions%2fescape"},

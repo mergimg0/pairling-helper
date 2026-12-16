@@ -77,12 +77,19 @@ def _session_still_live(sock_path: Path, session_id: str, token: str, *, timeout
 
 def _connect_attach(sock_path: Path, session_id: str, token: str, *, resume: bool) -> socket.socket:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect(str(sock_path))
-    hello: dict[str, object] = {"op": "attach", "session_id": session_id, "token": token}
-    if resume:
-        hello["resume"] = True
-    sock.sendall(json.dumps(hello).encode() + b"\n")
-    return sock
+    try:
+        sock.connect(str(sock_path))
+        hello: dict[str, object] = {"op": "attach", "session_id": session_id, "token": token}
+        if resume:
+            hello["resume"] = True
+        sock.sendall(json.dumps(hello).encode() + b"\n")
+        return sock
+    except BaseException:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
 
 
 def main(argv: list[str]) -> int:
@@ -99,7 +106,16 @@ def main(argv: list[str]) -> int:
         print("pairling attach: broker token not found; update Pairling runtime and retry", file=sys.stderr)
         return 1
 
-    sock = _connect_attach(sock_path, session_id, token, resume=False)
+    try:
+        sock = _connect_attach(sock_path, session_id, token, resume=False)
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        print(
+            f"pairling attach: could not connect to broker at {sock_path} ({detail}); "
+            "run 'pairling start' or 'pairling doctor'",
+            file=sys.stderr,
+        )
+        return 1
 
     stdin_fd = sys.stdin.fileno()
     old_attrs = termios.tcgetattr(stdin_fd) if sys.stdin.isatty() else None

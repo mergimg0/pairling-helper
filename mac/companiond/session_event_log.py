@@ -31,6 +31,7 @@ import weakref
 from contextlib import contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
+import state_sidecars
 
 PARTIAL_TEXT_KIND = "partial_text"
 VISIBLE_BLOCK_TEXT_MAX = 2048
@@ -898,11 +899,27 @@ _SESSION_LOG_SCHEMA_LOCK = threading.Lock()
 _SESSION_LOG_BOOTSTRAPPED_INODES: set[tuple[str, int]] = set()
 
 
+class _ThreadConnOwner:
+    """Per-thread sentinel whose GC triggers automatic SQLite connection cleanup."""
+
+    __slots__ = ("__weakref__",)
+
+
 def _safe_close_sqlite(conn: sqlite3.Connection) -> None:
     try:
         conn.close()
     except Exception:
         pass
+
+
+def _close_sqlite_conn(
+    conn: sqlite3.Connection,
+    open_connections: set[sqlite3.Connection],
+    connections_lock: threading.Lock,
+) -> None:
+    with connections_lock:
+        open_connections.discard(conn)
+    _safe_close_sqlite(conn)
 
 
 class SessionEventLog:
@@ -1051,17 +1068,22 @@ class SessionEventLog:
                 _SESSION_LOG_BOOTSTRAPPED_INODES.add(key)
 
     def close(self) -> None:
+        finalizer = getattr(self._local, "finalizer", None)
         self._local.conn = None
         self._local.conn_ino = None
+        self._local.conn_owner = None
+        self._local.finalizer = None
         self._local.in_use = False
+        if finalizer is not None:
+            try:
+                finalizer.detach()
+            except Exception:
+                pass
         with self._connections_lock:
             conns = list(self._open_connections)
             self._open_connections.clear()
         for conn in conns:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
+            _safe_close_sqlite(conn)
 
     def __del__(self) -> None:
         try:
@@ -1335,9 +1357,17 @@ class SessionEventLog:
             if cached is not None:
                 self.close_thread_connection()
             conn, ino = self._open_raw_connection()
-            finalizer = weakref.finalize(self, _safe_close_sqlite, conn)
+            owner = _ThreadConnOwner()
+            finalizer = weakref.finalize(
+                owner,
+                _close_sqlite_conn,
+                conn,
+                self._open_connections,
+                self._connections_lock,
+            )
             self._local.conn = conn
             self._local.conn_ino = ino
+            self._local.conn_owner = owner
             self._local.finalizer = finalizer
             with self._connections_lock:
                 self._open_connections.add(conn)
@@ -1364,6 +1394,7 @@ class SessionEventLog:
         finalizer = getattr(self._local, "finalizer", None)
         self._local.conn = None
         self._local.conn_ino = None
+        self._local.conn_owner = None
         self._local.finalizer = None
         self._local.in_use = False
         if finalizer is not None:
@@ -1372,9 +1403,7 @@ class SessionEventLog:
             except Exception:
                 pass
         if cached is not None:
-            with self._connections_lock:
-                self._open_connections.discard(cached)
-            _safe_close_sqlite(cached)
+            _close_sqlite_conn(cached, self._open_connections, self._connections_lock)
 
     @contextmanager
     def _connect(self):
@@ -2151,10 +2180,12 @@ class SessionEventLog:
         with self._read_connect() as conn:
             return self._current_generation_locked(conn, session_key)
 
+    def get_generations_and_last_seqs(self, session_keys: list[str]) -> dict[str, tuple[int, int]]:
+        with self._read_connect() as conn:
+            return state_sidecars.batch_generations_and_last_seqs(conn, session_keys)
+
     def prepare_ingest(self, session_key: str, parser_version: int) -> int:
-        """Return the cursor for this parser. A parser change rebuilds the
-        session log from byte zero so newly supported provider records also
-        appear in existing sessions."""
+        """Return parser cursor; parser changes rebuild from byte zero."""
         version = max(1, int(parser_version))
         blob_names: list[str] = []
         result = 0
@@ -2424,13 +2455,9 @@ class SessionEventLog:
                             )
                         if session_blobs:
                             blob_names.extend(session_blobs)
-                            conn.execute(
-                                "DELETE FROM session_event_raw_blobs WHERE session_key=?",
-                                (key,),
-                            )
+                            conn.execute("DELETE FROM session_event_raw_blobs WHERE session_key=?", (key,))
                         reclaimed = raw_bytes + blob_bytes
-                        current_usage = self._session_usage_locked(conn, key)
-                        updated_usage = max(0, current_usage - reclaimed)
+                        updated_usage = max(0, self._session_usage_locked(conn, key) - reclaimed)
                         conn.execute(
                             "INSERT INTO session_event_storage_usage (session_key, byte_count) VALUES (?, ?) "
                             "ON CONFLICT(session_key) DO UPDATE SET byte_count=excluded.byte_count",

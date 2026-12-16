@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -692,6 +693,39 @@ func TestPairlingConnectModeMatchesEndpointContract(t *testing.T) {
 	}
 }
 
+func TestFileProviderRootsPostBlockedRemotelyGetAllowed(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/fileprovider/roots" {
+			t.Fatalf("remote POST /fileprovider/roots reached upstream")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	for _, mode := range []ExposureMode{ExposureModePairlingConnect, ExposureModePostPair, ExposureModeSSH} {
+		handler := newTestHandlerWithMode(t, upstream.URL, 16384, nil, mode, nil)
+
+		getReq := httptest.NewRequest(http.MethodGet, "http://pairling-connect.local/fileprovider/roots", nil)
+		getReq.Header.Set("Authorization", "Bearer device-token")
+		getRec := httptest.NewRecorder()
+		handler.ServeHTTP(getRec, getReq)
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("mode=%v GET /fileprovider/roots status=%d, want 200", mode, getRec.Code)
+		}
+
+		postReq := httptest.NewRequest(http.MethodPost, "http://pairling-connect.local/fileprovider/roots", strings.NewReader(`{"roots":[]}`))
+		postReq.Header.Set("Authorization", "Bearer device-token")
+		postRec := httptest.NewRecorder()
+		handler.ServeHTTP(postRec, postReq)
+		if postRec.Code != http.StatusMethodNotAllowed && postRec.Code != http.StatusForbidden {
+			t.Fatalf("mode=%v POST /fileprovider/roots status=%d, want 405/403 (body=%s)", mode, postRec.Code, postRec.Body.String())
+		}
+		if !strings.Contains(postRec.Body.String(), "method_not_allowed") && !strings.Contains(postRec.Body.String(), "path_not_allowlisted") {
+			t.Fatalf("mode=%v POST /fileprovider/roots expected method_not_allowed/path_not_allowlisted, got %s", mode, postRec.Body.String())
+		}
+	}
+}
+
 func TestPrePairClaimsAreRateLimitedAndBodyLimited(t *testing.T) {
 	for _, path := range []string{"/pair/psk-activate", "/pair/psk-claim-v2"} {
 		t.Run(path, func(t *testing.T) {
@@ -824,7 +858,7 @@ func TestReverseProxyTransportPoolBufferPoolAndInstantSSEFlush(t *testing.T) {
 	if !ok || transport == nil {
 		t.Fatalf("ReverseProxy Transport = %T, want *http.Transport", handler.proxy.Transport)
 	}
-	if transport.MaxIdleConns != 128 || transport.MaxIdleConnsPerHost != 64 || transport.IdleConnTimeout != 90*time.Second || !transport.DisableCompression {
+	if transport.MaxIdleConns != 8 || transport.MaxIdleConnsPerHost != 8 || transport.IdleConnTimeout != 250*time.Millisecond || !transport.DisableCompression {
 		t.Fatalf("unexpected loopback transport pooling config: %+v", transport)
 	}
 
@@ -935,6 +969,118 @@ func TestMemoryRateLimiterLazyKeyPruningPeriodicSweepAndScoping(t *testing.T) {
 		connectHandler.ServeHTTP(rec, req)
 		if rec.Code != want {
 			t.Fatalf("reauth request %d status = %d, want %d", i+1, rec.Code, want)
+		}
+	}
+}
+
+func TestRequestIDPropagationAndSingleProxyErrorLogWithRedactedCause(t *testing.T) {
+	// 1. Caller-provided X-Pairling-Request-ID and Pairling-Request-ID propagate to upstream & echo in response.
+	var seenIDs []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenIDs = append(seenIDs, r.Header.Get("X-Pairling-Request-ID"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	logger := &recordingLogger{}
+	h := newTestHandler(t, upstream.URL, 1024, logger)
+
+	req1 := httptest.NewRequest(http.MethodGet, "http://pairling-connect.local/sessions-catalog", nil)
+	req1.Header.Set("Authorization", "Bearer dev-tok")
+	req1.Header.Set("X-Pairling-Request-ID", "req_test_123")
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("req1 status = %d", rec1.Code)
+	}
+	if rec1.Header().Get("X-Pairling-Request-ID") != "req_test_123" {
+		t.Fatalf("req1 response X-Pairling-Request-ID = %q, want req_test_123", rec1.Header().Get("X-Pairling-Request-ID"))
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "http://pairling-connect.local/sessions-catalog", nil)
+	req2.Header.Set("Authorization", "Bearer dev-tok")
+	req2.Header.Set("Pairling-Request-ID", "proof_req_456")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Header().Get("X-Pairling-Request-ID") != "proof_req_456" {
+		t.Fatalf("req2 response X-Pairling-Request-ID = %q, want proof_req_456", rec2.Header().Get("X-Pairling-Request-ID"))
+	}
+
+	req3 := httptest.NewRequest(http.MethodGet, "http://pairling-connect.local/sessions-catalog", nil)
+	req3.Header.Set("Authorization", "Bearer dev-tok")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	minted := rec3.Header().Get("X-Pairling-Request-ID")
+	if !strings.HasPrefix(minted, "req_") || len(minted) < 12 {
+		t.Fatalf("req3 minted X-Pairling-Request-ID = %q, want req_<hex>", minted)
+	}
+
+	if len(seenIDs) != 3 || seenIDs[0] != "req_test_123" || seenIDs[1] != "proof_req_456" || seenIDs[2] != minted {
+		t.Fatalf("upstream X-Pairling-Request-IDs = %v", seenIDs)
+	}
+
+	// 2. Bad http.sock permissions (0644) must emit EXACTLY ONE 502 upstream_error Event
+	//    with RequestID, DurationMs, and root cause Err (NO duplicate outcome=forwarded!).
+	tmpDir, err := os.MkdirTemp("/tmp", "pl-uds-obs-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+	badSock := filepath.Join(tmpDir, "http.sock")
+	ln, err := net.Listen("unix", badSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(badSock, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	errLogger := &recordingLogger{}
+	u, _ := url.Parse(upstream.URL)
+	udsHandler, err := NewHandler(Options{
+		Upstream:           u,
+		UpstreamSocketPath: badSock,
+		Mode:               ExposureModePairlingConnect,
+		Logger:             errLogger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	badReq := httptest.NewRequest(http.MethodGet, "http://pairling-connect.local/sessions-catalog", nil)
+	badReq.Header.Set("Authorization", "Bearer dev-tok")
+	badReq.Header.Set("X-Pairling-Request-ID", "req_bad_perms_789")
+	badRec := httptest.NewRecorder()
+	udsHandler.ServeHTTP(badRec, badReq)
+
+	if badRec.Code != http.StatusBadGateway {
+		t.Fatalf("bad perms http.sock status = %d, want 502", badRec.Code)
+	}
+	if badRec.Header().Get("X-Pairling-Request-ID") != "req_bad_perms_789" {
+		t.Fatalf("502 response missing echoed X-Pairling-Request-ID: %q", badRec.Header().Get("X-Pairling-Request-ID"))
+	}
+	errLogger.mu.Lock()
+	evs := append([]Event(nil), errLogger.events...)
+	errLogger.mu.Unlock()
+	if len(evs) != 1 {
+		t.Fatalf("proxyError emitted %d events (double-log bug!), want 1: %+v", len(evs), evs)
+	}
+	if evs[0].Status != http.StatusBadGateway || evs[0].Outcome != "upstream_error" {
+		t.Fatalf("unexpected proxyError event: %+v", evs[0])
+	}
+	if evs[0].RequestID != "req_bad_perms_789" {
+		t.Fatalf("proxyError RequestID = %q, want req_bad_perms_789", evs[0].RequestID)
+	}
+	if !strings.Contains(evs[0].Err, "unsafe permissions") {
+		t.Fatalf("proxyError Err missing root cause: %q", evs[0].Err)
+	}
+
+	// 3. sanitizeGatewayErr must redact secrets, bearer tokens, and auth URLs.
+	redacted := sanitizeGatewayErr(fmt.Errorf("failed Bearer tok_abc123 sk-secret999 https://login.tailscale.com/a/secretpath\nnewline"))
+	for _, forbidden := range []string{"tok_abc123", "sk-secret999", "secretpath", "\n"} {
+		if strings.Contains(redacted, forbidden) {
+			t.Fatalf("sanitizeGatewayErr leaked %q in %q", forbidden, redacted)
 		}
 	}
 }

@@ -12,13 +12,17 @@ import concurrent.futures
 import json
 import os
 import subprocess
+import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import fileprovider_http
 import outbox_cleanup
+import runtime_paths
 from providers.base import managed_child_environment
 
 
@@ -138,23 +142,126 @@ MERGE_TWO_MODELS_SYSTEM_PROMPT = (
 MAX_THINK_CONTEXT_CHARS = 180_000
 MAX_REPO_FILE_PREVIEW_BYTES = 16_384
 MAX_TOTAL_REPO_PREVIEW_CHARS = 64_000
+_SENSITIVE_FILENAMES = frozenset({
+    ".env", ".npmrc", ".netrc", ".pypirc", ".git-credentials", ".pgpass", ".my.cnf",
+    ".bash_history", ".zsh_history", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "credentials", "e2ee-identity.json", "mcp-bridge.json",
+    "internal-hook-token", "pty-broker-token", "connectd-bus-token",
+})
+_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx")
+_SENSITIVE_DIR_PARTS = frozenset({".ssh", ".aws", ".gnupg", ".kube", ".claude", ".codex", ".omp", ".gemini"})
+_ENV_EXAMPLE_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
 
 
-def _read_safe_repo_file_preview(raw_path: str, *, home_dir: Path | None = None) -> str | None:
-    """Read a bounded UTF-8 snippet of a regular non-symlink file inside the user's home or /tmp."""
+def _is_within_root(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _is_sensitive_dot_or_secret(resolved: Path, home_resolved: Path) -> bool:
+    try:
+        rel_parts = resolved.relative_to(home_resolved).parts
+        if rel_parts and rel_parts[0].startswith("."):
+            return True
+    except ValueError:
+        pass
+    if any(part in _SENSITIVE_DIR_PARTS for part in resolved.parts):
+        return True
+    name_low = resolved.name.lower()
+    if name_low in _SENSITIVE_FILENAMES:
+        return True
+    if name_low.startswith(".env.") and name_low not in _ENV_EXAMPLE_NAMES:
+        return True
+    return any(name_low.endswith(sfx) for sfx in _SENSITIVE_SUFFIXES)
+
+
+def _registered_project_roots(*, home_dir: Path | None = None) -> tuple[Path, ...]:
+    cfg_path = (
+        (home_dir / "Library" / "Application Support" / "Pairling" / "fileprovider_roots.json")
+        if home_dir is not None
+        else (runtime_paths.app_support_root() / "fileprovider_roots.json")
+    )
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    entries = raw.get("roots") if isinstance(raw, dict) else None
+    if not isinstance(entries, list):
+        return ()
+    out: list[Path] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        raw_p = str(item.get("path") or "").strip()
+        if not raw_p or "\x00" in raw_p:
+            continue
+        cand = Path(raw_p).expanduser()
+        try:
+            if cand.is_symlink() or fileprovider_http.is_forbidden_path(cand, home_dir=home_dir):
+                continue
+            res = cand.resolve(strict=True)
+            if res.is_dir() and not fileprovider_http.is_forbidden_path(res, home_dir=home_dir):
+                out.append(res)
+        except OSError:
+            continue
+    return tuple(out)
+
+
+def _ideation_allowed_roots(
+    *,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
+) -> tuple[Path, ...]:
+    if allowed_roots is not None:
+        resolved_roots: list[Path] = []
+        for root in allowed_roots:
+            res = root.expanduser().resolve(strict=False)
+            if not fileprovider_http.is_forbidden_path(res, home_dir=home_dir):
+                resolved_roots.append(res)
+        return tuple(resolved_roots)
+    home_resolved = (home_dir or Path.home()).expanduser().resolve(strict=False)
+    return (home_resolved, *_registered_project_roots(home_dir=home_dir))
+
+
+def _read_safe_repo_file_preview(
+    raw_path: str,
+    *,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
+    extra_roots: Sequence[Path] = (),
+) -> str | None:
+    """Read a bounded UTF-8 snippet of a non-symlink regular file under allowed non-sensitive roots."""
     cleaned = str(raw_path or "").strip()
-    if not cleaned:
+    if not cleaned or "\x00" in cleaned:
         return None
     candidate = Path(cleaned).expanduser()
+    home_resolved = (home_dir or Path.home()).expanduser().resolve(strict=False)
+    extra_resolved = tuple(p.expanduser().resolve(strict=False) for p in extra_roots)
     try:
         if candidate.is_symlink() or not candidate.is_file():
             return None
         resolved = candidate.resolve(strict=True)
-        allowed_roots = [(home_dir or Path.home()).expanduser().resolve(strict=False), Path("/tmp").resolve(strict=False)]
-        if not any(resolved == root or root in resolved.parents for root in allowed_roots):
+        in_extra = any(_is_within_root(resolved, root) for root in extra_resolved)
+        if not in_extra:
+            if (
+                fileprovider_http.is_forbidden_path(candidate, home_dir=home_dir)
+                or fileprovider_http.is_forbidden_path(resolved, home_dir=home_dir)
+                or _is_sensitive_dot_or_secret(resolved, home_resolved)
+            ):
+                return None
+            roots = _ideation_allowed_roots(home_dir=home_dir, allowed_roots=allowed_roots)
+            if not any(_is_within_root(resolved, root) for root in roots):
+                return None
+        elif fileprovider_http.is_forbidden_path(resolved, home_dir=home_dir):
             return None
-        with open(resolved, "rb") as fh:
-            raw = fh.read(MAX_REPO_FILE_PREVIEW_BYTES + 1)
+        fd = os.open(str(resolved), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fh = os.fdopen(fd, "rb")
+            fd = -1
+            with fh:
+                raw = fh.read(MAX_REPO_FILE_PREVIEW_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except OSError:
         return None
     if not raw or b"\x00" in raw:
@@ -163,9 +270,7 @@ def _read_safe_repo_file_preview(raw_path: str, *, home_dir: Path | None = None)
     text = raw[:MAX_REPO_FILE_PREVIEW_BYTES].decode("utf-8", errors="replace").strip()
     if not text:
         return None
-    if truncated:
-        return text + "\n… [truncated]"
-    return text
+    return (text + "\n… [truncated]") if truncated else text
 
 
 @dataclass(frozen=True)
@@ -333,7 +438,11 @@ def format_materials_context(
             local_hint = f" (local file: {resolved_local_path})" if resolved_local_path is not None else ""
             att_lines.append(f"- {cite_prefix}[{kind}]{id_tag} {name}{local_hint}")
             if resolved_local_path is not None and preview_chars < MAX_TOTAL_REPO_PREVIEW_CHARS:
-                snippet = _read_safe_repo_file_preview(str(resolved_local_path), home_dir=home_dir)
+                snippet = _read_safe_repo_file_preview(
+                    str(resolved_local_path),
+                    home_dir=home_dir,
+                    extra_roots=(resolved_local_path.parent,),
+                )
                 if snippet:
                     remaining = MAX_TOTAL_REPO_PREVIEW_CHARS - preview_chars
                     clipped = snippet[:remaining]
@@ -378,21 +487,68 @@ def format_history_context(history: list[dict[str, Any]] | None) -> str:
     return "### Conversation So Far\n" + "\n\n---\n\n".join(blocks)
 
 
+def _validate_ideation_dir(
+    raw_path: str,
+    *,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
+) -> Path | None:
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return None
+    if "\x00" in cleaned:
+        raise OutboxIdeationError("path_forbidden", "Workspace path is forbidden.", status=403)
+    candidate = Path(cleaned).expanduser()
+    home_resolved = (home_dir or Path.home()).expanduser().resolve(strict=False)
+    roots = _ideation_allowed_roots(home_dir=home_dir, allowed_roots=allowed_roots)
+    if candidate.is_symlink():
+        raise OutboxIdeationError("path_forbidden", "Symlink workspace paths are forbidden.", status=403)
+    resolved_soft = candidate.resolve(strict=False)
+    if (
+        fileprovider_http.is_forbidden_path(candidate, home_dir=home_dir)
+        or fileprovider_http.is_forbidden_path(resolved_soft, home_dir=home_dir)
+        or _is_sensitive_dot_or_secret(resolved_soft, home_resolved)
+        or not any(_is_within_root(resolved_soft, root) for root in roots)
+    ):
+        raise OutboxIdeationError("path_forbidden", "Workspace path is forbidden or outside allowed roots.", status=403)
+    try:
+        if resolved_soft.is_dir():
+            resolved = candidate.resolve(strict=True)
+            if (
+                fileprovider_http.is_forbidden_path(resolved, home_dir=home_dir)
+                or _is_sensitive_dot_or_secret(resolved, home_resolved)
+                or not any(_is_within_root(resolved, root) for root in roots)
+            ):
+                raise OutboxIdeationError("path_forbidden", "Workspace path resolves to a forbidden location.", status=403)
+            return resolved
+    except OSError:
+        return None
+    return None
+
+
+def _empty_ideation_sandbox_dir() -> Path:
+    sandbox = Path(tempfile.gettempdir()) / "pairling-ideation-sandbox"
+    try:
+        sandbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return sandbox.resolve(strict=False)
+    except OSError:
+        return sandbox
+
+
 def resolve_ideation_cwd(
     *,
     materials: dict[str, Any] | None,
     draft_dir: Path | None,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
 ) -> Path:
-    """Pick the best working directory: valid target Mac project if set, else attached repo source, else draft_dir, else /tmp."""
+    """Pick a safe allowlisted working directory: target project, repo source, draft_dir, or isolated sandbox."""
     if isinstance(materials, dict):
         raw_project = str(materials.get("target_project_path") or "").strip()
         if raw_project:
-            candidate = Path(raw_project).expanduser()
-            try:
-                if candidate.is_dir() and not candidate.is_symlink():
-                    return candidate.resolve()
-            except OSError:
-                pass
+            valid_proj = _validate_ideation_dir(raw_project, home_dir=home_dir, allowed_roots=allowed_roots)
+            if valid_proj is not None:
+                return valid_proj
         repo_sources = materials.get("repo_sources") or []
         if isinstance(repo_sources, list):
             for entry in repo_sources:
@@ -403,18 +559,18 @@ def resolve_ideation_cwd(
                     continue
                 repo_path = Path(raw_repo).expanduser()
                 candidate_dir = repo_path if bool(entry.get("is_directory", True)) else repo_path.parent
-                try:
-                    if candidate_dir.is_dir() and not candidate_dir.is_symlink():
-                        return candidate_dir.resolve()
-                except OSError:
-                    continue
+                valid_repo = _validate_ideation_dir(str(candidate_dir), home_dir=home_dir, allowed_roots=allowed_roots)
+                if valid_repo is not None:
+                    return valid_repo
     if draft_dir is not None:
+        if draft_dir.is_symlink() or fileprovider_http.is_forbidden_path(draft_dir, home_dir=home_dir):
+            raise OutboxIdeationError("path_forbidden", "Draft directory is forbidden.", status=403)
         try:
             draft_dir.mkdir(parents=True, exist_ok=True)
-            return draft_dir
+            return draft_dir.resolve(strict=False)
         except OSError:
             pass
-    return Path("/tmp")
+    return _empty_ideation_sandbox_dir()
 
 
 INLINE_ONLY_GROUNDING_RULE = (
@@ -452,28 +608,44 @@ def materials_need_external_tools(
     return False
 
 
-def _antigravity_trusted_settings_json(*paths: Path | None) -> str | None:
+def _antigravity_trusted_settings_json(
+    *paths: Path | None,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
+) -> str | None:
     trusted: list[str] = []
     seen: set[str] = set()
+    explicit_roots = (
+        tuple(r.expanduser().resolve(strict=False) for r in allowed_roots)
+        if allowed_roots is not None
+        else _registered_project_roots(home_dir=home_dir)
+    )
 
     def _add(raw: str | Path | None) -> None:
         if raw is None:
             return
         text = str(raw).strip()
-        if text and text not in seen:
-            seen.add(text)
-            trusted.append(text)
+        if not text or text in seen:
+            return
+        if fileprovider_http.is_forbidden_path(Path(text), home_dir=home_dir):
+            return
+        seen.add(text)
+        trusted.append(text)
 
-    for p in paths:
-        if p is not None:
-            _add(p)
+    if explicit_roots:
+        for p in paths:
+            if p is None or p.is_symlink():
+                continue
             try:
-                _add(p.resolve())
+                resolved = p.resolve(strict=False)
             except OSError:
-                pass
-    settings_path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+                continue
+            if any(_is_within_root(resolved, root) for root in explicit_roots):
+                _add(resolved)
+    base_home = (home_dir or Path.home()).expanduser()
+    settings_path = base_home / ".gemini" / "antigravity-cli" / "settings.json"
     try:
-        if settings_path.is_file():
+        if settings_path.is_file() and not settings_path.is_symlink():
             payload = json.loads(settings_path.read_text(encoding="utf-8"))
             if isinstance(payload, dict) and isinstance(payload.get("trustedWorkspaces"), list):
                 for item in payload["trustedWorkspaces"][:64]:
@@ -481,9 +653,29 @@ def _antigravity_trusted_settings_json(*paths: Path | None) -> str | None:
                         _add(item)
     except (OSError, ValueError, TypeError):
         pass
-    if not trusted:
-        return None
-    return json.dumps({"trustedWorkspaces": trusted}, separators=(",", ":"))
+    return json.dumps({"trustedWorkspaces": trusted}, separators=(",", ":")) if trusted else None
+
+
+def _is_omp_cwd_allowed(
+    cwd: Path,
+    *,
+    draft_dir: Path | None,
+    home_dir: Path | None,
+    allowed_roots: Sequence[Path] | None,
+) -> bool:
+    if cwd.is_symlink() or fileprovider_http.is_forbidden_path(cwd, home_dir=home_dir):
+        return False
+    resolved = cwd.resolve(strict=False)
+    if fileprovider_http.is_forbidden_path(resolved, home_dir=home_dir):
+        return False
+    home_resolved = (home_dir or Path.home()).expanduser().resolve(strict=False)
+    if _is_sensitive_dot_or_secret(resolved, home_resolved):
+        return False
+    if draft_dir is not None and not draft_dir.is_symlink():
+        if _is_within_root(resolved, draft_dir.resolve(strict=False)):
+            return True
+    roots = _ideation_allowed_roots(home_dir=home_dir, allowed_roots=allowed_roots)
+    return any(_is_within_root(resolved, root) for root in roots)
 
 
 def build_ideation_command(
@@ -496,25 +688,24 @@ def build_ideation_command(
     cwd: Path,
     draft_dir: Path | None = None,
     allow_tools: bool = True,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
 ) -> tuple[list[str], str | None]:
-    """Build a session-hidden noninteractive command for the given provider."""
+    """Build a session-hidden read-only noninteractive command for the given provider."""
+    if fileprovider_http.is_forbidden_path(cwd, home_dir=home_dir):
+        raise OutboxIdeationError("path_forbidden", "Workspace path is forbidden.", status=403)
     effective_system = system_prompt if allow_tools else (system_prompt + INLINE_ONLY_GROUNDING_RULE)
     combined = f"{effective_system}\n\n{user_prompt}"
+    safe_draft = draft_dir is not None and draft_dir.is_dir() and not draft_dir.is_symlink() and draft_dir != cwd
 
     if provider_id == "claude":
         cmd = [
-            str(cli_path),
-            "-p",
-            "--output-format",
-            "text",
-            "--no-session-persistence",
-            "--disable-slash-commands",
-            "--permission-mode",
-            "plan",
+            str(cli_path), "-p", "--output-format", "text", "--no-session-persistence",
+            "--disable-slash-commands", "--permission-mode", "plan",
         ]
         if not allow_tools:
             cmd.extend(["--tools", ""])
-        if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
+        if safe_draft:
             cmd.extend(["--add-dir", str(draft_dir)])
         if model:
             cmd.extend(["--model", model])
@@ -523,16 +714,8 @@ def build_ideation_command(
 
     if provider_id == "codex":
         cmd = [
-            str(cli_path),
-            "exec",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "read-only",
-            "--ask-for-approval",
-            "never",
-            "-C",
-            str(cwd),
+            str(cli_path), "exec", "--ephemeral", "--skip-git-repo-check",
+            "--sandbox", "read-only", "--ask-for-approval", "never", "-C", str(cwd),
         ]
         if model:
             cmd.extend(["--model", model])
@@ -541,17 +724,20 @@ def build_ideation_command(
 
     if provider_id == "omp":
         cmd = [
-            str(cli_path),
-            "-p",
-            "--no-session",
-            "--mode",
-            "text",
-            "--system-prompt",
-            effective_system,
+            str(cli_path), "-p", "--no-session", "--mode", "text",
+            "--no-pty", "--no-lsp", "--no-extensions", "--no-skills",
+            "--system-prompt", effective_system,
         ]
         if not allow_tools:
             cmd.append("--no-tools")
-        if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
+        else:
+            if not _is_omp_cwd_allowed(cwd, draft_dir=draft_dir, home_dir=home_dir, allowed_roots=allowed_roots):
+                if draft_dir is not None and draft_dir.is_dir() and not draft_dir.is_symlink() and not fileprovider_http.is_forbidden_path(draft_dir, home_dir=home_dir) and allowed_roots is None:
+                    cmd.extend(["--cwd", str(draft_dir)])
+                else:
+                    raise OutboxIdeationError("path_forbidden", "OMP workspace path is not allowlisted.", status=403)
+            cmd.extend(["--tools", "read,grep,glob"])
+        if safe_draft:
             cmd.extend(["--add-dir", str(draft_dir)])
         if model:
             cmd.extend(["--model", model])
@@ -559,18 +745,12 @@ def build_ideation_command(
         return cmd, None
 
     if provider_id == "antigravity":
-        cmd = [
-            str(cli_path),
-            "--output-format",
-            "text",
-            "--disable-slash-commands",
-        ]
+        cmd = [str(cli_path), "--output-format", "text", "--disable-slash-commands", "--mode", "plan"]
         if allow_tools:
-            cmd.extend(["--mode", "plan"])
-        trusted_json = _antigravity_trusted_settings_json(cwd, draft_dir)
-        if trusted_json:
-            cmd.extend(["--settings", trusted_json])
-        if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
+            trusted_json = _antigravity_trusted_settings_json(cwd, draft_dir, home_dir=home_dir, allowed_roots=allowed_roots)
+            if trusted_json:
+                cmd.extend(["--settings", trusted_json])
+        if safe_draft:
             cmd.extend(["--add-dir", str(draft_dir)])
         if model:
             cmd.extend(["--model", model])
@@ -578,12 +758,8 @@ def build_ideation_command(
         return cmd, None
 
     if provider_id == "gemini_cli":
-        cmd = [
-            str(cli_path),
-            "--approval-mode",
-            "plan",
-        ]
-        if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
+        cmd = [str(cli_path), "--approval-mode", "plan"]
+        if safe_draft:
             cmd.extend(["--include-directories", str(draft_dir)])
         if model:
             cmd.extend(["--model", model])
@@ -592,20 +768,19 @@ def build_ideation_command(
 
     if provider_id == "copilot":
         cmd = [
-            str(cli_path),
+            str(cli_path), "--mode", "plan", "--deny-tool=write", "--deny-tool=shell",
+            "--disable-builtin-mcps", "--disallow-temp-dir", "--no-custom-instructions", "--no-auto-update",
         ]
-        if draft_dir is not None and draft_dir.is_dir() and draft_dir != cwd:
+        if not allow_tools:
+            cmd.append("--available-tools=")
+        if safe_draft:
             cmd.extend(["--add-dir", str(draft_dir)])
         if model:
             cmd.extend(["--model", model])
         cmd.append(f"-p={combined}")
         return cmd, None
 
-    raise OutboxIdeationError(
-        "unsupported_ideation_provider",
-        f"Provider '{provider_id}' does not support Think workspace turns.",
-        status=400,
-    )
+    raise OutboxIdeationError("unsupported_ideation_provider", f"Provider '{provider_id}' does not support Think workspace turns.", status=400)
 
 
 def _provider_display_label(pid: str) -> str:
@@ -687,6 +862,8 @@ def _execute_provider_prompt(
     user_prompt: str,
     cwd: Path,
     draft_dir: Path | None = None,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
     timeout_seconds: int = 300,
     allow_tools: bool = True,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
@@ -696,33 +873,20 @@ def _execute_provider_prompt(
     if len(user_prompt) > MAX_THINK_CONTEXT_CHARS:
         head_budget = 60_000
         tail_budget = MAX_THINK_CONTEXT_CHARS - head_budget - 40
-        user_prompt = (
-            user_prompt[:head_budget]
-            + "\n\n[… middle truncated …]\n\n"
-            + user_prompt[-tail_budget:]
-        )
+        user_prompt = user_prompt[:head_budget] + "\n\n[… middle truncated …]\n\n" + user_prompt[-tail_budget:]
 
     pid = provider_id.strip().lower()
     provider_label = _provider_display_label(pid)
     resolver = binary_resolver or outbox_cleanup._resolve_provider_binary
     cli_path = resolver(pid)
     if cli_path is None:
-        raise OutboxIdeationError(
-            "ideation_cli_not_found",
-            f"{pid} CLI was not found on this Mac.",
-            status=503,
-        )
+        raise OutboxIdeationError("ideation_cli_not_found", f"{pid} CLI was not found on this Mac.", status=503)
 
     clean_model = (model or "").strip() or None
     cmd, stdin_text = build_ideation_command(
-        provider_id=pid,
-        cli_path=cli_path,
-        model=clean_model,
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        cwd=cwd,
-        draft_dir=draft_dir,
-        allow_tools=allow_tools,
+        provider_id=pid, cli_path=cli_path, model=clean_model,
+        system_prompt=system_prompt, user_prompt=user_prompt, cwd=cwd,
+        draft_dir=draft_dir, allow_tools=allow_tools, home_dir=home_dir, allowed_roots=allowed_roots,
     )
     env = managed_child_environment()
     env["PAIRLING_OUTBOX_IDEATION"] = "1"
@@ -733,16 +897,7 @@ def _execute_provider_prompt(
         if progress_callback is None:
             return
         try:
-            progress_callback(
-                {
-                    "phase": phase,
-                    "provider": pid,
-                    "model": clean_model,
-                    "step": step,
-                    "word_count": word_count,
-                    "message": message,
-                }
-            )
+            progress_callback({"phase": phase, "provider": pid, "model": clean_model, "step": step, "word_count": word_count, "message": message})
         except Exception:
             pass
 
@@ -751,63 +906,28 @@ def _execute_provider_prompt(
     if runner is not None or progress_callback is None:
         run_fn = runner or subprocess.run
         try:
-            proc = run_fn(
-                cmd,
-                input=stdin_text,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                cwd=str(cwd),
-                env=env,
-            )
+            proc = run_fn(cmd, input=stdin_text, capture_output=True, text=True, timeout=timeout_seconds, cwd=str(cwd), env=env)
         except subprocess.TimeoutExpired as exc:
-            raise OutboxIdeationError(
-                "ideation_timeout",
-                f"{pid} timed out while thinking.",
-                status=504,
-            ) from exc
+            raise OutboxIdeationError("ideation_timeout", f"{pid} timed out while thinking.", status=504) from exc
         except OSError as exc:
-            raise OutboxIdeationError(
-                "ideation_launch_failed",
-                f"Could not launch {pid}: {exc}",
-                status=502,
-            ) from exc
-
+            raise OutboxIdeationError("ideation_launch_failed", f"Could not launch {pid}: {exc}", status=502) from exc
         if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()[:400]
-            raise OutboxIdeationError(
-                "ideation_provider_failed",
-                f"{pid} failed: {err or f'exit {proc.returncode}'}",
-                status=502,
-            )
-
+            err = outbox_cleanup.summarize_cli_error(proc.stderr, proc.stdout, returncode=proc.returncode)
+            raise OutboxIdeationError("ideation_provider_failed", f"{pid} failed: {err}", status=502)
         output = (proc.stdout or "").strip()
         if not output:
-            raise OutboxIdeationError(
-                "ideation_empty_output",
-                f"{pid} returned an empty response.",
-                status=502,
-            )
+            raise OutboxIdeationError("ideation_empty_output", f"{pid} returned an empty response.", status=502)
         _emit_progress("completed", f"{provider_label} finished.", step=2, word_count=len(output.split()))
         return output
 
     started = time.time()
     try:
         popen = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=str(cwd),
-            env=env,
+            cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(cwd), env=env,
         )
     except OSError as exc:
-        raise OutboxIdeationError(
-            "ideation_launch_failed",
-            f"Could not launch {pid}: {exc}",
-            status=502,
-        ) from exc
+        raise OutboxIdeationError("ideation_launch_failed", f"Could not launch {pid}: {exc}", status=502) from exc
 
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
@@ -848,11 +968,9 @@ def _execute_provider_prompt(
     t_out.start()
     t_err.start()
 
-    last_message = ""
-    step_num = 1
+    last_message, step_num = "", 1
     while True:
-        rc = popen.poll()
-        if rc is not None:
+        if popen.poll() is not None:
             break
         elapsed = time.time() - started
         if elapsed >= timeout_seconds:
@@ -864,39 +982,24 @@ def _execute_provider_prompt(
                     popen.kill()
                 except Exception:
                     pass
-            raise OutboxIdeationError(
-                "ideation_timeout",
-                f"{pid} timed out while thinking.",
-                status=504,
-            )
-
+            raise OutboxIdeationError("ideation_timeout", f"{pid} timed out while thinking.", status=504)
         with chunks_lock:
             current_out = "".join(stdout_chunks)
         words = len(current_out.split())
         if words > 0:
-            step_num = max(step_num, 2)
-            msg = f"Drafting with {provider_label} · {words} words…"
-            phase = "generating"
+            step_num, msg, phase = max(step_num, 2), f"Drafting with {provider_label} · {words} words…", "generating"
         elif pid == "antigravity" and allow_tools and elapsed >= 2.0:
             hint = _latest_antigravity_step_hint(started)
             if hint is not None:
-                agy_step, agy_msg = hint
-                step_num = max(step_num, agy_step + 1)
-                msg = f"{provider_label} · {agy_msg}"
-                phase = "tool"
+                step_num, msg, phase = max(step_num, hint[0] + 1), f"{provider_label} · {hint[1]}", "tool"
             else:
-                msg = f"Reasoning with {provider_label}…"
-                phase = "thinking"
+                msg, phase = f"Reasoning with {provider_label}…", "thinking"
         elif elapsed < 5.0:
-            msg = f"Reading notebook sources with {provider_label}…"
-            phase = "thinking"
+            msg, phase = f"Reading notebook sources with {provider_label}…", "thinking"
         elif elapsed < 18.0:
-            msg = f"Reasoning with {provider_label}…"
-            phase = "thinking"
+            msg, phase = f"Reasoning with {provider_label}…", "thinking"
         else:
-            msg = f"Synthesizing response with {provider_label}…"
-            phase = "thinking"
-
+            msg, phase = f"Synthesizing response with {provider_label}…", "thinking"
         if msg != last_message:
             last_message = msg
             _emit_progress(phase, msg, step=step_num, word_count=words)
@@ -904,24 +1007,13 @@ def _execute_provider_prompt(
 
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
-    stdout_text = "".join(stdout_chunks)
-    stderr_text = "".join(stderr_chunks)
-
+    stdout_text, stderr_text = "".join(stdout_chunks), "".join(stderr_chunks)
     if popen.returncode != 0:
-        err = (stderr_text or stdout_text or "").strip()[:400]
-        raise OutboxIdeationError(
-            "ideation_provider_failed",
-            f"{pid} failed: {err or f'exit {popen.returncode}'}",
-            status=502,
-        )
-
+        err = outbox_cleanup.summarize_cli_error(stderr_text, stdout_text, returncode=popen.returncode)
+        raise OutboxIdeationError("ideation_provider_failed", f"{pid} failed: {err}", status=502)
     output = stdout_text.strip()
     if not output:
-        raise OutboxIdeationError(
-            "ideation_empty_output",
-            f"{pid} returned an empty response.",
-            status=502,
-        )
+        raise OutboxIdeationError("ideation_empty_output", f"{pid} returned an empty response.", status=502)
     _emit_progress("completed", f"{provider_label} finished.", step=step_num + 1, word_count=len(output.split()))
     return output
 
@@ -933,37 +1025,25 @@ def compose_turn_prompt(
     materials: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None,
+    home_dir: Path | None = None,
     pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
 ) -> tuple[str, str]:
     """Return (effective_user_label, full_model_prompt) for one Think turn."""
-    clean_prompt = (prompt or "").strip()
-    clean_move = (move or "").strip().lower()
+    clean_prompt, clean_move = (prompt or "").strip(), (move or "").strip().lower()
     if clean_move:
         if clean_move not in IDEATION_MOVES:
-            raise OutboxIdeationError(
-                "unknown_ideation_move",
-                f"Unknown ideation move '{clean_move}'.",
-                status=400,
-            )
+            raise OutboxIdeationError("unknown_ideation_move", f"Unknown ideation move '{clean_move}'.", status=400)
         move_label, move_instruction = IDEATION_MOVES[clean_move]
         if clean_prompt:
-            user_message = f"{move_instruction}\n\nAdditional user focus:\n{clean_prompt}"
-            display_label = f"{move_label}: {clean_prompt}"
+            user_message, display_label = f"{move_instruction}\n\nAdditional user focus:\n{clean_prompt}", f"{move_label}: {clean_prompt}"
         else:
-            user_message = move_instruction
-            display_label = move_label
+            user_message, display_label = move_instruction, move_label
     else:
         if not clean_prompt:
             raise OutboxIdeationError("empty_prompt", "Enter a prompt or pick an ideation move.", status=400)
-        user_message = clean_prompt
-        display_label = clean_prompt
-
+        user_message, display_label = clean_prompt, clean_prompt
     parts: list[str] = []
-    materials_text = format_materials_context(
-        materials,
-        draft_dir=draft_dir,
-        pairdrop_path_resolver=pairdrop_path_resolver,
-    )
+    materials_text = format_materials_context(materials, draft_dir=draft_dir, home_dir=home_dir, pairdrop_path_resolver=pairdrop_path_resolver)
     if materials_text:
         parts.append("## Attached Outbox Materials\n" + materials_text)
     history_text = format_history_context(history)
@@ -982,6 +1062,8 @@ def run_think_turn(
     materials: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
     timeout_seconds: int = 300,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
@@ -990,27 +1072,16 @@ def run_think_turn(
 ) -> tuple[str, str]:
     """Run one Think turn and return (effective_user_label, assistant_reply)."""
     display_label, full_prompt = compose_turn_prompt(
-        prompt=prompt,
-        move=move,
-        materials=materials,
-        history=history,
-        draft_dir=draft_dir,
-        pairdrop_path_resolver=pairdrop_path_resolver,
+        prompt=prompt, move=move, materials=materials, history=history,
+        draft_dir=draft_dir, home_dir=home_dir, pairdrop_path_resolver=pairdrop_path_resolver,
     )
-    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
+    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir, home_dir=home_dir, allowed_roots=allowed_roots)
     allow_tools = materials_need_external_tools(materials, move=move, prompt=prompt)
     reply = _execute_provider_prompt(
-        provider_id=provider_id,
-        model=model,
-        system_prompt=IDEATION_SYSTEM_PROMPT,
-        user_prompt=full_prompt,
-        cwd=cwd,
-        draft_dir=draft_dir,
-        timeout_seconds=timeout_seconds,
-        allow_tools=allow_tools,
-        progress_callback=progress_callback,
-        binary_resolver=binary_resolver,
-        runner=runner,
+        provider_id=provider_id, model=model, system_prompt=IDEATION_SYSTEM_PROMPT,
+        user_prompt=full_prompt, cwd=cwd, draft_dir=draft_dir, home_dir=home_dir,
+        allowed_roots=allowed_roots, timeout_seconds=timeout_seconds, allow_tools=allow_tools,
+        progress_callback=progress_callback, binary_resolver=binary_resolver, runner=runner,
     )
     return display_label, reply
 
@@ -1026,6 +1097,8 @@ def run_think_compare(
     materials: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
     timeout_seconds: int = 300,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
@@ -1034,59 +1107,29 @@ def run_think_compare(
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """Run the same Think prompt concurrently on two providers and return both sides."""
     display_label, full_prompt = compose_turn_prompt(
-        prompt=prompt,
-        move=move,
-        materials=materials,
-        history=history,
-        draft_dir=draft_dir,
-        pairdrop_path_resolver=pairdrop_path_resolver,
+        prompt=prompt, move=move, materials=materials, history=history,
+        draft_dir=draft_dir, home_dir=home_dir, pairdrop_path_resolver=pairdrop_path_resolver,
     )
-    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
+    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir, home_dir=home_dir, allowed_roots=allowed_roots)
     allow_tools = materials_need_external_tools(materials, move=move, prompt=prompt)
 
     def _run_side(pid: str, mdl: str | None) -> dict[str, Any]:
         try:
             content = _execute_provider_prompt(
-                provider_id=pid,
-                model=mdl,
-                system_prompt=IDEATION_SYSTEM_PROMPT,
-                user_prompt=full_prompt,
-                cwd=cwd,
-                draft_dir=draft_dir,
-                timeout_seconds=timeout_seconds,
-                allow_tools=allow_tools,
-                progress_callback=progress_callback,
-                binary_resolver=binary_resolver,
-                runner=runner,
+                provider_id=pid, model=mdl, system_prompt=IDEATION_SYSTEM_PROMPT,
+                user_prompt=full_prompt, cwd=cwd, draft_dir=draft_dir, home_dir=home_dir,
+                allowed_roots=allowed_roots, timeout_seconds=timeout_seconds, allow_tools=allow_tools,
+                progress_callback=progress_callback, binary_resolver=binary_resolver, runner=runner,
             )
-            return {
-                "ok": True,
-                "provider": pid,
-                "model": mdl,
-                "content": content,
-                "error": None,
-            }
+            return {"ok": True, "provider": pid, "model": mdl, "content": content, "error": None}
         except OutboxIdeationError as exc:
-            return {
-                "ok": False,
-                "provider": pid,
-                "model": mdl,
-                "content": None,
-                "error": exc.message,
-            }
+            return {"ok": False, "provider": pid, "model": mdl, "content": None, "error": exc.message}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fut_a = pool.submit(_run_side, provider_a, model_a)
-        fut_b = pool.submit(_run_side, provider_b, model_b)
-        side_a = fut_a.result()
-        side_b = fut_b.result()
-
+        fut_a, fut_b = pool.submit(_run_side, provider_a, model_a), pool.submit(_run_side, provider_b, model_b)
+        side_a, side_b = fut_a.result(), fut_b.result()
     if not side_a["ok"] and not side_b["ok"]:
-        raise OutboxIdeationError(
-            "compare_both_failed",
-            f"Both models failed ({provider_a}: {side_a['error']}; {provider_b}: {side_b['error']}).",
-            status=502,
-        )
+        raise OutboxIdeationError("compare_both_failed", f"Both models failed ({provider_a}: {side_a['error']}; {provider_b}: {side_b['error']}).", status=502)
     return display_label, side_a, side_b
 
 
@@ -1104,6 +1147,8 @@ def run_think_merge(
     materials: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
     timeout_seconds: int = 300,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
@@ -1113,13 +1158,8 @@ def run_think_merge(
     """Synthesize two Ask Two Models replies into one unified perspective."""
     label_a = f"{side_a_provider} ({side_a_model})" if side_a_model else side_a_provider
     label_b = f"{side_b_provider} ({side_b_model})" if side_b_model else side_b_provider
-
     parts: list[str] = []
-    materials_text = format_materials_context(
-        materials,
-        draft_dir=draft_dir,
-        pairdrop_path_resolver=pairdrop_path_resolver,
-    )
+    materials_text = format_materials_context(materials, draft_dir=draft_dir, home_dir=home_dir, pairdrop_path_resolver=pairdrop_path_resolver)
     if materials_text:
         parts.append("## Attached Outbox Materials\n" + materials_text)
     history_text = format_history_context(history)
@@ -1132,19 +1172,12 @@ def run_think_merge(
         "### Synthesis Request\n"
         "Merge the strongest ideas from both perspectives into one clear, decisive synthesis."
     )
-    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
+    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir, home_dir=home_dir, allowed_roots=allowed_roots)
     return _execute_provider_prompt(
-        provider_id=merge_provider,
-        model=merge_model,
-        system_prompt=MERGE_TWO_MODELS_SYSTEM_PROMPT,
-        user_prompt="\n\n".join(parts),
-        cwd=cwd,
-        draft_dir=draft_dir,
-        timeout_seconds=timeout_seconds,
-        allow_tools=False,
-        progress_callback=progress_callback,
-        binary_resolver=binary_resolver,
-        runner=runner,
+        provider_id=merge_provider, model=merge_model, system_prompt=MERGE_TWO_MODELS_SYSTEM_PROMPT,
+        user_prompt="\n\n".join(parts), cwd=cwd, draft_dir=draft_dir, home_dir=home_dir,
+        allowed_roots=allowed_roots, timeout_seconds=timeout_seconds, allow_tools=False,
+        progress_callback=progress_callback, binary_resolver=binary_resolver, runner=runner,
     )
 
 
@@ -1155,18 +1188,14 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
         if len(lines) >= 2:
-            if lines[-1].strip().startswith("```"):
-                cleaned = "\n".join(lines[1:-1]).strip()
-            else:
-                cleaned = "\n".join(lines[1:]).strip()
+            cleaned = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]).strip()
     try:
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
             return parsed
     except ValueError:
         pass
-    first = cleaned.find("{")
-    last = cleaned.rfind("}")
+    first, last = cleaned.find("{"), cleaned.rfind("}")
     if first != -1 and last > first:
         try:
             parsed = json.loads(cleaned[first : last + 1])
@@ -1184,6 +1213,8 @@ def run_think_distill_brief(
     materials: dict[str, Any] | None,
     history: list[dict[str, Any]] | None,
     draft_dir: Path | None = None,
+    home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
     artifact_kind: str = "brief",
     focus_instruction: str | None = None,
     timeout_seconds: int = 300,
@@ -1195,48 +1226,27 @@ def run_think_distill_brief(
     """Distill active Sources and Think conversation into a Studio output (brief, plan, or open_questions)."""
     normalized_kind = (artifact_kind or "brief").strip().lower()
     if normalized_kind not in STUDIO_ARTIFACT_PROMPTS:
-        raise OutboxIdeationError(
-            "unknown_studio_artifact_kind",
-            f"Unknown Studio artifact kind '{normalized_kind}'.",
-            status=400,
-        )
+        raise OutboxIdeationError("unknown_studio_artifact_kind", f"Unknown Studio artifact kind '{normalized_kind}'.", status=400)
     system_prompt, instruction = STUDIO_ARTIFACT_PROMPTS[normalized_kind]
     parts: list[str] = []
-    materials_text = format_materials_context(
-        materials,
-        draft_dir=draft_dir,
-        pairdrop_path_resolver=pairdrop_path_resolver,
-    )
+    materials_text = format_materials_context(materials, draft_dir=draft_dir, home_dir=home_dir, pairdrop_path_resolver=pairdrop_path_resolver)
     if materials_text:
         parts.append("## Attached Notebook Sources\n" + materials_text)
     history_text = format_history_context(history)
     if history_text:
         parts.append(history_text)
     if not parts:
-        raise OutboxIdeationError(
-            "nothing_to_distill",
-            "Add Sources or Think turns before generating a Studio output.",
-            status=400,
-        )
+        raise OutboxIdeationError("nothing_to_distill", "Add Sources or Think turns before generating a Studio output.", status=400)
     extra = (focus_instruction or "").strip()
-    request_block = f"### Studio Request\n{instruction}"
-    if extra:
-        request_block += f"\n\nAdditional user focus:\n{extra}"
+    request_block = f"### Studio Request\n{instruction}" + (f"\n\nAdditional user focus:\n{extra}" if extra else "")
     parts.append(request_block)
-    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
+    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir, home_dir=home_dir, allowed_roots=allowed_roots)
     allow_tools = materials_need_external_tools(materials, prompt=focus_instruction)
     return _execute_provider_prompt(
-        provider_id=provider_id,
-        model=model,
-        system_prompt=system_prompt,
-        user_prompt="\n\n".join(parts),
-        cwd=cwd,
-        draft_dir=draft_dir,
-        timeout_seconds=timeout_seconds,
-        allow_tools=allow_tools,
-        progress_callback=progress_callback,
-        binary_resolver=binary_resolver,
-        runner=runner,
+        provider_id=provider_id, model=model, system_prompt=system_prompt, user_prompt="\n\n".join(parts),
+        cwd=cwd, draft_dir=draft_dir, home_dir=home_dir, allowed_roots=allowed_roots,
+        timeout_seconds=timeout_seconds, allow_tools=allow_tools,
+        progress_callback=progress_callback, binary_resolver=binary_resolver, runner=runner,
     )
 
 
@@ -1247,6 +1257,7 @@ def run_notebook_overview(
     materials: dict[str, Any] | None,
     draft_dir: Path | None = None,
     home_dir: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
     timeout_seconds: int = 180,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     pairdrop_path_resolver: Callable[[str], Path | None] | None = None,
@@ -1255,67 +1266,34 @@ def run_notebook_overview(
 ) -> dict[str, Any]:
     """Generate a concise title, overview summary, per-source summaries, and suggested prompts."""
     materials_text = format_materials_context(
-        materials,
-        draft_dir=draft_dir,
-        home_dir=home_dir,
-        include_source_ids=True,
-        pairdrop_path_resolver=pairdrop_path_resolver,
+        materials, draft_dir=draft_dir, home_dir=home_dir,
+        include_source_ids=True, pairdrop_path_resolver=pairdrop_path_resolver,
     )
     if not materials_text.strip():
-        raise OutboxIdeationError(
-            "nothing_to_summarize",
-            "Add at least one active source before generating a Notebook overview.",
-            status=400,
-        )
+        raise OutboxIdeationError("nothing_to_summarize", "Add at least one active source before generating a Notebook overview.", status=400)
     user_prompt = (
-        "## Attached Notebook Sources\n"
-        f"{materials_text}\n\n"
-        "### Overview Request\n"
-        "Return the JSON object with title, overview_summary, suggested_prompts, and source_summaries."
+        f"## Attached Notebook Sources\n{materials_text}\n\n"
+        "### Overview Request\nReturn the JSON object with title, overview_summary, suggested_prompts, and source_summaries."
     )
-    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
+    cwd = resolve_ideation_cwd(materials=materials, draft_dir=draft_dir, home_dir=home_dir, allowed_roots=allowed_roots)
     raw_output = _execute_provider_prompt(
-        provider_id=provider_id,
-        model=model,
-        system_prompt=NOTEBOOK_OVERVIEW_SYSTEM_PROMPT,
-        user_prompt=user_prompt,
-        cwd=cwd,
-        draft_dir=draft_dir,
-        timeout_seconds=timeout_seconds,
-        allow_tools=False,
-        progress_callback=progress_callback,
-        binary_resolver=binary_resolver,
-        runner=runner,
+        provider_id=provider_id, model=model, system_prompt=NOTEBOOK_OVERVIEW_SYSTEM_PROMPT,
+        user_prompt=user_prompt, cwd=cwd, draft_dir=draft_dir, home_dir=home_dir,
+        allowed_roots=allowed_roots, timeout_seconds=timeout_seconds, allow_tools=False,
+        progress_callback=progress_callback, binary_resolver=binary_resolver, runner=runner,
     )
     parsed = _extract_json_object(raw_output)
     if parsed is None:
-        fallback_summary = " ".join(raw_output.split())[:600]
-        return {
-            "title": "",
-            "overview_summary": fallback_summary,
-            "suggested_prompts": [],
-            "source_summaries": {},
-        }
+        return {"title": "", "overview_summary": " ".join(raw_output.split())[:600], "suggested_prompts": [], "source_summaries": {}}
     title = str(parsed.get("title") or "").strip()[:120]
     overview_summary = str(parsed.get("overview_summary") or "").strip()[:2_000]
     raw_prompts = parsed.get("suggested_prompts")
-    suggested_prompts: list[str] = []
-    if isinstance(raw_prompts, list):
-        for item in raw_prompts[:4]:
-            text = str(item or "").strip()
-            if text:
-                suggested_prompts.append(text[:240])
+    suggested_prompts = [t[:240] for item in (raw_prompts[:4] if isinstance(raw_prompts, list) else []) if (t := str(item or "").strip())]
     raw_summaries = parsed.get("source_summaries")
     source_summaries: dict[str, str] = {}
     if isinstance(raw_summaries, dict):
         for k, v in list(raw_summaries.items())[:64]:
-            key = str(k or "").strip()[:128]
-            val = str(v or "").strip()[:500]
+            key, val = str(k or "").strip()[:128], str(v or "").strip()[:500]
             if key and val:
                 source_summaries[key] = val
-    return {
-        "title": title,
-        "overview_summary": overview_summary,
-        "suggested_prompts": suggested_prompts,
-        "source_summaries": source_summaries,
-    }
+    return {"title": title, "overview_summary": overview_summary, "suggested_prompts": suggested_prompts, "source_summaries": source_summaries}

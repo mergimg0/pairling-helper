@@ -42,6 +42,8 @@ const STATUS = join(COMPANION, "omp-ask-extension.json");
 const SESSIONS_DIR = join(COMPANION, "omp-sessions");
 const COMMANDS_DIR = join(COMPANION, "omp-commands");
 const BTW_MAILBOX_ROOT = join(COMPANION, "omp-btw");
+const LIVE_PARTIALS_DIR = join(COMPANION, "omp-live");
+const LIVE_PARTIALS_MAX_BYTES = 256 * 1024;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 function drop(file) {
@@ -564,15 +566,19 @@ function createBtwMailboxController(pi) {
 						const current = latestExchange(state.record);
 						if (current.status !== "running") return;
 						const now = Date.now();
+						const nextAnswer = `${current.answer}${delta}`;
 						state.record = updateLatestExchange(state.record, {
-							answer: `${current.answer}${delta}`,
+							answer: nextAnswer,
 							updatedAt: now,
 						});
 						appendBtwStreamEvent(mailboxDir, state.record.id, {
 							type: "delta",
+							recordId: state.record.id,
+							followUpIndex: turnIndex > 0 ? turnIndex - 1 : null,
 							record_id: state.record.id,
 							turn_index: turnIndex,
 							delta,
+							answer: nextAnswer,
 							ts: now,
 						});
 						if (now - lastPersistAt >= 200) {
@@ -986,6 +992,140 @@ export default function pairlingAsk(pi) {
 		report(true, "");
 	};
 
+function createLivePartialStream() {
+	let activeSessionId = "";
+	let livePath = "";
+	let bytesWritten = 0;
+
+	const ensureLiveDir = () => {
+		try {
+			mkdirSync(LIVE_PARTIALS_DIR, { recursive: true, mode: 0o700 });
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
+	const appendLines = lines => {
+		if (!livePath || !lines.length) return;
+		if (bytesWritten >= LIVE_PARTIALS_MAX_BYTES) return;
+		const chunk = `${lines.join("\n")}\n`;
+		const chunkBytes = Buffer.byteLength(chunk, "utf8");
+		if (bytesWritten + chunkBytes > LIVE_PARTIALS_MAX_BYTES) return;
+		if (!ensureLiveDir()) return;
+		try {
+			appendFileSync(livePath, chunk, { mode: 0o600 });
+			bytesWritten += chunkBytes;
+		} catch {
+			// Live partial streaming is best-effort and must never interfere with OMP.
+		}
+	};
+
+	const bind = ctx => {
+		const sessionId = String(ctx?.sessionManager?.getSessionId?.() ?? "");
+		if (!SAFE_ID_RE.test(sessionId)) return;
+		if (activeSessionId && activeSessionId !== sessionId) {
+			resetFile();
+		}
+		activeSessionId = sessionId;
+		livePath = join(LIVE_PARTIALS_DIR, `${sessionId}.jsonl`);
+	};
+
+	const resetFile = () => {
+		bytesWritten = 0;
+		if (livePath) {
+			drop(livePath);
+		}
+	};
+
+	const streamKeyForMessage = message => {
+		const ts = message?.timestamp;
+		if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+			return `omp-msg:${Math.trunc(ts)}`;
+		}
+		return "";
+	};
+
+	const onMessageStart = (ev, ctx) => {
+		if (!activeSessionId) bind(ctx);
+	};
+
+	const onMessageUpdate = (ev, ctx) => {
+		if (!activeSessionId) bind(ctx);
+		if (!livePath) return;
+		const msg = ev?.message;
+		if (msg?.role !== "assistant") return;
+		const ame = ev?.assistantMessageEvent;
+		if (!ame || typeof ame !== "object") return;
+		const streamKey = streamKeyForMessage(msg);
+		if (!streamKey) return;
+		const blockIndex =
+			typeof ame.contentIndex === "number" && Number.isInteger(ame.contentIndex) && ame.contentIndex >= 0
+				? ame.contentIndex
+				: 0;
+		if (ame.type === "text_end" || ame.type === "thinking_end") {
+			return;
+		}
+		let isStreamableDelta = ame.type === "text_delta";
+		if (!isStreamableDelta && ame.type === "thinking_delta") {
+			const contentBlock = Array.isArray(msg.content) ? msg.content[blockIndex] : null;
+			isStreamableDelta = Boolean(contentBlock && contentBlock.narration === true);
+		}
+		if (!isStreamableDelta || typeof ame.delta !== "string" || !ame.delta) return;
+		appendLines([
+			JSON.stringify({
+				type: "partial_text",
+				stream_key: streamKey,
+				block_index: blockIndex,
+				role: "assistant",
+				delta: ame.delta,
+				ts: new Date().toISOString(),
+			}),
+		]);
+	};
+
+	const onMessageEnd = (ev, ctx) => {
+		if (!activeSessionId) bind(ctx);
+		const msg = ev?.message;
+		if (msg?.role !== "assistant") return;
+		const stopReason = String(msg?.stopReason ?? "").trim().toLowerCase();
+		if (stopReason === "aborted" || stopReason === "error") {
+			const streamKey = streamKeyForMessage(msg);
+			if (streamKey) {
+				appendLines([
+					JSON.stringify({
+						type: "partial_end",
+						stream_key: streamKey,
+						block_index: null,
+						reason: stopReason,
+					}),
+				]);
+			}
+		}
+	};
+
+	const onTurnEnd = () => {
+		resetFile();
+	};
+
+	const close = () => {
+		resetFile();
+		activeSessionId = "";
+		livePath = "";
+	};
+
+	return {
+		bind,
+		onMessageStart,
+		onMessageUpdate,
+		onMessageEnd,
+		onTurnEnd,
+		close,
+	};
+}
+
+	const livePartials = createLivePartialStream();
+
 	const onSessionActive = ctx => {
 		try {
 			standIn();
@@ -994,6 +1134,7 @@ export default function pairlingAsk(pi) {
 		}
 		publishSessionSnapshot(pi, ctx);
 		mailbox.bind(ctx);
+		livePartials.bind(ctx);
 	};
 
 	try {
@@ -1003,10 +1144,31 @@ export default function pairlingAsk(pi) {
 		pi.on("session_switch", (_event, ctx) => {
 			onSessionActive(ctx);
 		});
+		pi.on("message_start", (event, ctx) => {
+			try {
+				livePartials.onMessageStart(event, ctx);
+			} catch {}
+		});
+		pi.on("message_update", (event, ctx) => {
+			try {
+				livePartials.onMessageUpdate(event, ctx);
+			} catch {}
+		});
+		pi.on("message_end", (event, ctx) => {
+			try {
+				livePartials.onMessageEnd(event, ctx);
+			} catch {}
+		});
 		pi.on("turn_end", (_event, ctx) => {
+			try {
+				livePartials.onTurnEnd();
+			} catch {}
 			publishSessionSnapshot(pi, ctx);
 		});
 		pi.on("session_shutdown", () => {
+			try {
+				livePartials.close();
+			} catch {}
 			mailbox.close();
 		});
 	} catch (error) {

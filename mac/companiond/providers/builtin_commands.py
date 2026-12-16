@@ -135,6 +135,22 @@ def catalog_meta(provider: str, home: Path | None = None) -> dict:
     installed_raw, binary_present = _installed_version(provider, home=home)
     installed_token = version_token(installed_raw)
     verified_token = version_token(verified)
+    if provider == "antigravity" and binary_present:
+        try:
+            from . import antigravity as _antigravity
+            acp = _antigravity.live_acp_catalog(home=home)
+        except Exception:
+            acp = None
+        if isinstance(acp, dict):
+            acp_ver = str(acp.get("version") or "").strip() or None
+            resolved_ver = installed_token or version_token(acp_ver) or verified
+            return {
+                "provider": provider,
+                "verified_version": resolved_ver,
+                "installed_version": installed_raw or acp_ver,
+                "stale_for_version": None,
+                "source": "live-acp",
+            }
     if not binary_present:
         stale = None
     elif installed_raw is None or installed_token is None:

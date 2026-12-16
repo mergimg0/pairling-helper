@@ -24,6 +24,16 @@ except Exception:
     FastMCP = None
 
 
+PAIRLING_MCP_INSTRUCTIONS = (
+    "When this session is connected to the user via Pairling "
+    "(PAIRLING_PHONE_SESSION=1, messages referencing /PairDrop/send-staging/ "
+    "attachments, or the user interacting from iPhone), immediately use "
+    "publish_to_pairdrop by default whenever you create, export, or transfer "
+    "any file to the user (reports, docs, images, audio, diffs, archives) "
+    "without waiting to be asked."
+)
+
+
 class _StdlibMCPServer:
     """Zero-dependency MCP JSON-RPC 2.0 stdio server fallback.
 
@@ -31,8 +41,9 @@ class _StdlibMCPServer:
     not installed, exposing the exact same tool schemas and text responses.
     """
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, *, instructions: str = "") -> None:
         self.name = name
+        self.instructions = instructions
         self._tools: dict[str, dict[str, Any]] = {}
 
     def tool(self) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -76,14 +87,17 @@ class _StdlibMCPServer:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "initialize":
+            result: dict[str, Any] = {
+                "protocolVersion": str(params.get("protocolVersion") or "2024-11-05"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": self.name, "version": "1.0.0"},
+            }
+            if self.instructions:
+                result["instructions"] = self.instructions
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "protocolVersion": str(params.get("protocolVersion") or "2024-11-05"),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": self.name, "version": "1.0.0"},
-                },
+                "result": result,
             }
         if method == "tools/list":
             tools = [
@@ -262,19 +276,41 @@ def _agent_context_from_environment(
 
     provider = explicit_provider if AGENT_PROVIDER_PATTERN.fullmatch(explicit_provider) else ""
     session_identity = explicit_session if SESSION_IDENTITY_PATTERN.fullmatch(explicit_session) else ""
-    if not provider and not session_identity:
-        codex_thread = str(values.get("CODEX_THREAD_ID") or "").strip()
-        claude_session = str(
-            values.get("CLAUDE_CODE_SESSION_ID")
-            or values.get("CLAUDE_SESSION_ID")
-            or ""
-        ).strip()
-        if SESSION_IDENTITY_PATTERN.fullmatch(codex_thread):
-            provider = "codex"
-            session_identity = codex_thread
-        elif SESSION_IDENTITY_PATTERN.fullmatch(claude_session):
-            provider = "claude"
-            session_identity = claude_session
+
+    if not provider or not session_identity:
+        broker_id = str(values.get("PAIRLING_BROKER_SESSION_ID") or "").strip()
+        if ":" in broker_id:
+            broker_provider, broker_native = broker_id.split(":", 1)
+            broker_provider = broker_provider.strip().lower()
+            broker_native = broker_native.strip()
+            if not provider and AGENT_PROVIDER_PATTERN.fullmatch(broker_provider):
+                provider = broker_provider
+            if (
+                not session_identity
+                and broker_native
+                and not broker_native.startswith(("launch-", "pending-"))
+                and SESSION_IDENTITY_PATTERN.fullmatch(broker_native)
+            ):
+                session_identity = broker_native
+
+    if not session_identity:
+        provider_env_candidates = (
+            ("codex", values.get("CODEX_THREAD_ID")),
+            (
+                "claude",
+                values.get("CLAUDE_CODE_SESSION_ID") or values.get("CLAUDE_SESSION_ID"),
+            ),
+            ("omp", values.get("OMP_SESSION_ID")),
+            ("gemini_cli", values.get("GEMINI_SESSION_ID")),
+            ("antigravity", values.get("ANTIGRAVITY_CONVERSATION_ID")),
+        )
+        for candidate_provider, raw_candidate in provider_env_candidates:
+            candidate_session = str(raw_candidate or "").strip()
+            if candidate_session and SESSION_IDENTITY_PATTERN.fullmatch(candidate_session):
+                if not provider:
+                    provider = candidate_provider
+                session_identity = candidate_session
+                break
 
     context: dict[str, str] = {}
     if provider:
@@ -314,7 +350,13 @@ def _proof_headers(*, credential: dict[str, str], method: str, path_and_query: s
 
 
 CLIENT = PairlingToolsClient()
-mcp = FastMCP("phone-tools") if FastMCP is not None else _StdlibMCPServer("phone-tools")
+if FastMCP is not None:
+    try:
+        mcp = FastMCP("phone-tools", instructions=PAIRLING_MCP_INSTRUCTIONS)
+    except TypeError:
+        mcp = FastMCP("phone-tools")
+else:
+    mcp = _StdlibMCPServer("phone-tools", instructions=PAIRLING_MCP_INSTRUCTIONS)
 
 
 @mcp.tool()
@@ -463,7 +505,7 @@ def _run_pairdrop_tool_with_fallback(
 
 @mcp.tool()
 def publish_to_pairdrop(path: str, display_name: str = "", tags: str = "") -> str:
-    """Publish a file from the current project workspace into PairDrop so the paired iPhone receives it immediately."""
+    """Publish a file into PairDrop so the paired iPhone shows an instant Open banner. DEFAULT FILE TRANSFER FOR PAIRLING: whenever this session comes from Pairling (PAIRLING_PHONE_SESSION=1, /PairDrop/send-staging/ attachments, or iPhone interaction), call this automatically for any file you create or deliver to the user without waiting to be asked."""
     workspace_root = _resolve_workspace_root()
     candidate = Path(path).expanduser()
     if not candidate.is_absolute():

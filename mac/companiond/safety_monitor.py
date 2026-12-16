@@ -581,6 +581,8 @@ class SafetyMonitorBridge:
         if repo_root:
             candidates.append(Path(repo_root) / "dist" / "safety-monitor" / "PairlingSafety.app")
         candidates.extend([
+            Path("/Applications/Pairling.app"),
+            self.home / "Applications" / "Pairling.app",
             self.root / "runtime" / "current" / "safety" / "PairlingSafety.app",
             Path("/Applications/PairlingSafety.app"),
             self.home / "Applications" / "PairlingSafety.app",
@@ -599,3 +601,68 @@ class SafetyMonitorBridge:
         if path_display.startswith("~/") or path_display.startswith("/"):
             return "outside_project"
         return None
+
+
+class SafetyAlertPushForwarder:
+    """Watches high-severity Safety Monitor alerts (`tcc_folder_prompt`,
+    `auth_blocked`, `warning`, `critical`, `attention`) and forwards each event
+    once to registered iOS devices via `push_dispatcher` as a `tool_risk` alert."""
+
+    _ALERT_TYPES = {"tcc_folder_prompt", "auth_blocked"}
+    _ALERT_SEVERITIES = {"attention", "warning", "critical"}
+
+    def __init__(self, bridge: SafetyMonitorBridge, push_dispatcher: Any, *, mac_install_id: str = "") -> None:
+        self.bridge = bridge
+        self.push_dispatcher = push_dispatcher
+        self.mac_install_id = mac_install_id
+        self._seen_ids: set[str] = set()
+        self._initialized = False
+
+    def poll_once(self) -> list[dict[str, Any]]:
+        events = self.bridge.events(limit=60)
+        if not self._initialized:
+            for ev in events:
+                eid = str(ev.get("id") or "")
+                if eid:
+                    self._seen_ids.add(eid)
+            self._initialized = True
+            return []
+
+        sent: list[dict[str, Any]] = []
+        for ev in events:
+            eid = str(ev.get("id") or "").strip()
+            if not eid or eid in self._seen_ids:
+                continue
+            self._seen_ids.add(eid)
+            ev_type = str(ev.get("type") or "").strip().lower()
+            severity = str(ev.get("severity") or "").strip().lower()
+            if ev_type not in self._ALERT_TYPES and severity not in self._ALERT_SEVERITIES:
+                continue
+            deep_link = str(ev.get("deep_link") or "pairling://settings?screen=safety-monitor")
+            payload = {
+                "event_id": f"safety_{eid}"[:80],
+                "kind": "tool_risk",
+                "title": str(ev.get("title") or "Pairling Safety Monitor")[:90],
+                "body": str(ev.get("subtitle") or ev.get("summary") or "Safety Monitor alert on your Mac.")[:220],
+                "route": deep_link,
+                "risk_summary": severity,
+                "permission_risk": severity,
+                "mac_install_id": self.mac_install_id,
+                "urgent_bypass_snooze": severity == "critical" or ev_type in self._ALERT_TYPES,
+            }
+            if self.push_dispatcher is None:
+                continue
+            try:
+                status = self.push_dispatcher.status()
+                devices = status.get("devices") if isinstance(status, dict) else []
+                for device in devices if isinstance(devices, list) else []:
+                    did = device.get("device_id") if isinstance(device, dict) else None
+                    if did and device.get("standard_push_enabled"):
+                        res = self.push_dispatcher.publish_event(device_id=did, event=payload)
+                        if res is not None:
+                            sent.append(res)
+            except Exception:
+                continue
+        if len(self._seen_ids) > 1024:
+            self._seen_ids = set(list(self._seen_ids)[-512:])
+        return sent

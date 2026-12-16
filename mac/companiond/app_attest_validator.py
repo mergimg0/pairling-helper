@@ -116,8 +116,7 @@ class AppleAppAttestValidator:
         receipt_hash = hashlib.sha256(receipt).hexdigest() if isinstance(receipt, bytes) else ""
         cdhash_hex = extract_certificate_cdhash(credential_cert)
         pinned_hashes = configured_pinned_cdhashes()
-        if pinned_hashes:
-            verify_pinned_cdhash(cdhash_hex, pinned_hashes)
+        verify_pinned_cdhash(cdhash_hex, pinned_hashes)
         return {
             "ok": True,
             "mode": "apple_app_attest",
@@ -323,18 +322,50 @@ def extract_certificate_cdhash(cert: x509.Certificate) -> str | None:
     return None
 
 
-def configured_pinned_cdhashes(env_value: str | None = None) -> set[str]:
+def _strict_pinned_cdhashes_required(require_pinned_allowlist: bool | None = None) -> bool:
+    if require_pinned_allowlist is not None:
+        return bool(require_pinned_allowlist)
+    return os.environ.get("PAIRLING_REQUIRE_PINNED_CDHASHES", "").strip().lower() in {"1", "true", "yes"}
+
+
+def configured_pinned_cdhashes(
+    env_value: str | None = None,
+    *,
+    strict: bool | None = None,
+) -> set[str]:
     raw = env_value if env_value is not None else os.environ.get("PAIRLING_PINNED_CDHASHES", "")
+    strict_mode = _strict_pinned_cdhashes_required() if strict is None else bool(strict)
     hashes: set[str] = set()
+    invalid_entries: list[str] = []
     for part in raw.split(","):
         cleaned = part.strip().lower()
+        if not cleaned:
+            continue
         if len(cleaned) in (40, 64) and all(c in "0123456789abcdef" for c in cleaned):
             hashes.add(cleaned)
+        else:
+            invalid_entries.append(cleaned)
+    if strict_mode and invalid_entries:
+        raise AppAttestValidationError(
+            "app_attest_cdhash_unconfigured",
+            "PAIRLING_PINNED_CDHASHES contains malformed CDhash entries in strict pinning mode",
+        )
     return hashes
 
 
-def verify_pinned_cdhash(cdhash_hex: str | None, pinned_cdhashes: set[str]) -> str:
+def verify_pinned_cdhash(
+    cdhash_hex: str | None,
+    pinned_cdhashes: set[str],
+    *,
+    require_pinned_allowlist: bool | None = None,
+) -> str:
+    strict_required = _strict_pinned_cdhashes_required(require_pinned_allowlist)
     if not pinned_cdhashes:
+        if strict_required:
+            raise AppAttestValidationError(
+                "app_attest_cdhash_unconfigured",
+                "PAIRLING_PINNED_CDHASHES must be configured when strict CDhash pinning is required",
+            )
         return cdhash_hex or ""
     if not cdhash_hex:
         raise AppAttestValidationError(
@@ -414,17 +445,34 @@ class _DerReader:
 
 
 class _CborReader:
-    def __init__(self, data: bytes):
+    DEFAULT_MAX_DEPTH = 32
+    DEFAULT_MAX_ITEMS = 1024
+
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        max_depth: int = DEFAULT_MAX_DEPTH,
+        max_items: int = DEFAULT_MAX_ITEMS,
+    ):
         self.data = data
         self.pos = 0
+        self.max_depth = max_depth
+        self.max_items = max_items
+        self.items_read = 0
 
     def read_single(self) -> Any:
-        value = self.read()
+        value = self.read(depth=0)
         if self.pos != len(self.data):
             raise AppAttestValidationError("app_attest_cbor_invalid", "CBOR has trailing data")
         return value
 
-    def read(self) -> Any:
+    def read(self, depth: int = 0) -> Any:
+        if depth > self.max_depth:
+            raise AppAttestValidationError("app_attest_cbor_invalid", "CBOR nesting depth exceeded")
+        self.items_read += 1
+        if self.items_read > self.max_items:
+            raise AppAttestValidationError("app_attest_cbor_invalid", "CBOR item limit exceeded")
         if self.pos >= len(self.data):
             raise AppAttestValidationError("app_attest_cbor_invalid", "unexpected end of CBOR")
         initial = self.data[self.pos]
@@ -437,14 +485,47 @@ class _CborReader:
         if major == 2:
             return self._read_bytes(length)
         if major == 3:
-            return self._read_bytes(length).decode("utf-8")
+            try:
+                return self._read_bytes(length).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise AppAttestValidationError(
+                    "app_attest_cbor_invalid",
+                    "CBOR text string is not valid UTF-8",
+                ) from exc
         if major == 4:
-            return [self.read() for _ in range(length)]
+            if length > self.max_items - self.items_read:
+                raise AppAttestValidationError(
+                    "app_attest_cbor_invalid",
+                    "CBOR array length exceeds item limit",
+                )
+            return [self.read(depth + 1) for _ in range(length)]
         if major == 5:
+            if length > (self.max_items - self.items_read) // 2:
+                raise AppAttestValidationError(
+                    "app_attest_cbor_invalid",
+                    "CBOR map length exceeds item limit",
+                )
             result = {}
             for _ in range(length):
-                key = self.read()
-                result[key] = self.read()
+                key = self.read(depth + 1)
+                if not isinstance(key, (str, int, bytes)):
+                    raise AppAttestValidationError(
+                        "app_attest_cbor_invalid",
+                        "CBOR map key is not hashable",
+                    )
+                try:
+                    hash(key)
+                except TypeError as exc:
+                    raise AppAttestValidationError(
+                        "app_attest_cbor_invalid",
+                        "CBOR map key is not hashable",
+                    ) from exc
+                if key in result:
+                    raise AppAttestValidationError(
+                        "app_attest_cbor_invalid",
+                        "CBOR map contains duplicate key",
+                    )
+                result[key] = self.read(depth + 1)
             return result
         raise AppAttestValidationError("app_attest_cbor_invalid", "unsupported CBOR type")
 
@@ -462,9 +543,9 @@ class _CborReader:
         raise AppAttestValidationError("app_attest_cbor_invalid", "indefinite CBOR is not supported")
 
     def _read_bytes(self, length: int) -> bytes:
-        end = self.pos + length
-        if end > len(self.data):
+        if length > len(self.data) - self.pos:
             raise AppAttestValidationError("app_attest_cbor_invalid", "CBOR item is truncated")
+        end = self.pos + length
         value = self.data[self.pos:end]
         self.pos = end
         return value

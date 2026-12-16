@@ -1,32 +1,14 @@
 from __future__ import annotations
 
-import fcntl
-import base64
-import codecs
+import base64, codecs, errno, fcntl, hashlib, json, os, pty, re, resource, secrets, select, selectors, shlex, shutil, signal, socket, stat, struct, subprocess, sys, termios, threading, time, unicodedata
 from collections import OrderedDict, deque
-import errno
-import hashlib
-import json
-import os
-import pty
-import re
-import select
-import shlex
-import shutil
-import signal
-import socket
-import secrets
-import stat
-import struct
-import subprocess
-import sys
-import termios
-import threading
-import time
-import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable
+
+OUTPUT_SUBSCRIBER_WRITE_TIMEOUT_SECONDS = 4.5
+ATTACH_HANDSHAKE_TIMEOUT_SECONDS = 10.0
+MAX_ACTIVE_CLIENT_CONNECTIONS = 128
 
 from terminal_text_sanitizer import TERMINAL_TEXT_MAX_CHARS, sanitize_terminal_text_input
 from terminal_screen_backend import (
@@ -3038,9 +3020,11 @@ class PTYBrokerSession:
         hook = self.on_output
         if hook is not None:
             try:
-                hook(self.session_id, offset_after, arrived_at)
-            except Exception:
-                pass
+                hook(self.session_id, offset_after, arrived_at, data)
+            except TypeError:
+                try: hook(self.session_id, offset_after, arrived_at)
+                except Exception: pass  # allow-swallow: observer hook must not kill PTY reader
+            except Exception: pass  # allow-swallow: observer hook must not kill PTY reader
 
     def _terminal_protocol_responses_for_output(self, data: bytes) -> bytes:
         """Model this headless terminal as focused when reporting is enabled."""
@@ -3126,13 +3110,14 @@ class PTYBrokerSession:
             note_input_epoch = getattr(backend, "note_input_epoch", None)
             if callable(note_input_epoch):
                 self.generation = int(note_input_epoch(self._input_epoch))
-        # The master fd is non-blocking; a type-mode burst (or a paste) can
-        # hit EAGAIN when the slave side is momentarily full. Apply bounded
-        # backpressure instead of failing the keystroke: wait for
-        # writability up to 1s total, then surface the error honestly.
+        # The master fd is non-blocking; a type-mode burst (or a large paste)
+        # can hit EAGAIN when the slave side is momentarily full. Scale the
+        # bounded backpressure budget with payload size so large pastes drain
+        # cleanly over kernel PTY buffers instead of timing out mid-write.
         view = memoryview(data)
         total_written = 0
-        deadline = time.time() + 1.0
+        write_budget = max(1.0, min(10.0, 1.0 + len(data) / 32768.0))
+        deadline = time.time() + write_budget
         while view:
             try:
                 written = os.write(self.master_fd, view)
@@ -3148,7 +3133,9 @@ class PTYBrokerSession:
                         total_bytes=len(data),
                     ) from exc
                 try:
-                    select.select([], [self.master_fd], [], 0.02)
+                    with selectors.DefaultSelector() as sel:
+                        sel.register(self.master_fd, selectors.EVENT_WRITE)
+                        sel.select(0.02)
                 except Exception as select_exc:
                     raise PTYWriteError(
                         f"{type(select_exc).__name__}: {select_exc}",
@@ -3348,7 +3335,13 @@ class PTYBrokerSession:
                 "left": b"\x1b[D",
                 "right": b"\x1b[C",
                 "tab": b"\t",
+                "shift_tab": b"\x1b[Z",
                 "ctrl_c": b"\x03",
+                "ctrl_d": b"\x04",
+                "ctrl_u": b"\x15",
+                "ctrl_z": b"\x1a",
+                "ctrl_l": b"\x0c",
+                "ctrl_r": b"\x12",
                 "backspace": b"\x7f",
             }
             data = mapping.get(str(key))
@@ -3501,52 +3494,84 @@ class PTYBrokerSession:
         if not compact:
             return False
         needle = compact[-64:]
+        if int(self.generation) <= after_generation:
+            return False
         rows = self.screen.text_rows()
+        if not rows:
+            return False
         rendered = self._compact_render_text("\n".join(rows))
         cursor_row = getattr(self.screen, "cursor_row", None)
         cursor_col = getattr(self.screen, "cursor_col", None)
         columns = getattr(self.screen, "columns", None)
-        if (
-            not isinstance(cursor_row, int)
-            or isinstance(cursor_row, bool)
-            or not isinstance(cursor_col, int)
-            or isinstance(cursor_col, bool)
-            or not isinstance(columns, int)
-            or isinstance(columns, bool)
-            or not rows
-            or cursor_row < 0
-            or cursor_row >= len(rows)
-            or cursor_col < 0
-            or cursor_col > columns
-            or columns <= 0
-        ):
-            return False
-        needle_rows = max(1, (len(needle) + columns - 1) // columns)
-        composer_rows = max(8, needle_rows + 2)
-        composer_start = max(0, cursor_row - composer_rows + 1)
-        composer_lines = rows[composer_start:cursor_row]
-        composer_lines.append(rows[cursor_row][:cursor_col])
-        composer = self._compact_render_text(
-            "\n".join(composer_lines)
+        cursor_valid = (
+            isinstance(cursor_row, int)
+            and not isinstance(cursor_row, bool)
+            and isinstance(cursor_col, int)
+            and not isinstance(cursor_col, bool)
+            and isinstance(columns, int)
+            and not isinstance(columns, bool)
+            and 0 <= cursor_row < len(rows)
+            and 0 <= cursor_col <= columns
+            and columns > 0
         )
-        if int(self.generation) <= after_generation:
-            return False
+        composer = ""
+        if cursor_valid:
+            needle_rows = max(1, (len(needle) + columns - 1) // columns)
+            composer_rows = max(8, needle_rows + 2)
+            composer_start = max(0, cursor_row - composer_rows + 1)
+            composer_lines = rows[composer_start:cursor_row]
+            composer_lines.append(rows[cursor_row][:cursor_col])
+            composer = self._compact_render_text("\n".join(composer_lines))
         if (
             composer.endswith(needle)
             and rendered.count(needle) > before_rendered.count(needle)
         ):
             return True
-        extra_lines = text.count("\n")
-        if extra_lines < 1:
-            return False
+        # Full-screen TUI composers (Ink/BubbleTea/agy) often park or hide the
+        # VT100 hardware cursor at (0, 0) or on a bottom status bar after
+        # rendering a paste chip. Match newly rendered paste chips against the
+        # full visible screen so cursor placement never masks them.
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        expected_char_lengths = {
+            len(text),
+            len(text.strip()),
+            len(normalized),
+            len(normalized.strip()),
+            len(text.encode("utf-8")),
+            len(normalized.encode("utf-8")),
+        }
         for match in re.finditer(
-            r"\[Pastedtext#\d+\+(\d+)lines?\]",
-            composer,
+            r"\[PastedContent(\d+)chars?\]",
+            rendered,
         ):
             chip = match.group(0)
             if (
-                int(match.group(1)) == extra_lines
-                and composer.count(chip) > before_rendered.count(chip)
+                int(match.group(1)) in expected_char_lengths
+                and rendered.count(chip) > before_rendered.count(chip)
+            ):
+                return True
+        raw_newlines = normalized.count("\n")
+        trimmed_newlines = normalized.rstrip("\n").count("\n")
+        stripped_newlines = normalized.strip("\n").count("\n")
+        expected_line_counts = {
+            count
+            for count in (
+                raw_newlines,
+                trimmed_newlines,
+                stripped_newlines,
+            )
+            if count >= 1
+        }
+        if not expected_line_counts:
+            return False
+        for match in re.finditer(
+            r"\[Pastedtext#\d+\+(\d+)lines?\]",
+            rendered,
+        ):
+            chip = match.group(0)
+            if (
+                int(match.group(1)) in expected_line_counts
+                and rendered.count(chip) > before_rendered.count(chip)
             ):
                 return True
         return False
@@ -3558,7 +3583,10 @@ class PTYBrokerSession:
         after_generation: int,
         before_rendered: str,
     ) -> bool:
-        deadline = time.monotonic() + _PASTE_RENDER_TIMEOUT_SECONDS
+        timeout = _PASTE_RENDER_TIMEOUT_SECONDS
+        if len(text) > 16_384:
+            timeout = min(8.0, _PASTE_RENDER_TIMEOUT_SECONDS + len(text) / 32768.0)
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._lock:
                 if self._pasted_text_is_rendered_locked(
@@ -3628,7 +3656,7 @@ class PTYBrokerSession:
                     "bytes_written": paste_written,
                     "bytes_expected": expected,
                     "write_outcome": "partial",
-                    "outcome_indeterminate": False,
+                    "outcome_indeterminate": True,
                     "paste_render_confirmed": False,
                     "submit_key_written": False,
                 }
@@ -3647,7 +3675,7 @@ class PTYBrokerSession:
                         "bytes_written": paste_written,
                         "bytes_expected": expected,
                         "write_outcome": "partial",
-                        "outcome_indeterminate": False,
+                        "outcome_indeterminate": True,
                         "paste_render_confirmed": False,
                         "submit_key_written": False,
                     }
@@ -3949,61 +3977,76 @@ class PTYBrokerSession:
                 except OSError:
                     log_f.close()
                     log_f = None
-            while not self._closed and not self._quiesce_event.is_set():
-                if self._poll_child() is not None:
-                    # Drain any remaining buffered bytes before concluding EOF.
+            with selectors.DefaultSelector() as sel:
+                try:
+                    sel.register(self.master_fd, selectors.EVENT_READ, data="master")
+                except (OSError, ValueError):
+                    self._closed = True
+                registered_wake_r = self._quiesce_pipe_r
+                if not self._closed and registered_wake_r >= 0:
                     try:
-                        tail = os.read(self.master_fd, 8192)
-                    except (BlockingIOError, OSError):
-                        tail = b""
-                    if tail:
-                        if log_f:
-                            log_f.write(tail)
-                            log_f.flush()
-                            log_size += len(tail)
-                        self._ingest_output(tail)
+                        sel.register(registered_wake_r, selectors.EVENT_READ, data="wake")
+                    except (OSError, ValueError):
+                        registered_wake_r = -1
+                while not self._closed and not self._quiesce_event.is_set():
+                    if self._poll_child() is not None:
+                        # Drain any remaining buffered bytes before concluding EOF.
+                        try:
+                            tail = os.read(self.master_fd, 8192)
+                        except (BlockingIOError, OSError):
+                            tail = b""
+                        if tail:
+                            if log_f:
+                                log_f.write(tail)
+                                log_f.flush()
+                                log_size += len(tail)
+                            self._ingest_output(tail)
+                            continue
+                        break
+                    wake_r = self._quiesce_pipe_r
+                    if registered_wake_r < 0 and wake_r >= 0:
+                        try:
+                            sel.register(wake_r, selectors.EVENT_READ, data="wake")
+                            registered_wake_r = wake_r
+                        except (OSError, ValueError):
+                            pass
+                    try:
+                        events = sel.select(0.25)
+                    except OSError:
+                        break
+                    ready_tags = {key.data for key, _ in events}
+                    if self._quiesce_event.is_set() or "wake" in ready_tags:
+                        quiesced = True
+                        break
+                    if "master" not in ready_tags:
                         continue
-                    break
-                watch_fds = [self.master_fd]
-                wake_r = self._quiesce_pipe_r
-                if wake_r >= 0:
-                    watch_fds.append(wake_r)
-                try:
-                    ready, _, _ = select.select(watch_fds, [], [], 0.25)
-                except OSError:
-                    break
-                if self._quiesce_event.is_set() or (wake_r >= 0 and wake_r in ready):
-                    quiesced = True
-                    break
-                if not ready:
-                    continue
-                try:
-                    data = os.read(self.master_fd, 8192)
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    break
-                if not data:
-                    break
-                if log_f:
-                    log_f.write(data)
-                    log_f.flush()
-                    log_size += len(data)
-                    if log_size > live_capture_limit:
-                        log_f = _bound_live_capture(
-                            log_f,
-                            self.raw_log_path,
-                            tail_bytes=capture_tail_bytes,
-                        )
-                        if log_f is not None:
-                            try:
-                                log_size = os.fstat(log_f.fileno()).st_size
-                            except OSError:
-                                log_f.close()
-                                log_f = None
-                terminal_responses = self._terminal_protocol_responses_for_output(data)
-                self._ingest_output(data)
-                self._write_terminal_protocol_responses(terminal_responses)
+                    try:
+                        data = os.read(self.master_fd, 8192)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    if log_f:
+                        log_f.write(data)
+                        log_f.flush()
+                        log_size += len(data)
+                        if log_size > live_capture_limit:
+                            log_f = _bound_live_capture(
+                                log_f,
+                                self.raw_log_path,
+                                tail_bytes=capture_tail_bytes,
+                            )
+                            if log_f is not None:
+                                try:
+                                    log_size = os.fstat(log_f.fileno()).st_size
+                                except OSError:
+                                    log_f.close()
+                                    log_f = None
+                    terminal_responses = self._terminal_protocol_responses_for_output(data)
+                    self._ingest_output(data)
+                    self._write_terminal_protocol_responses(terminal_responses)
             if self._quiesce_event.is_set():
                 quiesced = True
         finally:
@@ -4200,6 +4243,7 @@ class PTYBrokerManager:
         self._output_lock = threading.Lock()
         self._output_cond = threading.Condition(self._output_lock)
         self._output_subscribers: list[dict] = []
+        self._client_semaphore = threading.BoundedSemaphore(MAX_ACTIVE_CLIENT_CONNECTIONS)
         self._last_capture_prune_at: float = 0.0
         self._capture_prune_in_flight: bool = False
 
@@ -4238,22 +4282,19 @@ class PTYBrokerManager:
                 with self._lock:
                     self._capture_prune_in_flight = False
 
-        threading.Thread(
-            target=_worker,
-            name="pairling-pty-capture-prune",
-            daemon=True,
-        ).start()
+        threading.Thread(target=_worker, name="pairling-pty-capture-prune", daemon=True).start()
 
     # ----- output push: subscribers learn about PTY output at write time ---
 
-    def notify_output(self, session_id: str, raw_offset: int, feed_at: float) -> None:
+    def notify_output(self, session_id: str, raw_offset: int, feed_at: float, chunk: bytes = b"") -> None:
+        inline_chunk = chunk if (isinstance(chunk, bytes) and len(chunk) <= 16384) else b""
         with self._output_cond:
             for entry in self._output_subscribers:
                 queue = entry["queue"]
                 if len(queue) >= 4096:
                     queue.popleft()
                     entry["dropped"] += 1
-                queue.append((session_id, raw_offset, feed_at))
+                queue.append((session_id, raw_offset, feed_at, inline_chunk))
             self._output_cond.notify_all()
 
     def broadcast_reexec_notice(self) -> None:
@@ -4267,6 +4308,7 @@ class PTYBrokerManager:
         with self._output_cond:
             self._output_subscribers.append(entry)
         try:
+            conn.settimeout(OUTPUT_SUBSCRIBER_WRITE_TIMEOUT_SECONDS)
             _write_rpc_frame(conn, {"ok": True, "subscribed": True})
             while True:
                 with self._output_cond:
@@ -4275,8 +4317,7 @@ class PTYBrokerManager:
                     reexec = bool(entry["reexec"])
                     items = list(entry["queue"])
                     entry["queue"].clear()
-                    dropped = entry["dropped"]
-                    entry["dropped"] = 0
+                    dropped, entry["dropped"] = entry["dropped"], 0
                 if reexec:
                     try:
                         _write_rpc_frame(conn, {"event": "broker_reexec"})
@@ -4286,25 +4327,29 @@ class PTYBrokerManager:
                 if dropped:
                     _write_rpc_frame(conn, {"event": "output_gap", "dropped": dropped})
                 if not items:
-                    # Heartbeat doubles as dead-peer detection: the write
-                    # raises once the subscriber went away.
                     _write_rpc_frame(conn, {"event": "heartbeat"})
                     continue
-                # Coalesce bursts per session; the consumer drains the full
-                # range from its cursor, so only the latest offset matters.
-                latest: dict[str, tuple[int, float]] = {}
-                for session_id, raw_offset, feed_at in items:
-                    known = latest.get(session_id)
-                    if known is None or raw_offset > known[0]:
-                        earliest_feed = known[1] if known is not None else feed_at
-                        latest[session_id] = (raw_offset, min(feed_at, earliest_feed))
-                for session_id, (raw_offset, feed_at) in latest.items():
-                    _write_rpc_frame(conn, {
-                        "event": "output",
-                        "session_id": session_id,
-                        "raw_offset": raw_offset,
-                        "feed_at": feed_at,
-                    })
+                # Coalesce bursts per session, retaining contiguous inline bytes up to 16 KiB.
+                latest: dict[str, tuple[int, float, int | None, bytearray | None]] = {}
+                for sid, off, ts, chunk in items:
+                    known = latest.get(sid)
+                    if known is None:
+                        ok_inline = bool(chunk) and off >= len(chunk)
+                        latest[sid] = (off, ts, off - len(chunk), bytearray(chunk)) if ok_inline else (off, ts, None, None)
+                    elif off > known[0]:
+                        prev_off, prev_ts, start_off, acc = known
+                        min_ts = min(ts, prev_ts)
+                        if acc is not None and start_off is not None and chunk and off - len(chunk) == prev_off and len(acc) + len(chunk) <= 16384:
+                            acc.extend(chunk)
+                            latest[sid] = (off, min_ts, start_off, acc)
+                        else:
+                            latest[sid] = (off, min_ts, None, None)
+                for sid, (off, ts, start_off, acc) in latest.items():
+                    frame: dict[str, object] = {"event": "output", "session_id": sid, "raw_offset": off, "feed_at": ts}
+                    if start_off is not None and acc:
+                        frame["start_offset"] = start_off
+                        frame["chunk_b64"] = base64.b64encode(bytes(acc)).decode("ascii")
+                    _write_rpc_frame(conn, frame)
         except OSError:
             pass
         finally:
@@ -4335,8 +4380,7 @@ class PTYBrokerManager:
 
     def start_attach_server(self, *, adopt_listen_fd: int | None = None) -> None:
         with self._lock:
-            if self._server_started:
-                return
+            if self._server_started: return
             _secure_private_directory(self.socket_path.parent)
             _secure_private_directory(self.log_dir)
             if adopt_listen_fd is not None and adopt_listen_fd >= 0:
@@ -4344,19 +4388,13 @@ class PTYBrokerManager:
                 server = socket.socket(fileno=adopt_listen_fd)
                 try:
                     bound = server.getsockname()
-                    if isinstance(bound, str) and bound:
-                        if os.path.realpath(bound) != os.path.realpath(str(self.socket_path)):
-                            raise ValueError(
-                                f"adopted listen socket path mismatch: {bound!r} != {str(self.socket_path)!r}"
-                            )
-                except OSError:
-                    pass
+                    if isinstance(bound, str) and bound and os.path.realpath(bound) != os.path.realpath(str(self.socket_path)):
+                        raise ValueError(f"adopted listen socket path mismatch: {bound!r} != {str(self.socket_path)!r}")
+                except OSError: pass
                 server.setblocking(False)
             else:
-                try:
-                    self.socket_path.unlink()
-                except FileNotFoundError:
-                    pass
+                try: self.socket_path.unlink()
+                except FileNotFoundError: pass
                 server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 server.bind(str(self.socket_path))
                 os.chmod(self.socket_path, 0o600)
@@ -4394,6 +4432,19 @@ class PTYBrokerManager:
             thread = threading.Thread(target=self._serve_attach_socket, name="pairling-pty-attach", daemon=True)
             self._accept_thread = thread
             thread.start()
+
+    def shutdown_attach_server(self) -> None:
+        try: self._pause_accept_loop(timeout=2.0)
+        except (RuntimeError, OSError): pass
+        with self._lock:
+            sock, self._listen_socket, self._server_started = self._listen_socket, None, False
+        if sock is not None:
+            try: sock.close()
+            except OSError: pass
+        try:
+            st = self.socket_path.lstat()
+            if stat.S_ISSOCK(st.st_mode) and int(st.st_uid) == os.getuid(): self.socket_path.unlink()
+        except OSError: pass
 
     def spawn(self, *, session_id: str, provider: str, native_id: str, project: str, command: str,
               rows: int = 30, columns: int = 120, env: dict[str, str] | None = None) -> PTYBrokerSession:
@@ -4567,26 +4618,21 @@ class PTYBrokerManager:
             live_sessions = self.list_sessions()
             inflight_spawn_count = len(self._reserved_session_ids)
             live_session_count = len(live_sessions)
+        try: open_fds = len(os.listdir("/dev/fd"))
+        except OSError: open_fds = -1
+        try: fd_soft_limit = int(resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+        except (OSError, ValueError): fd_soft_limit = 0
         return {
-            "schema_version": 1,
-            "protocol_version": BROKER_PROTOCOL_VERSION,
-            "code_version": BROKER_CODE_VERSION,
-            "pid": os.getpid(),
-            "started_at": self.started_at,
-            "socket_path": str(self.socket_path),
-            "runtime_root": str(self.runtime_root),
-            "script_path": str(self.script_path),
-            "script_mtime": self.script_mtime,
-            "script_sha256": self.script_sha256,
-            "payload_sha256": self.payload_sha256,
-            "python_sha256": self.python_sha256,
-            "plist_sha256": self.plist_sha256,
-            "source_revision": self.source_revision,
-            "exec_generation": self.exec_generation,
-            "supports_hot_reexec": True,
-            "live_session_count": live_session_count,
-            "inflight_spawn_count": inflight_spawn_count,
+            "schema_version": 1, "protocol_version": BROKER_PROTOCOL_VERSION, "code_version": BROKER_CODE_VERSION,
+            "pid": os.getpid(), "started_at": self.started_at, "socket_path": str(self.socket_path),
+            "runtime_root": str(self.runtime_root), "script_path": str(self.script_path),
+            "script_mtime": self.script_mtime, "script_sha256": self.script_sha256,
+            "payload_sha256": self.payload_sha256, "python_sha256": self.python_sha256,
+            "plist_sha256": self.plist_sha256, "source_revision": self.source_revision,
+            "exec_generation": self.exec_generation, "supports_hot_reexec": True,
+            "live_session_count": live_session_count, "inflight_spawn_count": inflight_spawn_count,
             "restart_blocker_count": live_session_count + inflight_spawn_count,
+            "fds": {"open": open_fds, "soft_limit": fd_soft_limit},
         }
 
     def snapshot(self, session_id: str, public_session_id: str | None = None) -> dict | None:
@@ -4773,34 +4819,55 @@ class PTYBrokerManager:
         server = self._listen_socket
         if server is None:
             return
-        while not self._accept_stop_event.is_set():
-            watch = [server]
-            wake_r = self._accept_wakeup_r
-            if wake_r >= 0:
-                watch.append(wake_r)
-            try:
-                ready, _, _ = select.select(watch, [], [], 0.25)
-            except OSError as exc:
-                if exc.errno in (errno.EINTR, errno.EAGAIN):
-                    continue
-                if self._accept_stop_event.is_set():
+        with selectors.DefaultSelector() as sel:
+            sel.register(server, selectors.EVENT_READ, data="server")
+            registered_wake_r = self._accept_wakeup_r
+            if registered_wake_r >= 0:
+                try:
+                    sel.register(registered_wake_r, selectors.EVENT_READ, data="wake")
+                except (OSError, ValueError):
+                    registered_wake_r = -1
+            while not self._accept_stop_event.is_set():
+                wake_r = self._accept_wakeup_r
+                if registered_wake_r < 0 and wake_r >= 0:
+                    try:
+                        sel.register(wake_r, selectors.EVENT_READ, data="wake")
+                        registered_wake_r = wake_r
+                    except (OSError, ValueError):
+                        pass
+                try:
+                    events = sel.select(0.25)
+                except OSError as exc:
+                    if exc.errno in (errno.EINTR, errno.EAGAIN):
+                        continue
+                    if self._accept_stop_event.is_set():
+                        return
+                    raise
+                ready_tags = {key.data for key, _ in events}
+                if self._accept_stop_event.is_set() or "wake" in ready_tags:
                     return
-                raise
-            if self._accept_stop_event.is_set() or (wake_r >= 0 and wake_r in ready):
-                return
-            if server not in ready:
-                continue
-            try:
-                conn, _ = server.accept()
-                conn.setblocking(True)
-            except OSError as exc:
-                if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK, errno.ECONNABORTED, errno.EMFILE, errno.ENFILE):
-                    time.sleep(0.02)
+                if "server" not in ready_tags:
                     continue
-                if self._accept_stop_event.is_set():
-                    return
-                raise
-            threading.Thread(target=self._handle_socket_client, args=(conn,), daemon=True).start()
+                try:
+                    conn, _ = server.accept()
+                    conn.setblocking(True)
+                except OSError as exc:
+                    if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK, errno.ECONNABORTED, errno.EMFILE, errno.ENFILE):
+                        time.sleep(0.02)
+                        continue
+                    if self._accept_stop_event.is_set():
+                        return
+                    raise
+                if not self._client_semaphore.acquire(blocking=False):
+                    try: conn.close()
+                    except OSError: pass
+                    continue
+                try:
+                    threading.Thread(target=self._handle_socket_client_bounded, args=(conn,), daemon=True).start()
+                except Exception:
+                    self._client_semaphore.release()
+                    try: conn.close()
+                    except OSError: pass
 
     def _collect_live_sessions_with_aliases(self) -> list[tuple[PTYBrokerSession, list[str]]]:
         with self._lock:
@@ -5122,6 +5189,10 @@ class PTYBrokerManager:
         # Unreachable after successful os.execve
         return {"ok": False, "error": {"code": "reexec_unreachable", "message": "execve returned unexpectedly"}}
 
+    def _handle_socket_client_bounded(self, conn: socket.socket) -> None:
+        try: self._handle_socket_client(conn)
+        finally: self._client_semaphore.release()
+
     def _handle_socket_client(self, conn: socket.socket) -> None:
         try:
             conn.settimeout(30.0)
@@ -5245,12 +5316,10 @@ class PTYBrokerManager:
                 public_session_id=str(request.get("public_session_id") or "") or None,
             )}
         if op == "delta_v2":
-            raw_since = request.get("since_generation")
-            return {"ok": True, "delta": self.delta_v2(
-                str(request.get("session_id") or ""),
-                int(raw_since or 0),
-                public_session_id=str(request.get("public_session_id") or "") or None,
-            )}
+            sid = str(request.get("session_id") or "")
+            pub = str(request.get("public_session_id") or "") or None
+            delta = self.delta_v2(sid, int(request.get("since_generation") or 0), public_session_id=pub)
+            return {"ok": True, "delta": delta, "found": delta is not None or self.get(sid) is not None}
         if op == "raw_offset":
             return {"ok": True, "raw_offset": self.raw_offset(str(request.get("session_id") or ""))}
         if op == "raw_tail":
@@ -5260,14 +5329,7 @@ class PTYBrokerManager:
             data, next_offset, total, reset, gap_bytes, feed_at = tail
             return {
                 "ok": True,
-                "tail": {
-                    "b64": base64.b64encode(data).decode("ascii"),
-                    "next_offset": next_offset,
-                    "total": total,
-                    "reset": reset,
-                    "gap_bytes": gap_bytes,
-                    "feed_at": feed_at,
-                },
+                "tail": {"b64": base64.b64encode(data).decode("ascii"), "next_offset": next_offset, "total": total, "reset": reset, "gap_bytes": gap_bytes, "feed_at": feed_at},
             }
         if op == "control":
             return {"ok": True, "result": self.control(str(request.get("session_id") or ""), request.get("action") if isinstance(request.get("action"), dict) else {})}
@@ -5288,14 +5350,16 @@ class PTYBrokerManager:
             if not self._peer_uid_ok(conn):
                 conn.sendall(b"pairling attach: same-uid broker peer required\n")
                 return
+            conn.settimeout(ATTACH_HANDSHAKE_TIMEOUT_SECONDS)
             line = b""
-            while not line.endswith(b"\n") and len(line) < 4096:
-                chunk = conn.recv(1)
-                if not chunk:
-                    return
-                line += chunk
             try:
-                hello = json.loads(line.decode("utf-8"))
+                while not line.endswith(b"\n") and len(line) < 4096:
+                    chunk = conn.recv(1)
+                    if not chunk: return
+                    line += chunk
+            except (TimeoutError, socket.timeout, OSError):
+                return
+            try: hello = json.loads(line.decode("utf-8"))
             except Exception:
                 conn.sendall(b"pairling attach: bad hello\n")
                 return
@@ -5310,4 +5374,5 @@ class PTYBrokerManager:
             if not session:
                 conn.sendall(f"pairling attach: no broker session {shlex.quote(session_id)}\n".encode())
                 return
+            conn.settimeout(None)
             session.attach(conn, resume=bool(hello.get("resume")))

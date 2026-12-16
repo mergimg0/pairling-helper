@@ -21,10 +21,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
+import selectors
 import sqlite3
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 
@@ -66,6 +69,8 @@ _ANTIGRAVITY_CAPABILITIES = (
     "live_state",
     "send_text",
     "upload",
+    "commands",
+    "resume",
     "interrupt",
     "terminate",
     "terminal_output",
@@ -73,6 +78,15 @@ _ANTIGRAVITY_CAPABILITIES = (
     "terminal_control",
     "export",
 )
+
+_ACP_CACHE_LOCK = threading.Lock()
+_ACP_PROBE_LOCK = threading.Lock()
+_ACP_CACHE_SCHEMA_VERSION = 1
+_ACP_FAILURE_COOLDOWN_SEC = 60.0
+# (home_str, binary_path_str, mtime_ns, size) -> catalog_dict
+_ACP_CATALOG_CACHE: dict[tuple[str, str, int, int], dict] = {}
+# (home_str, binary_path_str, mtime_ns, size) -> failed_monotonic_ts
+_ACP_FAILURE_CACHE: dict[tuple[str, str, int, int], float] = {}
 
 _SUMMARIES_CACHE_LOCK = threading.Lock()
 _SUMMARIES_CACHE_MAX_PATHS = 16
@@ -226,6 +240,409 @@ def default_model(*, home: Path | None = None) -> str | None:
     return model[:200] if model else None
 
 
+def resolve_antigravity_binary(*, home: Path | None = None) -> Path | None:
+    """Resolve the installed `agy` executable without spawning a subprocess."""
+    resolved_home = home or Path.home()
+    env_var = _ENTRY.env_override if _ENTRY is not None else "PAIRLING_ANTIGRAVITY_BIN"
+    if _ENTRY is not None and _ENTRY.binary_candidates:
+        candidates = registry_data.candidate_paths(_ENTRY, home=resolved_home)
+    else:
+        candidates = [
+            resolved_home / ".local" / "bin" / "agy",
+            Path("/opt/homebrew/bin/agy"),
+            Path("/usr/local/bin/agy"),
+        ]
+    resolved = resolve_executable("agy", candidates, env_var=env_var)
+    return resolved.path if resolved is not None else None
+
+
+def binary_signature(*, home: Path | None = None) -> tuple[str, int, int] | None:
+    """Fast stat-only signature `(path, mtime_ns, size)` of the `agy` binary."""
+    binary = resolve_antigravity_binary(home=home)
+    if binary is None:
+        return None
+    try:
+        info = os.stat(binary)
+    except OSError:
+        return None
+    return (str(binary), int(info.st_mtime_ns), int(info.st_size))
+
+
+def acp_cache_path(*, home: Path | None = None) -> Path:
+    return (home or Path.home()) / ".claude" / "companion" / "cache" / "antigravity-acp-probe.json"
+
+
+def reset_acp_cache_for_tests() -> None:
+    with _ACP_CACHE_LOCK:
+        _ACP_CATALOG_CACHE.clear()
+        _ACP_FAILURE_CACHE.clear()
+
+
+def _normalize_acp_commands(raw_commands) -> list[dict]:
+    if not isinstance(raw_commands, list):
+        return []
+    seen: set[str] = set()
+    out: list[dict] = []
+    for item in raw_commands:
+        if not isinstance(item, dict):
+            continue
+        raw_name = str(item.get("name") or "").strip().lstrip("/")
+        if not raw_name:
+            continue
+        key = raw_name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        description = str(item.get("description") or "").strip()
+        args = None
+        raw_input = item.get("input")
+        if isinstance(raw_input, dict):
+            hint = str(raw_input.get("hint") or "").strip()
+            if hint:
+                args = hint[:120]
+        elif isinstance(item.get("args"), str) and item.get("args").strip():
+            args = item["args"].strip()[:120]
+        out.append({
+            "name": f"/{raw_name}",
+            "description": description[:400],
+            "args": args,
+        })
+    return out
+
+
+def _normalize_acp_models(raw_models) -> list[dict]:
+    if not isinstance(raw_models, list):
+        return []
+    seen: set[str] = set()
+    out: list[dict] = []
+    for item in raw_models[:120]:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("modelId") or item.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        name = str(item.get("name") or mid).strip()
+        description = str(item.get("description") or "").strip() or None
+        lowered = f"{mid} {name}".lower()
+        reasoning = any(
+            token in lowered
+            for token in ("high", "xhigh", "thinking", "pro", "opus", "sonnet", "gpt-5", "o3", "o4", "gemini-3", "gemini-4")
+        )
+        out.append({
+            "id": mid,
+            "name": name,
+            "provider": "antigravity",
+            "reasoning": reasoning,
+            "description": description,
+        })
+    return out
+
+
+def _write_acp_cache_file(cache_file: Path, payload: dict) -> None:
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_file.with_name(f".{cache_file.name}.{secrets.token_hex(6)}.tmp")
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        fd = os.open(
+            tmp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(fd, body)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, cache_file)
+    except OSError:
+        pass
+
+
+def _read_acp_cache_file(
+    cache_file: Path,
+    *,
+    binary_path: str,
+    mtime_ns: int,
+    size: int,
+) -> dict | None:
+    try:
+        raw = json.loads(cache_file.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("schema_version") != _ACP_CACHE_SCHEMA_VERSION:
+        return None
+    if (
+        str(raw.get("binary_path") or "") != binary_path
+        or int(raw.get("binary_mtime_ns") or 0) != mtime_ns
+        or int(raw.get("binary_size") or 0) != size
+    ):
+        return None
+    if not isinstance(raw.get("commands"), list):
+        return None
+    return {
+        "source": "live-acp",
+        "binary_path": binary_path,
+        "binary_mtime_ns": mtime_ns,
+        "binary_size": size,
+        "version": str(raw.get("version") or "").strip() or None,
+        "commands": _normalize_acp_commands(raw.get("commands")),
+        "models": _normalize_acp_models(raw.get("models")),
+        "probed_at": float(raw.get("probed_at") or 0.0),
+    }
+
+
+def _probe_acp_live(
+    binary_path: Path,
+    *,
+    home: Path,
+    cwd: str,
+    timeout: float = 6.0,
+) -> dict | None:
+    """Query `agy acp` once for live slash commands and models, then clean up its probe conversation."""
+    env = dict(os.environ)
+    env["HOME"] = str(home)
+    proc: subprocess.Popen | None = None
+    session_id: str | None = None
+    version: str | None = None
+    commands: list[dict] = []
+    models: list[dict] = []
+    saw_commands = False
+    try:
+        proc = subprocess.Popen(
+            [str(binary_path), "acp", "--disable-telemetry"],
+            cwd=cwd if cwd and os.path.isdir(cwd) else str(home),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientInfo": {"name": "pairling-catalog", "version": "1.0"},
+            },
+        }
+        session_req = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd if cwd and os.path.isdir(cwd) else str(home),
+                "mcpServers": [],
+            },
+        }
+        proc.stdin.write(json.dumps(init_req) + "\n")
+        proc.stdin.write(json.dumps(session_req) + "\n")
+        proc.stdin.flush()
+
+        deadline = time.monotonic() + max(1.0, timeout)
+        post_session_deadline: float | None = None
+        stdout_fd = proc.stdout.fileno()
+        with selectors.DefaultSelector() as sel:
+            sel.register(stdout_fd, selectors.EVENT_READ)
+            while time.monotonic() < deadline:
+                if post_session_deadline is not None and time.monotonic() >= post_session_deadline:
+                    break
+                remaining = max(0.05, min(0.25, deadline - time.monotonic()))
+                if post_session_deadline is not None:
+                    remaining = min(remaining, max(0.02, post_session_deadline - time.monotonic()))
+                ready = sel.select(remaining)
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                msg_id = msg.get("id")
+                if msg_id == 1 and isinstance(msg.get("result"), dict):
+                    agent_info = msg["result"].get("agentInfo")
+                    if isinstance(agent_info, dict):
+                        raw_ver = str(agent_info.get("version") or "").strip()
+                        if raw_ver:
+                            version = raw_ver
+                elif msg_id == 2 and isinstance(msg.get("result"), dict):
+                    res = msg["result"]
+                    raw_sid = str(res.get("sessionId") or "").strip()
+                    if raw_sid:
+                        session_id = raw_sid
+                    models_block = res.get("models")
+                    if isinstance(models_block, dict):
+                        models = _normalize_acp_models(models_block.get("availableModels"))
+                    if saw_commands:
+                        break
+                    post_session_deadline = time.monotonic() + 0.8
+                elif msg.get("method") == "session/update":
+                    params = msg.get("params")
+                    update = params.get("update") if isinstance(params, dict) else None
+                    if isinstance(update, dict) and update.get("sessionUpdate") == "available_commands_update":
+                        commands = _normalize_acp_commands(update.get("availableCommands"))
+                        saw_commands = True
+                        if session_id:
+                            break
+        if session_id and proc.poll() is None and proc.stdin is not None:
+            try:
+                close_req = {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/close",
+                    "params": {"sessionId": session_id},
+                }
+                proc.stdin.write(json.dumps(close_req) + "\n")
+                proc.stdin.flush()
+            except OSError:
+                pass
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+            except OSError:
+                pass
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+        if session_id and re.fullmatch(_CONVERSATION_ID, session_id):
+            try:
+                subprocess.run(
+                    [str(binary_path), "conversations", "clean", "--yes", session_id],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    if not saw_commands and not models:
+        return None
+    return {
+        "version": version,
+        "commands": commands,
+        "models": models,
+    }
+
+
+def live_acp_catalog(
+    *,
+    home: Path | None = None,
+    cwd: str | None = None,
+    probe_fn=None,
+) -> dict | None:
+    """Return cached or freshly probed Antigravity ACP commands and models.
+
+    Automatically invalidates and re-probes whenever the installed `agy` binary
+    changes (path, mtime_ns, or size), with a disk cache so daemon restarts stay
+    instant and a failure cooldown so unreachable binaries never spin.
+    """
+    resolved_home = home or Path.home()
+    sig = binary_signature(home=resolved_home)
+    if sig is None:
+        return None
+    binary_path_str, mtime_ns, size = sig
+    cache_key = (str(resolved_home), binary_path_str, mtime_ns, size)
+    now = time.monotonic()
+
+    with _ACP_CACHE_LOCK:
+        cached = _ACP_CATALOG_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        failed_at = _ACP_FAILURE_CACHE.get(cache_key)
+        if failed_at is not None and (now - failed_at) < _ACP_FAILURE_COOLDOWN_SEC:
+            return None
+
+    cache_file = acp_cache_path(home=resolved_home)
+    disk_cached = _read_acp_cache_file(
+        cache_file,
+        binary_path=binary_path_str,
+        mtime_ns=mtime_ns,
+        size=size,
+    )
+    if disk_cached is not None:
+        with _ACP_CACHE_LOCK:
+            _ACP_CATALOG_CACHE[cache_key] = disk_cached
+            _ACP_FAILURE_CACHE.pop(cache_key, None)
+        return disk_cached
+
+    with _ACP_PROBE_LOCK:
+        with _ACP_CACHE_LOCK:
+            cached = _ACP_CATALOG_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            failed_at = _ACP_FAILURE_CACHE.get(cache_key)
+            if failed_at is not None and (time.monotonic() - failed_at) < _ACP_FAILURE_COOLDOWN_SEC:
+                return None
+        disk_cached = _read_acp_cache_file(
+            cache_file,
+            binary_path=binary_path_str,
+            mtime_ns=mtime_ns,
+            size=size,
+        )
+        if disk_cached is not None:
+            with _ACP_CACHE_LOCK:
+                _ACP_CATALOG_CACHE[cache_key] = disk_cached
+                _ACP_FAILURE_CACHE.pop(cache_key, None)
+            return disk_cached
+
+        probe_cwd = cwd if cwd and os.path.isdir(cwd) else str(resolved_home)
+        raw_probe = (
+            probe_fn(Path(binary_path_str), home=resolved_home, cwd=probe_cwd)
+            if probe_fn is not None
+            else _probe_acp_live(Path(binary_path_str), home=resolved_home, cwd=probe_cwd)
+        )
+        if not isinstance(raw_probe, dict):
+            with _ACP_CACHE_LOCK:
+                _ACP_FAILURE_CACHE[cache_key] = time.monotonic()
+            return None
+        result = {
+            "schema_version": _ACP_CACHE_SCHEMA_VERSION,
+            "source": "live-acp",
+            "binary_path": binary_path_str,
+            "binary_mtime_ns": mtime_ns,
+            "binary_size": size,
+            "version": str(raw_probe.get("version") or "").strip() or None,
+            "commands": _normalize_acp_commands(raw_probe.get("commands")),
+            "models": _normalize_acp_models(raw_probe.get("models")),
+            "probed_at": time.time(),
+        }
+        _write_acp_cache_file(cache_file, result)
+        with _ACP_CACHE_LOCK:
+            if len(_ACP_CATALOG_CACHE) > 8:
+                _ACP_CATALOG_CACHE.clear()
+            _ACP_CATALOG_CACHE[cache_key] = result
+            _ACP_FAILURE_CACHE.pop(cache_key, None)
+        return result
+
+
 def open_conversations(pids, *, home: Path | None = None, run=subprocess.run) -> dict[int, str] | None:
     """The conversation each of these processes has in its terminal, by the
     presence lock it holds open. None when the processes could not be read."""
@@ -374,6 +791,128 @@ def conversation_facts(conversation_id: str, *, home: Path | None = None) -> dic
         return {}
     facts = _load_all_conversation_facts(path).get(conversation_id)
     return dict(facts) if facts else {}
+
+
+def _parse_summary_timestamp(raw_val) -> float:
+    text = str(raw_val or "").strip()
+    if not text or text.startswith("0001-01-01"):
+        return 0.0
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, dt.timestamp())
+    except ValueError:
+        return 0.0
+
+
+def list_saved_conversations(
+    *,
+    home: Path | None = None,
+    project: str | None = None,
+    limit: int = 80,
+) -> list[dict]:
+    """List top-level saved Antigravity conversations newest-first for `/pickers/resume`."""
+    path = summaries_path(home=home)
+    if not path.is_file():
+        return []
+    wanted_project = ""
+    if project and str(project).strip().lower() != "all":
+        try:
+            wanted_project = os.path.realpath(str(project).strip())
+        except OSError:
+            wanted_project = str(project).strip()
+    cap = max(1, min(int(limit), 200))
+    rows: list[tuple] = []
+    has_extended = False
+    try:
+        connection = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=0.5)
+        try:
+            try:
+                rows = connection.execute(
+                    "SELECT conversation_id, title, preview, step_count, "
+                    "last_modified_time, workspace_uris, parent_conversation_id, nesting_depth "
+                    "FROM conversation_summaries "
+                    "ORDER BY last_modified_time DESC LIMIT 500"
+                ).fetchall()
+                has_extended = True
+            except sqlite3.OperationalError:
+                rows = connection.execute(
+                    "SELECT conversation_id, title, status, workspace_uris "
+                    "FROM conversation_summaries LIMIT 500"
+                ).fetchall()
+                has_extended = False
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return []
+
+    items: list[dict] = []
+    for row in rows:
+        cid = str(row[0] or "").strip()
+        if not re.fullmatch(_CONVERSATION_ID, cid):
+            continue
+        if has_extended:
+            title = str(row[1] or "").strip()[:200]
+            preview = " ".join(str(row[2] or "").split())[:140]
+            try:
+                step_count = max(0, int(row[3] or 0))
+            except (TypeError, ValueError):
+                step_count = 0
+            mtime = _parse_summary_timestamp(row[4])
+            workspace = _first_workspace_path(row[5])
+            parent_cid = str(row[6] or "").strip()
+            try:
+                nesting_depth = int(row[7] or 0)
+            except (TypeError, ValueError):
+                nesting_depth = 0
+            if parent_cid or nesting_depth > 0:
+                continue
+        else:
+            title = str(row[1] or "").strip()[:200]
+            preview = ""
+            step_count = 0
+            mtime = 0.0
+            workspace = _first_workspace_path(row[3])
+
+        if wanted_project:
+            if not workspace:
+                continue
+            try:
+                if os.path.realpath(workspace) != wanted_project:
+                    continue
+            except OSError:
+                if workspace != wanted_project:
+                    continue
+
+        tpath = transcript_path(cid, home=home)
+        file_bytes = 0
+        if tpath is not None:
+            try:
+                st = tpath.stat()
+                file_bytes = int(st.st_size)
+                if mtime <= 0.0:
+                    mtime = float(st.st_mtime)
+            except OSError:
+                pass
+        if not title and not preview and file_bytes <= 0:
+            continue
+        items.append({
+            "id": cid,
+            "provider": "antigravity",
+            "project": workspace,
+            "title": title or None,
+            "preview": (title or preview or cid[:12])[:140],
+            "turns": step_count,
+            "mtime": mtime,
+            "bytes": file_bytes,
+        })
+        if len(items) >= cap:
+            break
+    items.sort(key=lambda item: float(item.get("mtime") or 0.0), reverse=True)
+    return items[:cap]
 
 
 def _matches_antigravity_version(version: str | None) -> bool:

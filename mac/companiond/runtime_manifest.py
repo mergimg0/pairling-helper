@@ -745,7 +745,7 @@ def build_manifest_payload(
             "execute_scope": "provider:control",
         },
         "endpoints": {
-            "public": ["/health", "/manifest", "/pair/start", "/pair/psk-activate", "/pair/psk-claim-v2"],
+            "public": ["/health", "/manifest", "/pair/start", "/pair/psk-activate", "/pair/psk-claim-v2", "/pair/knock", "/pair/knock-status"],
             "authenticated": [
                 "/manifest",
                 "/sessions-catalog",

@@ -3,6 +3,8 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,9 +12,14 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"dev.pairling/connectd/internal/ssehub"
 )
 
 const defaultMaxBodyBytes int64 = 1_000_000
@@ -23,6 +30,8 @@ const pairDropSmallFileMaxBodyBytes int64 = 10 * 1024 * 1024
 const pairDropUploadChunkMaxBodyBytes int64 = 8 * 1024 * 1024
 const peerNodeHeader = "X-Pairling-Peer-Node"
 const internalTokenHeader = "X-Pairling-Internal-Token"
+const requestIDHeader = "X-Pairling-Request-ID"
+const legacyRequestIDHeader = "Pairling-Request-ID"
 
 // peerProvenanceHeader tells pairlingd how connectd identified the peer node:
 // "tagged" (the old minted tag:pairling-phone path) or "interactive" (an
@@ -76,10 +85,106 @@ type PeerNodeResolver interface {
 }
 
 type Event struct {
-	Method  string
-	Path    string
-	Outcome string
-	Status  int
+	Method     string
+	Path       string
+	Outcome    string
+	Status     int
+	RequestID  string
+	StreamID   string
+	DurationMs int64
+	Err        string
+}
+
+type requestLogCtxKey struct{}
+
+type requestLogContext struct {
+	requestID string
+	startedAt time.Time
+	mu        sync.Mutex
+	streamID  string
+	logged    atomic.Bool
+}
+
+func (rc *requestLogContext) setStreamID(id string) {
+	if rc == nil {
+		return
+	}
+	rc.mu.Lock()
+	rc.streamID = id
+	rc.mu.Unlock()
+}
+
+func (rc *requestLogContext) getStreamID() string {
+	if rc == nil {
+		return ""
+	}
+	rc.mu.Lock()
+	id := rc.streamID
+	rc.mu.Unlock()
+	return id
+}
+
+func getRequestLogContext(r *http.Request) *requestLogContext {
+	if r == nil {
+		return nil
+	}
+	rc, _ := r.Context().Value(requestLogCtxKey{}).(*requestLogContext)
+	return rc
+}
+
+func sanitizeRequestID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 128 {
+		return ""
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		valid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ':'
+		if !valid {
+			return ""
+		}
+	}
+	return raw
+}
+
+func resolveRequestID(r *http.Request) string {
+	if r != nil {
+		for _, hdr := range []string{requestIDHeader, legacyRequestIDHeader, "X-Request-ID"} {
+			if id := sanitizeRequestID(r.Header.Get(hdr)); id != "" {
+				return id
+			}
+		}
+	}
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "req_" + hex.EncodeToString(b[:])
+}
+
+var (
+	gwErrBearerPattern   = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/=-]+`)
+	gwErrAuthURLPattern  = regexp.MustCompile(`https://login\.tailscale\.com/a/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]+`)
+	gwErrTSKeyPattern    = regexp.MustCompile(`(?i)tskey-[A-Za-z0-9._-]+`)
+	gwErrSecretKVPattern = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9._-]+|(?:token|secret|authorization|password)=[^\s&;]+)`)
+)
+
+func sanitizeGatewayErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.TrimSpace(err.Error())
+	if s == "" {
+		return ""
+	}
+	s = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)
+	s = gwErrAuthURLPattern.ReplaceAllString(s, "https://login.tailscale.com/a/[redacted]")
+	s = gwErrBearerPattern.ReplaceAllString(s, "Bearer [redacted]")
+	s = gwErrTSKeyPattern.ReplaceAllString(s, "[redacted]")
+	s = gwErrSecretKVPattern.ReplaceAllString(s, "[redacted]")
+	if len(s) > 256 {
+		s = s[:256]
+	}
+	return s
 }
 
 type Options struct {
@@ -102,6 +207,21 @@ type Options struct {
 	// ScreenStreamSocketPath is the owner-only Unix domain socket exposed by
 	// PairlingAutomation for binary WebSocket screen media & input bridging.
 	ScreenStreamSocketPath string
+	// UpstreamSocketPath, when set, routes HTTP traffic to pairlingd over a
+	// same-UID Unix domain socket with DisableKeepAlives enabled so Python
+	// worker threads never park in idle keep-alive waits.
+	UpstreamSocketPath string
+	// UpstreamSocketFallbackTCP allows falling back to Upstream TCP only when
+	// UpstreamSocketPath does not exist on disk yet (e.g. during startup).
+	// Ownership or permission failures always fail closed.
+	UpstreamSocketFallbackTCP bool
+	// SSEHub, when set and connected to pairlingd over connectd-bus.sock,
+	// serves eligible SSE streams directly from Go via /internal/stream-open.
+	// Never wired on ExposureModeFunnelBootstrap.
+	SSEHub *ssehub.Hub
+	// BusToken resolves the dedicated 0600 secret authenticating connectd-bus.sock
+	// and /internal/stream-open (separate from INTERNAL_HOOK_TOKEN).
+	BusToken func() string
 }
 
 // processFunnelBodyAdmission is shared by every Funnel handler so a second
@@ -119,10 +239,14 @@ type Handler struct {
 	peerNodeResolver PeerNodeResolver
 	funnelMacIDHash  string
 	gatewayToken           func() string
+	busToken               func() string
 	screenStreamSocketPath string
+	upstreamSocketPath     string
+	sseHub                 *ssehub.Hub
 	funnelLimiter          *FunnelLimiter
 	funnelAdmission  chan struct{}
 	probeClient      *http.Client
+	streamOpenClient *http.Client
 	proxy            *httputil.ReverseProxy
 }
 
@@ -182,7 +306,10 @@ func NewHandler(opts Options) (*Handler, error) {
 		upstream:               &upstream,
 		maxBodyBytes:           maxBody,
 		gatewayToken:           opts.GatewayToken,
+		busToken:               opts.BusToken,
 		screenStreamSocketPath: strings.TrimSpace(opts.ScreenStreamSocketPath),
+		upstreamSocketPath:     strings.TrimSpace(opts.UpstreamSocketPath),
+		sseHub:                 opts.SSEHub,
 		mode:                   mode,
 		logger:           opts.Logger,
 		rateLimiter:      opts.RateLimiter,
@@ -191,16 +318,31 @@ func NewHandler(opts Options) (*Handler, error) {
 		funnelLimiter:    opts.FunnelLimiter,
 		funnelAdmission:  processFunnelBodyAdmission,
 	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		Proxy:               nil,
-		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:         dialer.DialContext,
 		ForceAttemptHTTP2:   false,
-		MaxIdleConns:        128,
-		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     250 * time.Millisecond,
 		ReadBufferSize:      128 * 1024,
 		WriteBufferSize:     128 * 1024,
 		DisableCompression:  true,
+	}
+	if h.upstreamSocketPath != "" {
+		sockPath := h.upstreamSocketPath
+		allowTCPFallback := opts.UpstreamSocketFallbackTCP
+		transport.DisableKeepAlives = true
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if err := validateOwnedMediaSocket(sockPath); err != nil {
+				if allowTCPFallback && errors.Is(err, os.ErrNotExist) {
+					return dialer.DialContext(ctx, network, addr)
+				}
+				return nil, err
+			}
+			return dialer.DialContext(ctx, "unix", sockPath)
+		}
 	}
 	// FlushInterval: 0 lets httputil.ReverseProxy flush text/event-stream and
 	// ContentLength == -1 streaming responses immediately (-1) while avoiding
@@ -209,8 +351,20 @@ func NewHandler(opts Options) (*Handler, error) {
 		Transport: transport,
 		Timeout:   5 * time.Second,
 	}
+	h.streamOpenClient = &http.Client{
+		Transport: transport,
+		Timeout:   streamOpenTimeout,
+	}
 	h.proxy = &httputil.ReverseProxy{
-		Rewrite:       h.rewrite,
+		Rewrite: h.rewrite,
+		ModifyResponse: func(resp *http.Response) error {
+			if resp != nil && resp.Request != nil {
+				if rc := getRequestLogContext(resp.Request); rc != nil && rc.requestID != "" {
+					resp.Header.Set(requestIDHeader, rc.requestID)
+				}
+			}
+			return nil
+		},
 		ErrorHandler:  h.proxyError,
 		Transport:     transport,
 		BufferPool:    sharedProxyBufferPool,
@@ -243,6 +397,13 @@ func (h *Handler) writeFunnelHealth(w http.ResponseWriter, r *http.Request, path
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rc := &requestLogContext{
+		requestID: resolveRequestID(r),
+		startedAt: time.Now(),
+	}
+	r = r.WithContext(context.WithValue(r.Context(), requestLogCtxKey{}, rc))
+	w.Header().Set(requestIDHeader, rc.requestID)
+
 	path := r.URL.EscapedPath()
 	if path == "" {
 		path = "/"
@@ -321,6 +482,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveScreenStreamWS(w, r)
 		return
 	}
+	if h.tryServeEdgeSSE(w, r, path) {
+		return
+	}
 
 	bodyLimit := h.requestBodyLimit(r.Method, path)
 	if bodyLimit > 0 {
@@ -331,12 +495,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, bodyLimit)
 	}
 
+	out := w
+	if gz := newEdgeGzipWriter(w, r, path); gz != nil {
+		defer gz.Close()
+		out = gz
+	}
 	rec := &statusRecorder{
-		ResponseWriter: w,
+		ResponseWriter: out,
 		status:         http.StatusOK,
 		captureBody:    path == "/routez",
 	}
 	h.proxy.ServeHTTP(rec, r)
+	if rc.logged.Load() {
+		return
+	}
 	outcome := "forwarded"
 	if path == "/routez" && rec.status >= 200 && rec.status < 400 {
 		if routeResponseIsValid(rec.body.Bytes()) {
@@ -359,8 +531,10 @@ func (h *Handler) rewrite(r *httputil.ProxyRequest) {
 		r.Out.URL.RawQuery = h.upstream.RawQuery + "&" + in.URL.RawQuery
 	}
 	r.Out.Host = h.upstream.Host
+	r.Out.Header.Del("Accept-Encoding")
 	r.Out.Header.Del("X-Forwarded-For")
 	r.Out.Header.Del(internalTokenHeader)
+	r.Out.Header.Del(busTokenHeader)
 	r.Out.Header.Del(peerNodeHeader)
 	r.Out.Header.Del(peerProvenanceHeader)
 	r.Out.Header.Del(funnelOriginHeader)
@@ -387,6 +561,9 @@ func (h *Handler) rewrite(r *httputil.ProxyRequest) {
 			r.Out.Header.Set("X-Pairling-Connect-Gateway", "pairling-connectd")
 			r.Out.Header.Set(internalTokenHeader, token)
 		}
+	}
+	if rc := getRequestLogContext(in); rc != nil && rc.requestID != "" {
+		r.Out.Header.Set(requestIDHeader, rc.requestID)
 	}
 	r.SetXForwarded()
 }
@@ -512,14 +689,21 @@ func extractPairID(body []byte) string {
 
 func (h *Handler) proxyError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled) {
-		h.reject(w, r, 499, "client_cancelled")
+		h.rejectErr(w, r, 499, "client_cancelled", err)
 		return
 	}
-	h.reject(w, r, http.StatusBadGateway, "upstream_error")
+	h.rejectErr(w, r, http.StatusBadGateway, "upstream_error", err)
 }
 
 func (h *Handler) reject(w http.ResponseWriter, r *http.Request, status int, code string) {
-	h.log(r, status, code)
+	h.rejectErr(w, r, status, code, nil)
+}
+
+func (h *Handler) rejectErr(w http.ResponseWriter, r *http.Request, status int, code string, err error) {
+	h.logWithErr(r, status, code, err)
+	if rc := getRequestLogContext(r); rc != nil && rc.requestID != "" {
+		w.Header().Set(requestIDHeader, rc.requestID)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -531,6 +715,14 @@ func (h *Handler) reject(w http.ResponseWriter, r *http.Request, status int, cod
 }
 
 func (h *Handler) log(r *http.Request, status int, outcome string) {
+	h.logWithErr(r, status, outcome, nil)
+}
+
+func (h *Handler) logWithErr(r *http.Request, status int, outcome string, err error) {
+	rc := getRequestLogContext(r)
+	if rc != nil {
+		rc.logged.Store(true)
+	}
 	if h.logger == nil {
 		return
 	}
@@ -538,12 +730,19 @@ func (h *Handler) log(r *http.Request, status int, outcome string) {
 	if path == "" {
 		path = "/"
 	}
-	h.logger.Log(Event{
+	ev := Event{
 		Method:  r.Method,
 		Path:    path,
 		Outcome: outcome,
 		Status:  status,
-	})
+		Err:     sanitizeGatewayErr(err),
+	}
+	if rc != nil {
+		ev.RequestID = rc.requestID
+		ev.StreamID = rc.getStreamID()
+		ev.DurationMs = time.Since(rc.startedAt).Milliseconds()
+	}
+	h.logger.Log(ev)
 }
 
 type statusRecorder struct {
@@ -745,7 +944,7 @@ var funnelBootstrapPostPaths = map[string]bool{
 }
 
 func isPrePairClaimPath(path string) bool {
-	return path == "/pair/psk-activate" || path == "/pair/psk-claim-v2"
+	return path == "/pair/psk-activate" || path == "/pair/psk-claim-v2" || path == "/pair/knock"
 }
 
 func isFunnelECDHClaimPath(path string) bool {
@@ -946,16 +1145,18 @@ func pairDropUploadCompletePath(path string) bool {
 // postPaths moved to routes_generated.go (source: mac/companiond/route_registry.py).
 
 var prePairGetPaths = map[string]bool{
-	"/health":   true,
-	"/healthz":  true,
-	"/readyz":   true,
-	"/routez":   true,
-	"/manifest": true,
+	"/health":            true,
+	"/healthz":           true,
+	"/readyz":            true,
+	"/routez":            true,
+	"/manifest":          true,
+	"/pair/knock-status": true,
 }
 
 var prePairPostPaths = map[string]bool{
 	"/pair/psk-activate": true,
 	"/pair/psk-claim-v2": true,
+	"/pair/knock":        true,
 }
 
 const (
@@ -1126,6 +1327,10 @@ func rateLimitRouteClass(path string) string {
 		return "/sessions/*/export"
 	case pairDropFileContentPath(path):
 		return "/pairdrop/files/*/content"
+	case pairDropFileThumbnailPath(path):
+		return "/pairdrop/files/*/thumbnail"
+	case pairDropFileUpdatePath(path):
+		return "/pairdrop/files/*/update"
 	case pairDropAttachPath(path):
 		return "/pairdrop/files/*/attach"
 	case pairDropFileItemPath(path):
@@ -1138,6 +1343,10 @@ func rateLimitRouteClass(path string) string {
 		return "/pairdrop/uploads/*"
 	case promptPresetItemPath(path):
 		return "/prompt-presets/*"
+	case strings.HasPrefix(path, "/pickers/memory/"):
+		return "/pickers/memory/*"
+	case strings.HasPrefix(path, "/pickers/mcp/") && strings.HasSuffix(path, "/restart"):
+		return "/pickers/mcp/*/restart"
 	default:
 		return path
 	}

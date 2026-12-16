@@ -27,6 +27,19 @@ COPILOT_SDK_VERSION = "1.0.8"
 COPILOT_CLI_VERSION = "1.0.78"
 
 
+def validate_runtime_port(value: str | int | None = None) -> str:
+    raw = value if value is not None else os.environ.get("PAIRLING_RUNTIME_PORT")
+    text = str(raw).strip() if raw is not None else ""
+    if not text:
+        text = PAIRLING_RUNTIME_PORT
+    if not re.fullmatch(r"[0-9]+", text):
+        raise ValueError(f"Runtime port must be an integer between 1 and 65535 (got {text!r})")
+    port = int(text)
+    if port < 1 or port > 65535:
+        raise ValueError(f"Runtime port must be an integer between 1 and 65535 (got {port})")
+    return str(port)
+
+
 def canonical_pairdrop_root(value: Path | str) -> Path:
     path = Path(value).expanduser()
     if not path.is_absolute():
@@ -222,11 +235,14 @@ def daemon_plist(
     logs: Path,
     python_bin: str,
     pairdrop_root: Path | None = None,
+    *,
+    runtime_port: str | int | None = None,
 ) -> dict:
+    port = validate_runtime_port(runtime_port)
     pairdrop_root = canonical_pairdrop_root(pairdrop_root or (Path.home() / "PairDrop"))
     env = {
-        "PAIRLING_RUNTIME_PORT": PAIRLING_RUNTIME_PORT,
-        "COMPANION_DAEMON_PORT": PAIRLING_RUNTIME_PORT,
+        "PAIRLING_RUNTIME_PORT": port,
+        "COMPANION_DAEMON_PORT": port,
         "PAIRLING_BIND_MODE": "loopback",
         "PAIRLING_APP_SUPPORT_ROOT": str(current.parent.parent),
         "PAIRLING_LOGS_ROOT": str(logs),
@@ -272,10 +288,13 @@ def connectd_plist(
     logs: Path,
     ssh_gateway: bool = False,
     control_url: str | None = None,
+    *,
+    runtime_port: str | int | None = None,
 ) -> dict:
+    port = validate_runtime_port(runtime_port)
     app_support = current.parent.parent
     connectd_env = {
-        "PAIRLING_RUNTIME_PORT": PAIRLING_RUNTIME_PORT,
+        "PAIRLING_RUNTIME_PORT": port,
         "PAIRLING_APP_SUPPORT_ROOT": str(app_support),
         "PAIRLING_LOGS_ROOT": str(logs),
         "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -287,9 +306,9 @@ def connectd_plist(
     program_args = [
         str(current / "connectd" / "pairling-connectd"),
         "--upstream",
-        f"http://127.0.0.1:{PAIRLING_RUNTIME_PORT}",
+        f"http://127.0.0.1:{port}",
         "--listen",
-        f":{PAIRLING_RUNTIME_PORT}",
+        f":{port}",
         "--status-addr",
         "127.0.0.1:7774",
         "--control-socket",
@@ -376,6 +395,11 @@ def main() -> int:
     parser.add_argument("--mirror-python", default="/usr/local/bin/python3", help=argparse.SUPPRESS)
     parser.add_argument("--pairdrop-root")
     parser.add_argument("--app-support-root")
+    parser.add_argument(
+        "--runtime-port",
+        default=os.environ.get("PAIRLING_RUNTIME_PORT") or PAIRLING_RUNTIME_PORT,
+        help="runtime HTTP port for companiond and connectd (default: PAIRLING_RUNTIME_PORT or 7773)",
+    )
     parser.add_argument("--ssh-gateway", action="store_true",
                         help="render connectd with the loopback SSH-tunnel gateway enabled (SPEC-p5)")
     parser.add_argument("--control-url", default=os.environ.get("PAIRLING_CONTROL_URL", ""),
@@ -389,11 +413,18 @@ def main() -> int:
     app_support = Path(args.app_support_root) if args.app_support_root else current.parent.parent
     try:
         pairdrop_root = canonical_pairdrop_root(args.pairdrop_root or (Path.home() / "PairDrop"))
+        runtime_port = validate_runtime_port(args.runtime_port)
     except ValueError as exc:
         parser.error(str(exc))
     write_plist(
         out / f"{PAIRLING_DAEMON_LABEL}.plist",
-        daemon_plist(current, logs, args.daemon_python, pairdrop_root),
+        daemon_plist(
+            current,
+            logs,
+            args.daemon_python,
+            pairdrop_root,
+            runtime_port=runtime_port,
+        ),
     )
     ptybroker_root = Path(args.ptybroker_root) if args.ptybroker_root else current
     ptybroker_python = args.ptybroker_python or args.daemon_python
@@ -403,7 +434,13 @@ def main() -> int:
     )
     write_plist(
         out / f"{PAIRLING_CONNECTD_LABEL}.plist",
-        connectd_plist(current, logs, ssh_gateway=args.ssh_gateway, control_url=args.control_url),
+        connectd_plist(
+            current,
+            logs,
+            ssh_gateway=args.ssh_gateway,
+            control_url=args.control_url,
+            runtime_port=runtime_port,
+        ),
     )
     write_plist(
         out / f"{PAIRLING_AUTOMATION_LABEL}.plist",

@@ -28,10 +28,13 @@ import outbox_ideation
 MLX_KOKORO_MODEL_ID = "mlx-community/Kokoro-82M-bf16"
 MLX_VOICE_HOST_A = "af_heart"
 MLX_VOICE_HOST_B = "am_michael"
+MLX_AUDIO_PACKAGE_SPEC = "mlx-audio==0.6.10"
+MISAKI_PACKAGE_SPEC = "misaki[en]==0.9.4"
 SPACY_EN_WHEEL_URL = (
     "https://github.com/explosion/spacy-models/releases/download/"
     "en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl"
 )
+SPACY_EN_PACKAGE_SPEC = f"en-core-web-sm @ {SPACY_EN_WHEEL_URL}"
 
 AUDIO_OVERVIEW_SCRIPT_SYSTEM_PROMPT = (
     "You are writing a spoken Audio Overview for a Pairling Compose Notebook so a developer "
@@ -209,54 +212,39 @@ def synthesize_audio_overview_file(
         )
 
     output_m4a_path.parent.mkdir(parents=True, exist_ok=True)
-    uv_bin = _resolve_uv_binary(home_dir=home_dir)
+    local_py_raw = (os.environ.get("PAIRLING_MLX_AUDIO_PYTHON") or "").strip()
+    local_py = Path(local_py_raw).expanduser() if local_py_raw else None
+    has_local_py = (
+        local_py is not None
+        and not local_py.is_symlink()
+        and local_py.is_file()
+        and os.access(local_py, os.X_OK)
+    )
+    uv_bin = None if has_local_py else _resolve_uv_binary(home_dir=home_dir)
 
     with tempfile.TemporaryDirectory(prefix="pairling-audio-ov-") as tmp_dir:
         tmp_wav = Path(tmp_dir) / "overview.wav"
-        if uv_bin is not None:
+        if has_local_py or uv_bin is not None:
             env = dict(os.environ)
             home = (home_dir or Path.home()).expanduser()
             env["HOME"] = str(home)
-            path_entries = [
-                str(home / ".local" / "bin"),
-                "/opt/homebrew/bin",
-                "/usr/local/bin",
-                "/usr/bin",
-                "/bin",
-            ]
-            env["PATH"] = ":".join(path_entries)
+            env["PATH"] = ":".join([str(home / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"])
             if _is_kokoro_cached(home_dir=home):
                 env["HF_HUB_OFFLINE"] = "1"
-            cmd = [
-                str(uv_bin),
-                "run",
-                "--no-project",
-                "--python",
-                "3.12",
-                "--with",
-                "mlx-audio",
-                "--with",
-                "misaki[en]",
-                "--with",
-                f"en-core-web-sm @ {SPACY_EN_WHEEL_URL}",
-                "python",
-                "-c",
-                _MLX_SYNTH_SCRIPT,
-            ]
-            stdin_payload = json.dumps({
-                "model_id": MLX_KOKORO_MODEL_ID,
-                "turns": turns,
-                "wav_path": str(tmp_wav),
-            })
+            cmd = (
+                [str(local_py), "-c", _MLX_SYNTH_SCRIPT]
+                if has_local_py
+                else [
+                    str(uv_bin), "run", "--no-project", "--python", "3.12",
+                    "--with", MLX_AUDIO_PACKAGE_SPEC,
+                    "--with", MISAKI_PACKAGE_SPEC,
+                    "--with", SPACY_EN_PACKAGE_SPEC,
+                    "python", "-c", _MLX_SYNTH_SCRIPT,
+                ]
+            )
+            stdin_payload = json.dumps({"model_id": MLX_KOKORO_MODEL_ID, "turns": turns, "wav_path": str(tmp_wav)})
             try:
-                proc = subprocess.run(
-                    cmd,
-                    input=stdin_payload,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    env=env,
-                )
+                proc = subprocess.run(cmd, input=stdin_payload, capture_output=True, text=True, timeout=timeout_seconds, env=env)
                 if proc.returncode == 0 and tmp_wav.is_file() and tmp_wav.stat().st_size > 0:
                     _encode_wav_to_m4a(tmp_wav, output_m4a_path)
                     duration_seconds = None
@@ -270,11 +258,7 @@ def synthesize_audio_overview_file(
                                     break
                             except ValueError:
                                 pass
-                    return {
-                        "audio_path": output_m4a_path,
-                        "duration_seconds": duration_seconds,
-                        "tts_engine": "mlx-kokoro-82m-bf16",
-                    }
+                    return {"audio_path": output_m4a_path, "duration_seconds": duration_seconds, "tts_engine": "mlx-kokoro-82m-bf16"}
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
@@ -284,7 +268,7 @@ def synthesize_audio_overview_file(
             joined_speech = " ".join(str(t.get("text") or "") for t in turns).strip()
             aiff_path = Path(tmp_dir) / "fallback.aiff"
             proc = subprocess.run(
-                [str(say_bin), "-o", str(aiff_path), joined_speech],
+                [str(say_bin), "-o", str(aiff_path), "--", joined_speech],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -348,7 +332,7 @@ def run_audio_overview(
         req += f"\n\nUser focus:\n{extra}"
     parts.append(req)
 
-    cwd = outbox_ideation.resolve_ideation_cwd(materials=materials, draft_dir=draft_dir)
+    cwd = outbox_ideation.resolve_ideation_cwd(materials=materials, draft_dir=draft_dir, home_dir=home_dir)
     raw_script = outbox_ideation._execute_provider_prompt(
         provider_id=provider_id,
         model=model,
@@ -356,7 +340,9 @@ def run_audio_overview(
         user_prompt="\n\n".join(parts),
         cwd=cwd,
         draft_dir=draft_dir,
+        home_dir=home_dir,
         timeout_seconds=timeout_seconds,
+        allow_tools=False,
         binary_resolver=binary_resolver,
         runner=runner,
     )

@@ -18,6 +18,7 @@ import shlex
 import sqlite3
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -514,6 +515,25 @@ def _diff_stats_summary(diff_text: str | None, file_names: list[str], failed: bo
     return "File edit completed"
 
 
+class _ThreadConnOwner:
+    """Per-thread sentinel whose GC triggers automatic SQLite connection cleanup."""
+
+    __slots__ = ("__weakref__",)
+
+
+def _close_sqlite_conn(
+    conn: sqlite3.Connection,
+    open_connections: set[sqlite3.Connection],
+    connections_lock: threading.Lock,
+) -> None:
+    with connections_lock:
+        open_connections.discard(conn)
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
 class AgentActivityStore:
     """Bounded milestone SQLite store with pooled WAL connections and zero-poll wakeup."""
 
@@ -525,7 +545,7 @@ class AgentActivityStore:
         self._change_cond = threading.Condition()
         self._local = threading.local()
         self._connections_lock = threading.Lock()
-        self._open_connections: list[sqlite3.Connection] = []
+        self._open_connections: set[sqlite3.Connection] = set()
         self._fts = False
         self._version = 0
         self._index_state = "ready"
@@ -549,29 +569,35 @@ class AgentActivityStore:
         if conn is not None and (current_ino is None or conn_ino == current_ino):
             return conn
         if conn is not None:
-            with self._connections_lock:
-                try:
-                    self._open_connections.remove(conn)
-                except ValueError:
-                    pass
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
-        conn = sqlite3.connect(self._db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=5000")
+            self.close_thread_connection()
+        conn = sqlite3.connect(self._db_path, timeout=30, check_same_thread=False)
         try:
-            current_ino = int(os.stat(self._db_path).st_ino)
-        except OSError:
-            current_ino = None
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+            try:
+                current_ino = int(os.stat(self._db_path).st_ino)
+            except OSError:
+                current_ino = None
+        except BaseException:
+            conn.close()
+            raise
+        owner = _ThreadConnOwner()
+        finalizer = weakref.finalize(
+            owner,
+            _close_sqlite_conn,
+            conn,
+            self._open_connections,
+            self._connections_lock,
+        )
         self._local.conn = conn
         self._local.conn_ino = current_ino
+        self._local.conn_owner = owner
+        self._local.finalizer = finalizer
         with self._connections_lock:
-            self._open_connections.append(conn)
+            self._open_connections.add(conn)
         return conn
 
     @contextmanager
@@ -595,22 +621,30 @@ class AgentActivityStore:
 
     def close_thread_connection(self) -> None:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        finalizer = getattr(self._local, "finalizer", None)
         self._local.conn = None
         self._local.conn_ino = None
-        if conn is not None:
-            with self._connections_lock:
-                try:
-                    self._open_connections.remove(conn)
-                except ValueError:
-                    pass
+        self._local.conn_owner = None
+        self._local.finalizer = None
+        if finalizer is not None:
             try:
-                conn.close()
-            except sqlite3.Error:
+                finalizer.detach()
+            except Exception:
                 pass
+        if conn is not None:
+            _close_sqlite_conn(conn, self._open_connections, self._connections_lock)
 
     def close(self) -> None:
+        finalizer = getattr(self._local, "finalizer", None)
         self._local.conn = None
         self._local.conn_ino = None
+        self._local.conn_owner = None
+        self._local.finalizer = None
+        if finalizer is not None:
+            try:
+                finalizer.detach()
+            except Exception:
+                pass
         with self._connections_lock:
             conns = list(self._open_connections)
             self._open_connections.clear()

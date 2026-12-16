@@ -77,6 +77,7 @@ class TurnStateAlertPublisher:
         prime_existing: bool = True,
         mac_install_id: str = "",
         suppress_session_fn: Callable[[str], bool] | None = None,
+        background_activity_fn: Callable[[str], dict[str, Any] | None] | None = None,
         logger: Callable[[str], None] | None = None,
     ) -> None:
         self.turn_state_dir = turn_state_dir
@@ -93,10 +94,12 @@ class TurnStateAlertPublisher:
         self.prime_existing = prime_existing
         self.mac_install_id = _bounded_optional(mac_install_id, 160)
         self.suppress_session_fn = suppress_session_fn
+        self.background_activity_fn = background_activity_fn
         self.logger = logger
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_state: dict[str, dict[str, Any]] = {}
+        self._waiting_background_sessions: dict[str, dict[str, Any]] = {}
         self._last_attempts: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._dir_cache: tuple[tuple[int, int], list[Path]] | None = None
         self._file_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
@@ -235,6 +238,10 @@ class TurnStateAlertPublisher:
     def _visible_state(self, path: Path, payload: dict[str, Any]) -> dict[str, Any] | None:
         raw_session = str(payload.get("session_id") or path.stem).strip()
         provider, native_id = _parse_session_ref(raw_session)
+        if ":" not in raw_session:
+            explicit_provider = str(payload.get("provider") or "").strip().lower()
+            if _safe_provider_slug(explicit_provider):
+                provider = explicit_provider
         if provider == "codex":
             route_id = f"codex:{native_id}"
         else:
@@ -260,21 +267,59 @@ class TurnStateAlertPublisher:
             "visible": visible,
         }
 
+    def _background_activity_for_session(self, session_id: str) -> dict[str, Any] | None:
+        if self.background_activity_fn is None:
+            return None
+        try:
+            res = self.background_activity_fn(self._route_session_id_for_event(session_id))
+            return res if isinstance(res, dict) else None
+        except Exception:
+            return None
+
     def _events_for_transition(self, item: dict[str, Any], previous: dict[str, Any] | None) -> list[dict[str, Any]]:
         visible = item["visible"]
         raw_state = visible["raw_state"]
         raw_event = visible["raw_event"]
+        state_key = str(item.get("state_key") or "")
         was_done = bool(previous and _is_done_state(previous.get("raw_state"), previous.get("raw_event")))
         is_done = _is_done_state(raw_state, raw_event)
         events: list[dict[str, Any]] = []
-        if is_done and previous and not was_done:
+        if not is_done:
+            self._waiting_background_sessions.pop(state_key, None)
+        elif previous and not was_done:
             started = _optional_float(visible.get("started_at"))
             duration = float(visible.get("last_update") or self.now_fn()) - started if started else 0.0
-            # Emit candidate turn_result for any completed turn; per-device
-            # turn_done_min_seconds filtering runs in _device_wants_event.
-            ev = self._event_payload("turn_result", item, duration_seconds=duration)
-            ev["_duration_seconds"] = duration
-            events.append(ev)
+            bg = self._background_activity_for_session(str(item.get("session_id") or ""))
+            if bg and int(bg.get("active_ephemeral_count") or 0) > 0:
+                summary = str(bg.get("summary") or "Waiting on background task").strip()
+                primary = str(bg.get("primary_label") or "").strip()
+                wait_summary = f"{summary}: {primary}" if primary and primary not in summary else summary
+                ev = self._event_payload(
+                    "waiting_background",
+                    item,
+                    duration_seconds=duration,
+                    waiting_on=wait_summary,
+                )
+                events.append(ev)
+                self._waiting_background_sessions[state_key] = {
+                    "started_at": started,
+                    "observed_at": float(self.now_fn()),
+                }
+            else:
+                # Emit candidate turn_result for any completed turn; per-device
+                # turn_done_min_seconds filtering runs in _device_wants_event.
+                ev = self._event_payload("turn_result", item, duration_seconds=duration)
+                ev["_duration_seconds"] = duration
+                events.append(ev)
+        elif is_done and state_key in self._waiting_background_sessions:
+            bg = self._background_activity_for_session(str(item.get("session_id") or ""))
+            if not bg or int(bg.get("active_ephemeral_count") or 0) == 0:
+                wait_meta = self._waiting_background_sessions.pop(state_key, {})
+                started = _optional_float(wait_meta.get("started_at")) or _optional_float(visible.get("started_at"))
+                duration = float(self.now_fn()) - started if started else 0.0
+                ev = self._event_payload("turn_result", item, duration_seconds=duration)
+                ev["_duration_seconds"] = duration
+                events.append(ev)
         if raw_state in {"attention", "failed"} and (not previous or previous.get("raw_state") != raw_state):
             events.append(self._event_payload("action_required" if raw_state == "attention" else "turn_failed", item))
         return events
@@ -306,7 +351,8 @@ class TurnStateAlertPublisher:
         session_id: str,
         *,
         project: str,
-        file_count: int,
+        file_count: int = 1,
+        summary: str = "",
         observed_at: float,
     ) -> list[dict[str, Any]]:
         now = float(self.now_fn())
@@ -320,6 +366,12 @@ class TurnStateAlertPublisher:
         route_session = self._route_session_id_for_event(session_id)
         provider, native_id = _parse_session_ref(route_session)
         label = f"{file_count} files" if file_count != 1 else "1 file"
+        cleaned_summary = str(summary or "").strip()
+        result_summary = (
+            cleaned_summary[:160]
+            if cleaned_summary
+            else f"Modified {label} in {project or 'project'}."
+        )
         event = build_push_event(
             event_id=f"push_file_{_stable_hash({'s': route_session, 't': int(now // 60)})[:20]}",
             kind="file_changed",
@@ -329,7 +381,7 @@ class TurnStateAlertPublisher:
             project=project,
             observed_at=observed_at,
             phase="tool",
-            result_summary=f"Modified {label} in {project or 'project'}.",
+            result_summary=result_summary,
             action_route="pairling://session/" + route_session,
         )
         payload = standard_alert_payload(event)
@@ -485,6 +537,10 @@ class TurnStateAlertPublisher:
             result_summary = f"Turn finished after about {minutes} minutes"
             required_action = None
             risk_summary = None
+        elif kind == "waiting_background":
+            result_summary = (waiting_on or "Waiting on background work to finish.")[:120]
+            required_action = None
+            risk_summary = None
         else:
             result_summary = None
             required_action = (
@@ -492,7 +548,9 @@ class TurnStateAlertPublisher:
                 if kind == "action_required" else "Open the failed turn."
             )
             risk_summary = "The session reported failure." if kind == "turn_failed" else None
-        provider, native_id = _parse_session_ref(session_id)
+        parsed_provider, native_id = _parse_session_ref(session_id)
+        visible_provider = str(visible.get("provider") or "").strip().lower()
+        provider = visible_provider if _safe_provider_slug(visible_provider) else parsed_provider
         event = build_push_event(
             event_id=f"push_auto_{kind}_{digest}",
             kind=kind,
@@ -501,7 +559,7 @@ class TurnStateAlertPublisher:
             session_id=session_id,
             project=project,
             observed_at=float(visible.get("last_update") or self.now_fn()),
-            phase="done" if kind == "turn_result" else ("failed" if kind == "turn_failed" else "attention"),
+            phase="done" if kind == "turn_result" else ("waiting" if kind == "waiting_background" else ("failed" if kind == "turn_failed" else "attention")),
             current_step=visible.get("tool"),
             result_summary=result_summary,
             required_action=required_action,
@@ -522,6 +580,11 @@ class TurnStateAlertPublisher:
         })
         if kind == "action_required" and visible.get("request_nonce"):
             payload["request_nonce"] = visible.get("request_nonce")
+            payload["wait_id"] = visible.get("request_nonce")
+        if visible.get("tool") and kind in {"action_required", "tool_risk"}:
+            payload["permission_tool"] = visible.get("tool")
+        if kind in {"action_required", "tool_risk"} and risk_summary:
+            payload["permission_risk"] = risk_summary
         if self.mac_install_id:
             payload["mac_install_id"] = self.mac_install_id
         return payload
@@ -587,6 +650,9 @@ class TurnStateAlertPublisher:
             elif kind == "turn_result":
                 personalized["title"] = "Pairling turn finished"
                 personalized["body"] = "Open Pairling to review the result."
+            elif kind == "waiting_background":
+                personalized["title"] = "Waiting on background task"
+                personalized["body"] = "Open Pairling to inspect active background work."
             elif kind == "tool_risk":
                 personalized["title"] = "Pairling tool risk"
                 personalized["body"] = "Open Pairling to review the flagged tool action."
@@ -974,11 +1040,16 @@ class SentinelBackgroundEvaluator:
             self.logger(message)
 
 
+def _safe_provider_slug(value: str) -> bool:
+    return bool(re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", str(value or "")))
+
+
 def _parse_session_ref(session_id: str) -> tuple[str, str]:
     text = str(session_id or "").strip()
     if ":" in text:
-        provider, native_id = text.split(":", 1)
-        if provider in {"claude", "codex", "omp"} and _safe_stem(native_id):
+        raw_provider, native_id = text.split(":", 1)
+        provider = raw_provider.strip().lower()
+        if _safe_provider_slug(provider) and _safe_stem(native_id):
             return provider, native_id
     if _safe_stem(text):
         return "claude", text

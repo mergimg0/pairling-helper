@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .controls import (
     ControlChoice,
@@ -44,7 +44,7 @@ CLAUDE_CODE_VERSION = "2.1.220"
 
 CLAUDE_AGENT_SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk"
 _MAX_LINE_BYTES = 256 * 1024
-_MAX_EVENTS = 1024
+_MAX_EVENTS = 4096
 _MAX_ACTION_RESULTS = 256
 _SAFE_PERMISSION_MODES = ("default", "plan")
 _APPROVAL_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -264,11 +264,16 @@ class _ClaudeAgentSidecarProcess:
         self._closing = False
         self._discovery_fingerprint: str | None = None
         self._last_discovery: dict[str, Any] | None = None
+        self._on_event: Callable[[], None] | None = None
         self.native_session_id: str | None = None
         self.binding_id: str | None = None
         self.sdk_version: str | None = None
         self.claude_code_version: str | None = None
         self.node_version: str | None = None
+
+    def set_on_event(self, callback: Callable[[], None] | None) -> None:
+        with self._state_lock:
+            self._on_event = callback
 
     @property
     def capability_generation(self) -> int:
@@ -882,6 +887,12 @@ class _ClaudeAgentSidecarProcess:
                 "kind": kind,
                 "payload": payload,
             })
+            on_event = self._on_event
+        if on_event is not None:
+            try:
+                on_event()
+            except Exception:
+                pass
 
     def _validate_handshake(self, result: Mapping[str, Any]) -> None:
         expected = {
@@ -1014,11 +1025,7 @@ class ClaudeAgentSDKDriver:
             "native_session_id": self.native_session_id,
             "binding_id": self.binding.binding_id,
             "capability_generation": self.capability_generation,
-            "provider_cursor": str(
-                self.process.poll_events(0)[-1]["cursor"]
-                if self.process.poll_events(0)
-                else 0
-            ),
+            "provider_cursor": "0",
             "resolved_model": resolved_model.strip(),
             "initial_turn_state": (
                 "working" if first_prompt.strip() else "idle"
@@ -1509,6 +1516,9 @@ class ClaudeAgentSDKDriver:
             )
         except ClaudeSidecarError:
             pass
+
+    def set_on_event(self, callback: Callable[[], None] | None) -> None:
+        self.process.set_on_event(callback)
 
     def poll_events(self, cursor: int | str | None = 0) -> list[dict[str, Any]]:
         return self.process.poll_events(cursor)

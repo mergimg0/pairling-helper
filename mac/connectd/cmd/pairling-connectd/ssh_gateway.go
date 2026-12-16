@@ -29,7 +29,7 @@ func sshGatewayEnabledFromEnv(raw string) bool {
 // newSSHGatewayHandler builds the ExposureModeSSH gateway handler after
 // refusing any non-loopback bind address: the tunnel's remote end is the
 // only intended client, so 7775 never faces a network.
-func newSSHGatewayHandler(upstream *url.URL, maxBodyBytes int64, addr string, gatewayToken func() string, screenSocketPath ...string) (*gateway.Handler, error) {
+func newSSHGatewayHandler(upstream *url.URL, maxBodyBytes int64, addr string, gatewayToken func() string, logger gateway.Logger, extraSocketPaths ...string) (*gateway.Handler, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -37,21 +37,30 @@ func newSSHGatewayHandler(upstream *url.URL, maxBodyBytes int64, addr string, ga
 	if !loopbackHost(host) {
 		return nil, errors.New("ssh gateway must bind loopback only")
 	}
-	var resolvedScreenSocket string
-	if len(screenSocketPath) > 0 {
-		resolvedScreenSocket = strings.TrimSpace(screenSocketPath[0])
+	var resolvedScreenSocket, resolvedUpstreamSocket string
+	if len(extraSocketPaths) > 0 {
+		resolvedScreenSocket = strings.TrimSpace(extraSocketPaths[0])
+	}
+	if len(extraSocketPaths) > 1 {
+		resolvedUpstreamSocket = strings.TrimSpace(extraSocketPaths[1])
+	}
+	if logger == nil {
+		logger = gatewayLogger{mode: "ssh"}
 	}
 	// Every request arriving over `ssh -L` shares loopback 127.0.0.1 and
 	// carries a bearer token (/pair/* is structurally absent in ExposureModeSSH).
 	// Size the operational budget for interactive sessions, terminal input, and
 	// chunked PairDrop transfers (20 req/s per route class, 320 req/s global).
 	return gateway.NewHandler(gateway.Options{
-		Upstream:               upstream,
-		MaxBodyBytes:           maxBodyBytes,
-		Mode:                   gateway.ExposureModeSSH,
-		RateLimiter:            gateway.NewMemoryRateLimiter(1200, time.Minute),
-		GatewayToken:           gatewayToken,
-		ScreenStreamSocketPath: resolvedScreenSocket,
+		Upstream:                  upstream,
+		UpstreamSocketPath:        resolvedUpstreamSocket,
+		UpstreamSocketFallbackTCP: resolvedUpstreamSocket != "",
+		MaxBodyBytes:              maxBodyBytes,
+		Mode:                      gateway.ExposureModeSSH,
+		Logger:                    logger,
+		RateLimiter:               gateway.NewMemoryRateLimiter(1200, time.Minute),
+		GatewayToken:              gatewayToken,
+		ScreenStreamSocketPath:    resolvedScreenSocket,
 	})
 }
 

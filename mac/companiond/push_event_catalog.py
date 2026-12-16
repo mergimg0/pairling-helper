@@ -19,6 +19,7 @@ from typing import Any
 SUPPORTED_KINDS = {
     "action_required",
     "turn_result",
+    "waiting_background",
     "turn_failed",
     "tool_risk",
     "mac_route_risk",
@@ -39,6 +40,7 @@ LEGACY_KIND_ALIASES = {
 PHASE_BY_KIND = {
     "action_required": "attention",
     "turn_result": "done",
+    "waiting_background": "waiting",
     "turn_failed": "failed",
     "tool_risk": "risk",
     "mac_route_risk": "risk",
@@ -52,6 +54,7 @@ PHASE_BY_KIND = {
 INTERRUPTION_BY_KIND = {
     "action_required": "time-sensitive",
     "turn_result": "active",
+    "waiting_background": "passive",
     "turn_failed": "time-sensitive",
     "tool_risk": "time-sensitive",
     "mac_route_risk": "time-sensitive",
@@ -65,6 +68,7 @@ INTERRUPTION_BY_KIND = {
 ALERT_COPY = {
     "action_required": ("Pairling needs approval", "Review the requested action before work continues."),
     "turn_result": ("Pairling turn complete", "A turn finished with a useful result."),
+    "waiting_background": ("Waiting on background task", "A session paused while background work finishes."),
     "turn_failed": ("Pairling turn failed", "A turn failed and needs review."),
     "tool_risk": ("Pairling tool risk", "A tool signal needs review."),
     "mac_route_risk": ("Mac route timed out", "The paired Mac route needs attention."),
@@ -305,7 +309,7 @@ def standard_alert_payload(event: PushEvent) -> dict[str, Any]:
     title, default_body = ALERT_COPY[event.kind]
     if event.kind == "action_required" and event.required_action:
         body = _join_sentence(event.required_action, event.session_title or event.project)
-    elif event.kind in {"turn_result", "deploy_result"} and event.result_summary:
+    elif event.kind in {"turn_result", "deploy_result", "waiting_background"} and event.result_summary:
         body = _join_sentence(event.result_summary, event.build_label or event.session_title or event.project)
     elif event.kind == "mac_route_risk" and event.risk_summary:
         body = event.risk_summary
@@ -508,6 +512,8 @@ def _title_for_event(event: PushEvent, default: str) -> str:
         return f"{event.build_label} result"
     if event.kind == "turn_result" and event.project:
         return f"{event.project} turn complete"
+    if event.kind == "waiting_background" and event.project:
+        return f"{event.project} waiting on background task"
     return default
 
 
@@ -525,6 +531,7 @@ def _join_sentence(left: str | None, right: str | None) -> str:
 def _verb_for_phase(phase: str) -> str:
     return {
         "attention": "Review",
+        "waiting": "Waiting",
         "done": "Done",
         "failed": "Failed",
         "stale": "Stale",

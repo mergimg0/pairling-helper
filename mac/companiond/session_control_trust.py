@@ -312,27 +312,17 @@ class _SecurityBindings:
         self.security.SecKeyCreateRandomKey.restype = void
         self.security.SecKeyCopyPublicKey.argtypes = [void]
         self.security.SecKeyCopyPublicKey.restype = void
-        self.security.SecKeyCopyExternalRepresentation.argtypes = [
-            void,
-            ctypes.POINTER(void),
-        ]
+        self.security.SecKeyCopyExternalRepresentation.argtypes = [void, ctypes.POINTER(void)]
         self.security.SecKeyCopyExternalRepresentation.restype = void
-        self.security.SecKeyCreateSignature.argtypes = [
-            void,
-            void,
-            void,
-            ctypes.POINTER(void),
-        ]
+        self.security.SecKeyCreateSignature.argtypes = [void, void, void, ctypes.POINTER(void)]
         self.security.SecKeyCreateSignature.restype = void
         self.security.SecKeyCopyAttributes.argtypes = [void]
         self.security.SecKeyCopyAttributes.restype = void
-        self.security.SecAccessControlCreateWithFlags.argtypes = [
-            void,
-            void,
-            ctypes.c_ulong,
-            ctypes.POINTER(void),
-        ]
+        self.security.SecAccessControlCreateWithFlags.argtypes = [void, void, ctypes.c_ulong, ctypes.POINTER(void)]
         self.security.SecAccessControlCreateWithFlags.restype = void
+        self.security.SecKeychainSetUserInteractionAllowed.argtypes = [ctypes.c_ubyte]
+        self.security.SecKeychainSetUserInteractionAllowed.restype = ctypes.c_int32
+        self.security.SecKeychainSetUserInteractionAllowed(0)
         self.cf.CFErrorCopyDescription.argtypes = [void]
         self.cf.CFErrorCopyDescription.restype = void
 
@@ -441,44 +431,36 @@ class MacOSKeychainP256Backend:
             if key is None:
                 key = cls._create(bindings, tag, secure_enclave=False)
             if key is None:
-                raise SessionControlTrustError(
-                    "could not create a Keychain-backed P-256 authority key"
-                )
-            return cls(key, bindings=bindings)
+                raise SessionControlTrustError("could not create a Keychain-backed P-256 authority key")
+            backend = cls(key, bindings=bindings)
+            try:
+                backend.sign_der(b"pairling-session-control-authority-probe")
+            except SessionControlTrustError:
+                backend.close()
+                raise
+            return backend
         finally:
             bindings.release(tag)
 
     @staticmethod
     def _load(bindings: _SecurityBindings, tag: int) -> int | None:
         security = bindings.security
-        key_type = bindings.constant(security, "kSecAttrKeyType")
-        key_class = bindings.constant(security, "kSecAttrKeyClass")
         query = bindings.dictionary({
-            bindings.constant(security, "kSecClass"):
-                bindings.constant(security, "kSecClassKey"),
+            bindings.constant(security, "kSecClass"): bindings.constant(security, "kSecClassKey"),
             bindings.constant(security, "kSecAttrApplicationTag"): tag,
-            key_type: bindings.constant(
-                security,
-                "kSecAttrKeyTypeECSECPrimeRandom",
-            ),
-            key_class: bindings.constant(security, "kSecAttrKeyClassPrivate"),
-            bindings.constant(security, "kSecReturnRef"):
-                bindings.constant(bindings.cf, "kCFBooleanTrue"),
-            bindings.constant(security, "kSecMatchLimit"):
-                bindings.constant(security, "kSecMatchLimitOne"),
+            bindings.constant(security, "kSecAttrKeyType"): bindings.constant(security, "kSecAttrKeyTypeECSECPrimeRandom"),
+            bindings.constant(security, "kSecAttrKeyClass"): bindings.constant(security, "kSecAttrKeyClassPrivate"),
+            bindings.constant(security, "kSecReturnRef"): bindings.constant(bindings.cf, "kCFBooleanTrue"),
+            bindings.constant(security, "kSecMatchLimit"): bindings.constant(security, "kSecMatchLimitOne"),
+            bindings.constant(security, "kSecUseAuthenticationUI"): bindings.constant(security, "kSecUseAuthenticationUIFail"),
         })
         try:
             result = ctypes.c_void_p()
-            status = bindings.security.SecItemCopyMatching(
-                ctypes.c_void_p(query),
-                ctypes.byref(result),
-            )
+            status = bindings.security.SecItemCopyMatching(ctypes.c_void_p(query), ctypes.byref(result))
             if status == bindings._ITEM_NOT_FOUND:
                 return None
             if status != 0 or not result.value:
-                raise SessionControlTrustError(
-                    f"Keychain authority lookup failed with OSStatus {status}"
-                )
+                raise SessionControlTrustError(f"Keychain authority lookup failed with OSStatus {status}")
             return int(result.value)
         finally:
             bindings.release(query)

@@ -305,27 +305,69 @@ def _detect_workspace_root(explicit_project: str | None) -> Path:
     return cwd
 
 
+def _detect_agent_context(
+    explicit_provider: str | None = None,
+    explicit_session: str | None = None,
+    environ: dict[str, str] | None = None,
+) -> tuple[str | None, str | None]:
+    values = os.environ if environ is None else environ
+    provider = str(explicit_provider or values.get("PAIRLING_AGENT_PROVIDER") or "").strip().lower() or None
+    session_id = str(explicit_session or values.get("PAIRLING_AGENT_SESSION_ID") or "").strip() or None
+
+    if not provider or not session_id:
+        broker_id = str(values.get("PAIRLING_BROKER_SESSION_ID") or "").strip()
+        if ":" in broker_id:
+            broker_provider, broker_native = broker_id.split(":", 1)
+            broker_provider = broker_provider.strip().lower()
+            broker_native = broker_native.strip()
+            if not provider and broker_provider:
+                provider = broker_provider
+            if not session_id and broker_native and not broker_native.startswith(("launch-", "pending-")):
+                session_id = broker_native
+
+    if not session_id:
+        candidates = (
+            ("codex", values.get("CODEX_THREAD_ID")),
+            ("claude", values.get("CLAUDE_CODE_SESSION_ID") or values.get("CLAUDE_SESSION_ID")),
+            ("omp", values.get("OMP_SESSION_ID")),
+            ("gemini_cli", values.get("GEMINI_SESSION_ID")),
+            ("antigravity", values.get("ANTIGRAVITY_CONVERSATION_ID")),
+        )
+        for candidate_provider, raw_candidate in candidates:
+            cleaned = str(raw_candidate or "").strip()
+            if cleaned:
+                if not provider:
+                    provider = candidate_provider
+                session_id = cleaned
+                break
+
+    return provider, session_id
+
+
 def _publish(args: argparse.Namespace) -> int:
-    project_root = _detect_workspace_root(getattr(args, "project", None))
+    explicit_project = getattr(args, "project", None)
+    project_root = _detect_workspace_root(explicit_project)
     path = Path(args.path).expanduser()
+    publish_boundary = project_root
+    if not explicit_project:
+        candidate = path if path.is_absolute() else (project_root / path)
+        try:
+            resolved_candidate = candidate.resolve(strict=True)
+            if not resolved_candidate.is_relative_to(project_root):
+                publish_boundary = resolved_candidate.parent
+        except OSError:
+            pass
     tags_raw = str(getattr(args, "tags", "") or "").strip()
     tags = [t.strip() for t in tags_raw.split(",") if t.strip()] if tags_raw else None
-    provider = (
-        getattr(args, "provider", None)
-        or os.environ.get("PAIRLING_AGENT_PROVIDER")
-        or ("codex" if os.environ.get("CODEX_THREAD_ID") else ("claude" if os.environ.get("CLAUDE_CODE_SESSION_ID") else None))
-    )
-    session_id = (
-        getattr(args, "session", None)
-        or os.environ.get("PAIRLING_AGENT_SESSION_ID")
-        or os.environ.get("CODEX_THREAD_ID")
-        or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    provider, session_id = _detect_agent_context(
+        explicit_provider=getattr(args, "provider", None),
+        explicit_session=getattr(args, "session", None),
     )
     store = PairDropStore(_vault_root())
     try:
         published = store.publish_file(
             path,
-            project_root=project_root,
+            project_root=publish_boundary,
             display_name=getattr(args, "name", None),
             tags=tags,
             source_provider=provider,

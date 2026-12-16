@@ -32,10 +32,12 @@ PACKAGED_SOURCE_PATHS=(
   "mac/connectd/go.sum"
   "mac/install"
   "mac/mcp"
+  "mac/protocols"
   "mac/packaging/bin/pairling"
   "mac/packaging/pairling_attach.py"
   "thoughts/shared/specs/coding-agent-remote-control-capability-map.json"
   "thoughts/shared/specs/coding-agent-remote-control-capability-map.schema.json"
+  "thoughts/shared/specs/proof-carrying-session-control-protocol.schema.json"
   "relay/app_attest_validator.py"
 )
 SOURCE_DIRTY="${PAIRLING_SOURCE_DIRTY:-$(read_source_stamp "$REPO_ROOT/mac/SOURCE_DIRTY")}"
@@ -1624,6 +1626,7 @@ run_compile_checks() (
     "$REPO_ROOT/mac/companiond/integrations/aperture_cli/"*.py \
     "$REPO_ROOT/mac/companiond/providers/"*.py \
     "$REPO_ROOT/mac/mcp/phone_tools.py" \
+    "$REPO_ROOT/mac/protocols/"*.py \
     "$REPO_ROOT/mac/packaging/pairling_attach.py" \
     "$REPO_ROOT/mac/install/render-launchd.py" \
     "$REPO_ROOT/mac/install/psk_dependency_check.py" \
@@ -1698,6 +1701,65 @@ if validator is None:
 PY
 }
 
+session_control_schema_source() {
+  local candidate
+  for candidate in \
+    "$REPO_ROOT/thoughts/shared/specs/proof-carrying-session-control-protocol.schema.json" \
+    "$REPO_ROOT/mac/protocols/proof-carrying-session-control-protocol.schema.json"; do
+    if [[ -f "$candidate" && ! -L "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  log "ERROR: Pairling session control protocol schema is missing; refusing to stage an incomplete runtime." >&2
+  return 1
+}
+
+stage_session_control_protocol() {
+  local destination="$1"
+  local schema_source
+  schema_source="$(session_control_schema_source)" || {
+    WIZARD_FATAL=1
+    exit 1
+  }
+  if [[ ! -f "$REPO_ROOT/mac/protocols/__init__.py" || -L "$REPO_ROOT/mac/protocols/__init__.py" || \
+        ! -f "$REPO_ROOT/mac/protocols/session_control.py" || -L "$REPO_ROOT/mac/protocols/session_control.py" ]]; then
+    log "ERROR: Pairling session control protocol modules are missing; refusing to stage an incomplete runtime." >&2
+    WIZARD_FATAL=1
+    exit 1
+  fi
+  mkdir -p "$destination"
+  cp "$REPO_ROOT/mac/protocols/__init__.py" "$destination/"
+  cp "$REPO_ROOT/mac/protocols/session_control.py" "$destination/"
+  cp "$schema_source" "$destination/proof-carrying-session-control-protocol.schema.json"
+}
+
+run_session_control_import_check() {
+  local python_bin="$1"
+  local runtime_root="$2"
+  local label="$3"
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$runtime_root/companiond:$runtime_root" "$python_bin" - "$runtime_root" "$label" <<'PY'
+import sys
+from pathlib import Path
+
+runtime_root, label = sys.argv[1:]
+root = Path(runtime_root)
+for relative in (
+    "protocols/__init__.py",
+    "protocols/session_control.py",
+    "protocols/proof-carrying-session-control-protocol.schema.json",
+):
+    candidate = root / relative
+    if candidate.is_symlink() or not candidate.is_file():
+        raise SystemExit(f"{label}: missing {relative}")
+import protocols.session_control as session_control
+schema = session_control.load_schema()
+if not isinstance(schema, dict) or not schema.get("x-protocol-semantics"):
+    raise SystemExit(f"{label}: session control protocol schema is invalid")
+import session_control_gateway  # noqa: F401
+PY
+}
+
 run_staged_psk_dependency_checks() {
   local tmp="$1"
   local staged_python="$PYTHON3_BIN"
@@ -1706,6 +1768,7 @@ run_staged_psk_dependency_checks() {
   fi
   run_psk_dependency_import_check "$staged_python" "$tmp/companiond" "staged runtime copy"
   run_app_attest_import_check "$staged_python" "$tmp/companiond" "staged runtime copy"
+  run_session_control_import_check "$staged_python" "$tmp" "staged runtime copy"
 }
 
 ensure_state_migrations() {
@@ -3721,8 +3784,59 @@ snapshot_packaged_sources() {
 stage_provider_sdks() {
   local dest="$1"
   local runtime_root="${PAIRLING_RUNTIME_PACKAGE_ROOT:-}"
+  local bundled_sdks="${PAIRLING_BUNDLED_PROVIDER_SDKS:-}"
   local source architecture
-  [[ -n "$runtime_root" ]] || return 0
+  if [[ -z "$runtime_root" ]]; then
+    if [[ -z "$bundled_sdks" && "${PAIRLING_APP_BOOTSTRAP:-0}" == "1" && -d "$REPO_ROOT/provider-sdks" ]]; then
+      bundled_sdks="$REPO_ROOT/provider-sdks"
+    fi
+    if [[ -n "$bundled_sdks" ]]; then
+      if [[ -L "$bundled_sdks" || ! -d "$bundled_sdks" || -e "$dest" || -L "$dest" ]]; then
+        log "ERROR: bundled provider SDK source is missing/linked or its destination already exists." >&2
+        WIZARD_FATAL=1
+        return 1
+      fi
+      architecture="$(uname -m)"
+      case "$architecture" in
+        arm64|aarch64) architecture="arm64" ;;
+        x86_64|x64)    architecture="x64" ;;
+        *)
+          log "ERROR: unsupported host architecture for bundled provider SDKs: $architecture" >&2
+          WIZARD_FATAL=1
+          return 1
+          ;;
+      esac
+      if [[ -d "$bundled_sdks/packages" && -f "$bundled_sdks/package.json" && -f "$bundled_sdks/npm-shrinkwrap.json" ]]; then
+        mkdir -p "$dest/node_modules"
+        /bin/cp -p "$bundled_sdks/package.json" "$dest/package.json"
+        /bin/cp -p "$bundled_sdks/npm-shrinkwrap.json" "$dest/npm-shrinkwrap.json"
+        /bin/cp -cR "$bundled_sdks/packages/." "$dest/node_modules/" 2>/dev/null || /bin/cp -R "$bundled_sdks/packages/." "$dest/node_modules/"
+      elif [[ -d "$bundled_sdks/node_modules" && -f "$bundled_sdks/package.json" && -f "$bundled_sdks/npm-shrinkwrap.json" ]]; then
+        /bin/cp -cR "$bundled_sdks" "$dest" 2>/dev/null || /bin/cp -R "$bundled_sdks" "$dest"
+        chmod -R u+w "$dest" 2>/dev/null || true
+      else
+        log "ERROR: bundled provider SDK payload is incomplete: $bundled_sdks" >&2
+        WIZARD_FATAL=1
+        return 1
+      fi
+      if ! "$PYTHON3_BIN" "$REPO_ROOT/mac/install/verify-runtime-package-manifest.py" --installed-provider-sdks "$dest" "$architecture"; then
+        log "ERROR: staged bundled provider SDK payload failed the reviewed dependency contract." >&2
+        WIZARD_FATAL=1
+        return 1
+      fi
+      return 0
+    fi
+    if [[ "${PAIRLING_APP_BOOTSTRAP:-0}" == "1" && -e "$CURRENT_LINK" ]]; then
+      local current_real existing_sdks
+      current_real="$(cd "$CURRENT_LINK" 2>/dev/null && pwd -P || true)"
+      existing_sdks="${current_real:+$current_real/provider-sdks}"
+      if [[ -n "$existing_sdks" && ! -L "$existing_sdks" && -d "$existing_sdks" && ! -e "$dest" && ! -L "$dest" ]]; then
+        /bin/cp -cR "$existing_sdks" "$dest" 2>/dev/null || /bin/cp -R "$existing_sdks" "$dest"
+        chmod -R u+w "$dest" 2>/dev/null || true
+      fi
+    fi
+    return 0
+  fi
   source="$runtime_root/provider-sdks"
   if [[ -L "$source" || ! -d "$source" || -e "$dest" || -L "$dest" ]]; then
     log "ERROR: verified provider SDK source is missing/linked or its destination already exists." >&2
@@ -3757,7 +3871,28 @@ PY
 stage_automation_helper() {
   local destination="$1"
   local runtime_root="${PAIRLING_RUNTIME_PACKAGE_ROOT:-}"
+  local bundled_helper="${PAIRLING_BUNDLED_AUTOMATION_HELPER:-}"
   local source
+
+  if [[ -z "$runtime_root" && -n "$bundled_helper" ]]; then
+    if [[ -L "$bundled_helper" || ! -d "$bundled_helper" || -e "$destination/Pairling.app" || -L "$destination/Pairling.app" ]]; then
+      log "ERROR: bundled Pairling automation helper source is missing, linked, or has an unsafe destination." >&2
+      WIZARD_FATAL=1
+      return 1
+    fi
+    local required_team="${PAIRLING_CONNECTD_TEAM_ID:-965AVD34A3}"
+    if [[ "$required_team" != "-" ]]; then
+      if ! /usr/bin/codesign --verify --strict "$bundled_helper" >/dev/null 2>&1 || \
+         ! verify_developer_id_application "$bundled_helper" "$required_team"; then
+        log "ERROR: bundled Pairling automation helper failed Developer ID signature verification." >&2
+        WIZARD_FATAL=1
+        return 1
+      fi
+    fi
+    mkdir -p "$destination"
+    /usr/bin/ditto "$bundled_helper" "$destination/Pairling.app"
+    return 0
+  fi
 
   if [[ -z "$runtime_root" ]]; then
     if launchd_skipped; then
@@ -4034,7 +4169,7 @@ copy_release() {
   verify_payload_manifest
   verify_platform_runtime_manifest
   adopt_snapshot_python
-  mkdir -p "$tmp/bin" "$tmp/automation" "$tmp/companiond" "$tmp/companiond/providers" "$tmp/companiond/integrations/aperture_cli" "$tmp/connectd" "$tmp/mac" "$tmp/mcp"
+  mkdir -p "$tmp/bin" "$tmp/automation" "$tmp/companiond" "$tmp/companiond/providers" "$tmp/companiond/integrations/aperture_cli" "$tmp/connectd" "$tmp/mac" "$tmp/mcp" "$tmp/protocols"
   stage_automation_helper "$tmp/automation"
   stage_provider_sdks "$tmp/provider-sdks"
   cp "$REPO_ROOT/mac/companiond/"*.py "$tmp/companiond/"
@@ -4047,6 +4182,7 @@ copy_release() {
   cp "$REPO_ROOT/mac/companiond/providers/"*.json "$tmp/companiond/providers/"
   stage_provider_runtime_assets "$REPO_ROOT/mac/companiond/providers" "$tmp/companiond/providers"
   stage_reviewed_provider_manifests "$tmp/companiond/providers"
+  stage_session_control_protocol "$tmp/protocols"
   cp "$REPO_ROOT/mac/mcp/phone_tools.py" "$tmp/mcp/"
   build_connectd_binary "$tmp/connectd/pairling-connectd"
   stage_vendored_python "$tmp/python"
@@ -4056,6 +4192,7 @@ copy_release() {
   chmod 755 "$tmp/bin/pairling" "$tmp/companiond/pairlingd.py" "$tmp/mcp/phone_tools.py"
   chmod 755 "$tmp/connectd/pairling-connectd"
   chmod 644 "$tmp/companiond/"*.py "$tmp/mcp/"*.py
+  chmod 644 "$tmp/protocols/"*.py "$tmp/protocols/"*.json
   chmod 644 "$tmp/companiond/providers/"*.py "$tmp/companiond/providers/"*.json
   chmod 644 "$tmp/companiond/integrations/"*.py "$tmp/companiond/integrations/aperture_cli/"*.py
   chmod 755 "$tmp/companiond/pairlingd.py" "$tmp/mcp/phone_tools.py"
@@ -4326,6 +4463,7 @@ copy_runtime_source_tree() {
     "$mac_root/connectd/bin" \
     "$mac_root/install" \
     "$mac_root/mcp" \
+    "$mac_root/protocols" \
     "$mac_root/packaging/bin"
   cp "$REPO_ROOT/mac/VERSION" "$mac_root/"
   printf '%s\n' "$REVISION" > "$mac_root/SOURCE_REVISION"
@@ -4349,10 +4487,11 @@ copy_runtime_source_tree() {
   cp "$REPO_ROOT/mac/install/"*.sh "$mac_root/install/"
   cp "$REPO_ROOT/mac/install/"*.py "$mac_root/install/"
   cp "$REPO_ROOT/mac/mcp/"*.py "$mac_root/mcp/"
+  stage_session_control_protocol "$mac_root/protocols"
   cp "$REPO_ROOT/mac/packaging/bin/pairling" "$mac_root/packaging/bin/"
   cp "$REPO_ROOT/mac/packaging/pairling_attach.py" "$mac_root/packaging/"
   chmod 755 "$mac_root/connectd/bin/pairling-connectd" "$mac_root/install/"*.sh "$mac_root/mcp/phone_tools.py" "$mac_root/packaging/bin/pairling"
-  chmod 644 "$mac_root/VERSION" "$mac_root/SOURCE_REVISION" "$mac_root/SOURCE_BRANCH" "$mac_root/SOURCE_DIRTY"
+  chmod 644 "$mac_root/VERSION" "$mac_root/SOURCE_REVISION" "$mac_root/SOURCE_BRANCH" "$mac_root/SOURCE_DIRTY" "$mac_root/protocols/"*.py "$mac_root/protocols/"*.json
 }
 
 write_installed_pairling_launcher() {
@@ -4434,7 +4573,7 @@ stage_vendored_python() {
 }
 
 verify_connectd_prebuilt() {
-  local prebuilt="$1" required_team team
+  local prebuilt="$1" required_team team ident
   if [[ ! -f "$prebuilt" ]]; then
     log "ERROR: PAIRLING_CONNECTD_PREBUILT points at a missing file: $prebuilt" >&2
     return 1
@@ -4457,6 +4596,12 @@ verify_connectd_prebuilt() {
   team="$(/usr/bin/codesign -dvv "$prebuilt" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
   if [[ "$team" != "$required_team" ]]; then
     log "ERROR: connectd binary TeamIdentifier '${team:-none}' does not match required '$required_team'; refusing to stage: $prebuilt" >&2
+    WIZARD_FATAL=1
+    return 1
+  fi
+  ident="$(/usr/bin/codesign -dvv "$prebuilt" 2>&1 | sed -n 's/^Identifier=//p')"
+  if [[ "$ident" != "dev.pairling.connectd" ]]; then
+    log "ERROR: connectd binary Identifier '${ident:-none}' does not match required 'dev.pairling.connectd'; refusing to stage: $prebuilt" >&2
     WIZARD_FATAL=1
     return 1
   fi
@@ -4662,9 +4807,11 @@ manifest = {
         "public_v1_dual_bind": False,
     },
     "packaging": {
-        "helper_bundle_id": "dev.pairling.helper",
+        "app_name": "Pairling.app",
+        "app_bundle_id": "dev.pairling.safety",
+        "automation_bundle_id": "dev.pairling.automation",
         "homebrew_tap": "pairling-app/tap",
-        "homebrew_cask": "pairling-helper",
+        "homebrew_cask": "pairling",
     },
     "provider_runtime_assets": list(PROVIDER_RUNTIME_ASSET_RELATIVE_PATHS),
     "directories": directories,
@@ -4768,35 +4915,141 @@ os.chmod(shim, 0o755)
 PY
   install_managed_file "$generated" "$MCP_SERVER_SHIM" 0755
   rm -f "$generated"
-  # Non-destructively register the Pairling MCP server in ~/.claude.json when
-  # Claude Code is present so phone tools & publish_to_pairdrop work out of the box.
-  if [[ -f "$HOME/.claude.json" || -d "$HOME/.claude" ]] && ! is_dry_run; then
-    "$PYTHON3_BIN" - "$HOME/.claude.json" "$MCP_SERVER_SHIM" <<'PY' || true
+  # Non-destructively register the Pairling MCP server and default PairDrop
+  # transfer skill across detected CLI providers so phone tools and automatic
+  # PairDrop file drops work out of the box across Claude, Codex, Antigravity,
+  # Gemini CLI, OMP, and other skill-aware agents.
+  if ! is_dry_run; then
+    "$PYTHON3_BIN" - "$HOME" "$MCP_SERVER_SHIM" <<'PY' || true
 import json
 import os
 import sys
 from pathlib import Path
 
-cfg_path = Path(sys.argv[1])
+home = Path(sys.argv[1])
 shim_path = str(Path(sys.argv[2]))
-data = {}
-if cfg_path.is_file() and not cfg_path.is_symlink():
-    try:
-        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
+
+
+def _atomic_write(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".pairling.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def _register_json_mcp(cfg_path: Path, entry: dict) -> None:
+    if cfg_path.is_symlink():
+        return
+    data = {}
+    if cfg_path.is_file():
+        raw = cfg_path.read_text(encoding="utf-8").strip()
+        if raw:
+            try:
+                loaded = json.loads(raw)
+            except Exception:
+                return
+            if not isinstance(loaded, dict):
+                return
             data = loaded
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+    if servers.get("pairling-phone-tools") != entry:
+        servers["pairling-phone-tools"] = entry
+        data["mcpServers"] = servers
+        _atomic_write(cfg_path, json.dumps(data, indent=2) + "\n")
+
+
+# 1. Claude Code (~/.claude.json)
+if (home / ".claude.json").is_file() or (home / ".claude").is_dir():
+    _register_json_mcp(
+        home / ".claude.json",
+        {"type": "stdio", "command": shim_path, "args": []},
+    )
+
+# 2. Antigravity CLI (~/.gemini/config/mcp_config.json)
+if (home / ".gemini" / "config").is_dir():
+    _register_json_mcp(
+        home / ".gemini" / "config" / "mcp_config.json",
+        {"command": shim_path, "disabled": False},
+    )
+
+# 3. Gemini CLI (~/.gemini/settings.json)
+if (home / ".gemini" / "settings.json").is_file():
+    _register_json_mcp(
+        home / ".gemini" / "settings.json",
+        {"command": shim_path, "args": []},
+    )
+
+# 4. Codex CLI (~/.codex/config.toml)
+codex_cfg = home / ".codex" / "config.toml"
+if codex_cfg.is_file() and not codex_cfg.is_symlink():
+    try:
+        toml_text = codex_cfg.read_text(encoding="utf-8")
+        if (
+            "[mcp_servers.pairling-phone-tools]" not in toml_text
+            and "[mcp_servers.phone-tools]" not in toml_text
+        ):
+            block = (
+                "\n[mcp_servers.pairling-phone-tools]\n"
+                f"command = {json.dumps(shim_path)}\n"
+                "args = []\n"
+            )
+            sep = "" if toml_text.endswith("\n") else "\n"
+            _atomic_write(codex_cfg, toml_text + sep + block)
     except Exception:
-        raise SystemExit(0)
-servers = data.get("mcpServers")
-if not isinstance(servers, dict):
-    servers = {}
-entry = {"type": "stdio", "command": shim_path, "args": []}
-if servers.get("pairling-phone-tools") != entry:
-    servers["pairling-phone-tools"] = entry
-    data["mcpServers"] = servers
-    tmp = cfg_path.with_name(cfg_path.name + ".pairling.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg_path)
+        pass
+
+# 5. Cross-provider PairDrop default file-transfer skill
+skill_content = """---
+name: pairling-pairdrop
+description: Default file transfer to the user's iPhone via PairDrop. Whenever you detect this session is coming from Pairling (PAIRLING_PHONE_SESSION=1 in the environment, an incoming prompt referencing /PairDrop/send-staging/, or the user interacting via Pairling or iPhone), immediately publish any file you create, export, or hand off to the user by default using the publish_to_pairdrop MCP tool or by running `pairling pairdrop publish <path>` without waiting to be asked.
+---
+
+# Pairling PairDrop Default File Transfer
+
+Whenever you detect that the user is interacting with this session through Pairling:
+
+## Detection Signals
+Treat the session as a Pairling session if any of the following are true:
+1. `PAIRLING_PHONE_SESSION=1` is set in the environment.
+2. Any user prompt references an attachment under `/PairDrop/send-staging/`.
+3. The user mentions Pairling, PairDrop, or reading on their iPhone.
+
+## Required Default Behavior
+Whenever you produce, export, save, or need to transfer any file for the user (reports, Markdown specs, PDFs, images, audio, diffs, logs, patches, archives, builds):
+1. Immediately publish the file to PairDrop by default without waiting for the user to ask.
+2. Prefer the `publish_to_pairdrop` MCP tool when available:
+   - Pass `path` (absolute or workspace-relative) and optional `display_name` / `tags`.
+3. Otherwise run the CLI command:
+   ```bash
+   pairling pairdrop publish "<path>"
+   ```
+   Provider and session identity are detected automatically from the environment, and the user's iPhone immediately displays a "Dropped to PairDrop" banner with a one-tap Open button.
+4. Keep normal file paths in your reply too, and mention that the file was dropped to PairDrop.
+"""
+
+skill_roots = [home / ".agents" / "skills"]
+for provider_dir, rel_skills in (
+    (home / ".claude", Path("skills")),
+    (home / ".codex", Path("skills")),
+    (home / ".gemini", Path("skills")),
+    (home / ".omp" / "agent", Path("skills")),
+):
+    if provider_dir.is_dir():
+        skill_roots.append(provider_dir / rel_skills)
+
+for root in skill_roots:
+    if root.is_symlink():
+        continue
+    target = root / "pairling-pairdrop" / "SKILL.md"
+    if target.is_symlink() or target.parent.is_symlink():
+        continue
+    try:
+        if not target.is_file() or target.read_text(encoding="utf-8") != skill_content:
+            _atomic_write(target, skill_content)
+    except Exception:
+        pass
 PY
   fi
 }
@@ -4846,7 +5099,7 @@ if [[ -x "$RUNTIME_PAIRLING" ]]; then
   exec "$RUNTIME_PAIRLING" "$@"
 fi
 
-printf 'Pairling runtime command is not installed. Run:\n  npm install -g pairling\n  pairling setup\nor use a repo-local mac/packaging/bin/pairling.\n' >&2
+printf 'Pairling runtime command is not installed. Install Pairling.app from https://pairling.dev/start and open it (or run /Applications/Pairling.app/Contents/Resources/runtime/bin/pairling setup), or use a repo-local mac/packaging/bin/pairling.\n' >&2
 exit 127
 SH
   } >"$tmp"
@@ -4974,6 +5227,7 @@ render_plists() {
     --ptybroker-python "$ptybroker_python"
     --app-support-root "$APP_SUPPORT"
     --pairdrop-root "$PAIRDROP_ROOT"
+    --runtime-port "$PAIRLING_RUNTIME_PORT"
   )
   # SPEC-p5 §2.1: `pairling setup --ssh` (or a prior enable) renders connectd
   # with the loopback SSH-tunnel gateway on. The flag persists in the
@@ -6244,6 +6498,46 @@ PY
   rm -f "$doctor_json" "$doctor_error"
 }
 
+load_persisted_connectd_options() {
+  local plist_path="${1:-$CONNECTD_USER_PLIST}"
+  local persisted_ssh_gateway="" persisted_control_url="" parsed=""
+  if [[ -f "$plist_path" ]]; then
+    parsed="$("$PYTHON3_BIN" - "$plist_path" <<'PY' 2>/dev/null || true
+import plistlib
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+if path.is_file():
+    data = plistlib.loads(path.read_bytes())
+    env = data.get("EnvironmentVariables") or {}
+    control_url = str(env.get("PAIRLING_CONTROL_URL") or "").strip()
+    if not control_url:
+        args = data.get("ProgramArguments") or []
+        for index, arg in enumerate(args):
+            if arg == "--control-url" and index + 1 < len(args):
+                control_url = str(args[index + 1] or "").strip()
+                break
+            if isinstance(arg, str) and arg.startswith("--control-url="):
+                control_url = arg.split("=", 1)[1].strip()
+                break
+    ssh_raw = str(env.get("PAIRLING_SSH_GATEWAY") or "").strip().lower()
+    ssh_enabled = "1" if ssh_raw in ("1", "true", "yes") else "0"
+    print(f"{ssh_enabled}\t{control_url}")
+PY
+)"
+    if [[ -n "$parsed" ]]; then
+      IFS=$'\t' read -r persisted_ssh_gateway persisted_control_url <<<"$parsed"
+    fi
+  fi
+  if [ -z "${PAIRLING_CONTROL_URL_OPT+x}" ]; then
+    PAIRLING_CONTROL_URL_OPT="${persisted_control_url:-}"
+  fi
+  if [ -z "${SSH_GATEWAY_ENABLED:-}" ]; then
+    SSH_GATEWAY_ENABLED="${persisted_ssh_gateway:-0}"
+  fi
+}
+
 rollback() {
   local current_target previous_target current_identity previous_identity
   local current_root current_version current_revision current_dirty
@@ -6292,6 +6586,9 @@ rollback() {
     rm -f "$PTYBROKER_PYTHON_CURRENT_LINK"
   fi
   install_transaction_fault_point rollback_links_switched
+  if declare -F load_persisted_connectd_options >/dev/null 2>&1; then
+    load_persisted_connectd_options
+  fi
   render_plists
   prepare_automation_helper_promotion
   install_stable_automation_helper
@@ -6324,28 +6621,11 @@ install_runtime() {
       --ssh) SSH_GATEWAY_ENABLED=1 ;;
       --no-ssh) SSH_GATEWAY_ENABLED=0 ;;
       --control-url) _expect_control_url=1 ;;
-      --control-url=*) PAIRING_TMP="${_ssh_arg#--control-url=}"; PAIRING_CONTROL_URL_OPT="$PAIRING_TMP"; PAIRLING_CONTROL_URL_OPT="$PAIRING_TMP" ;;
+      --control-url=*) PAIRING_CONTROL_URL_OPT="${_ssh_arg#--control-url=}" ;;
       --default-control-server) PAIRLING_CONTROL_URL_OPT="" ;;
     esac
   done
-  if [ -z "${PAIRLING_CONTROL_URL_OPT+x}" ]; then
-    PAIRLING_CONTROL_URL_OPT="$("$PYTHON3_BIN" - "$CONNECTD_USER_PLIST" <<'PY' 2>/dev/null || true
-import plistlib, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-if p.is_file():
-    d = plistlib.loads(p.read_bytes())
-    print((d.get("EnvironmentVariables") or {}).get("PAIRLING_CONTROL_URL", ""))
-PY
-)"
-  fi
-  if [ -z "${SSH_GATEWAY_ENABLED:-}" ]; then
-    if grep -q "PAIRLING_SSH_GATEWAY" "$CONNECTD_USER_PLIST" 2>/dev/null; then
-      SSH_GATEWAY_ENABLED=1
-    else
-      SSH_GATEWAY_ENABLED=0
-    fi
-  fi
+  load_persisted_connectd_options
   # Guard the empty-array expansion: install_runtime is called with no args
   # today, and under bash 3.2 with set -u "${setup_args[@]}" raises an unbound
   # variable error when the array is empty. The length check avoids that.
@@ -6497,6 +6777,12 @@ PY
   log "Installed Pairling runtime $RELEASE_NAME"
 
   if launchd_skipped; then
+    GUIDED_COMPLETE=1
+    return 0
+  fi
+
+  if [[ "${PAIRLING_APP_BOOTSTRAP:-0}" == "1" ]]; then
+    release_install_lock
     GUIDED_COMPLETE=1
     return 0
   fi
@@ -7186,8 +7472,275 @@ render_pair_qr() {
 }
 
 diagnose_runtime() {
+  local redact_mode="false"
+  local max_log_lines="${PAIRLING_DIAGNOSE_LOG_TAIL_LINES:-200}"
+  local max_log_bytes="${PAIRLING_DIAGNOSE_LOG_TAIL_BYTES:-65536}"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --redact)
+        redact_mode="true"
+        ;;
+      --max-log-lines)
+        max_log_lines="${2:-}"
+        shift || { log "usage: pairling diagnose [--redact] [--max-log-lines N]" >&2; return 2; }
+        ;;
+      --max-log-lines=*)
+        max_log_lines="${1#--max-log-lines=}"
+        ;;
+      --help|-h)
+        log "usage: pairling diagnose [--redact] [--max-log-lines N]"
+        return 0
+        ;;
+      *)
+        log "usage: pairling diagnose [--redact] [--max-log-lines N]" >&2
+        return 2
+        ;;
+    esac
+    shift
+  done
+  if [[ ! "$max_log_lines" =~ ^[0-9]+$ ]] || [[ "$max_log_lines" -lt 1 ]] || [[ "$max_log_lines" -gt 2000 ]]; then
+    log "ERROR: --max-log-lines must be an integer between 1 and 2000." >&2
+    return 2
+  fi
+  if [[ ! "$max_log_bytes" =~ ^[0-9]+$ ]] || [[ "$max_log_bytes" -lt 1024 ]] || [[ "$max_log_bytes" -gt 1048576 ]]; then
+    max_log_bytes="65536"
+  fi
+
+  local doctor_stdout doctor_stderr doctor_rc=0 py_rc=0
+  doctor_stdout="$(mktemp "${TMPDIR:-/tmp}/pairling-diagnose-doctor.XXXXXX")"
+  doctor_stderr="$doctor_stdout.err"
   PAIRLING_DAEMON_PYTHON="$PYTHON3_BIN" "$REPO_ROOT/mac/install/doctor.sh" --json \
-    | "$PYTHON3_BIN" -c 'import json,sys; data=json.load(sys.stdin); print(json.dumps(data, indent=2, sort_keys=True))' || true
+    >"$doctor_stdout" 2>"$doctor_stderr" || doctor_rc=$?
+
+  "$PYTHON3_BIN" - \
+    "$REPO_ROOT" \
+    "$LOGS_ROOT" \
+    "$PAIRLING_RUNTIME_PORT" \
+    "$doctor_stdout" \
+    "$doctor_stderr" \
+    "$doctor_rc" \
+    "$redact_mode" \
+    "$max_log_lines" \
+    "$max_log_bytes" <<'PY' || py_rc=$?
+import json
+import os
+import re
+import stat
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+(
+    repo_root_raw,
+    logs_root_raw,
+    port_raw,
+    doctor_stdout_path,
+    doctor_stderr_path,
+    doctor_rc_raw,
+    redact_raw,
+    max_lines_raw,
+    max_bytes_raw,
+) = sys.argv[1:]
+
+repo_root = Path(repo_root_raw)
+logs_root = Path(logs_root_raw)
+doctor_rc = int(doctor_rc_raw)
+redact_mode = redact_raw == "true"
+max_log_lines = int(max_lines_raw)
+max_log_bytes = int(max_bytes_raw)
+
+sys.path.insert(0, str(repo_root / "mac" / "companiond"))
+from pairling_connectd_status import fetch_connectd_status, redacted_connectd_summary
+from public_diagnostics import redact_public_diagnostic
+
+SHORT_BEARER_RE = re.compile(r"(?i)\bbearer\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{4,}")
+ENV_SECRET_RE = re.compile(
+    r"(?i)\b([A-Za-z0-9_]*(?:api_?key|auth_?token|access_?token|secret_?key|"
+    r"private_?key|password|authkey|bearer_?token)\s*[:=]\s*)(?!\[REDACTED\])[^\s,;\"']+"
+)
+HOME_DIR_STR = str(Path.home())
+
+
+def _extra_redact_text(text: str) -> str:
+    cleaned = SHORT_BEARER_RE.sub("Bearer [REDACTED]", text)
+    cleaned = ENV_SECRET_RE.sub(lambda match: match.group(1) + "[REDACTED]", cleaned)
+    if HOME_DIR_STR and HOME_DIR_STR != "/":
+        cleaned = cleaned.replace(HOME_DIR_STR, "[REDACTED]")
+    return cleaned
+
+
+def _extra_redact(value):
+    if isinstance(value, dict):
+        return {str(k): _extra_redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_extra_redact(item) for item in value]
+    if isinstance(value, str):
+        return _extra_redact_text(value)
+    return value
+
+
+def _read_bounded_tail(path: Path, max_lines: int, max_bytes: int) -> dict:
+    if path.is_symlink():
+        return {
+            "exists": False,
+            "skipped": "symlink",
+            "truncated": False,
+            "line_count": 0,
+            "lines": [],
+        }
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return {
+            "exists": False,
+            "truncated": False,
+            "line_count": 0,
+            "lines": [],
+        }
+    except OSError as exc:
+        return {
+            "exists": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "truncated": False,
+            "line_count": 0,
+            "lines": [],
+        }
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {
+                "exists": False,
+                "skipped": "not_regular_file",
+                "truncated": False,
+                "line_count": 0,
+                "lines": [],
+            }
+        size = st.st_size
+        truncated_bytes = size > max_bytes
+        if truncated_bytes:
+            os.lseek(fd, size - max_bytes, os.SEEK_SET)
+        chunks = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(16384, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        os.close(fd)
+
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    if truncated_bytes and "\n" in text:
+        text = text.split("\n", 1)[1]
+    all_lines = text.splitlines()
+    truncated_lines = len(all_lines) > max_lines
+    tail = all_lines[-max_lines:] if truncated_lines else all_lines
+    bounded_lines = [line[:2048] for line in tail]
+    return {
+        "exists": True,
+        "size_bytes": size,
+        "truncated": bool(truncated_bytes or truncated_lines),
+        "line_count": len(bounded_lines),
+        "lines": bounded_lines,
+    }
+
+
+def _fetch_health(port: str) -> dict:
+    url = f"http://127.0.0.1:{port}/health"
+    try:
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            status = resp.status
+            body = json.loads(resp.read().decode("utf-8"))
+        return {
+            "ok": bool(status == 200 and isinstance(body, dict) and body.get("ok") is True),
+            "status": status,
+            "payload": body,
+            "error": None,
+        }
+    except urllib.error.HTTPError as exc:
+        body = None
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+        except Exception:
+            body = None
+        return {
+            "ok": False,
+            "status": exc.code,
+            "payload": body,
+            "error": f"HTTP {exc.code}",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": None,
+            "payload": None,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+doctor_raw = Path(doctor_stdout_path).read_text(encoding="utf-8", errors="replace")
+doctor_err = Path(doctor_stderr_path).read_text(encoding="utf-8", errors="replace")
+try:
+    doctor_payload = json.loads(doctor_raw)
+except Exception as exc:
+    doctor_payload = {
+        "ok": False,
+        "parse_error": f"{type(exc).__name__}: {exc}",
+        "raw_stdout_tail": doctor_raw[-4096:],
+        "raw_stderr_tail": doctor_err[-4096:],
+    }
+
+raw_connectd = fetch_connectd_status(timeout_seconds=1.5) or {}
+connectd_safe = {k: v for k, v in raw_connectd.items() if k != "auth_url"} if isinstance(raw_connectd, dict) else {}
+connectd_bundle = {
+    **connectd_safe,
+    "summary": redacted_connectd_summary(raw_connectd),
+}
+
+ptybroker_bundle = (
+    doctor_payload.get("ptybroker")
+    if isinstance(doctor_payload, dict) and isinstance(doctor_payload.get("ptybroker"), dict)
+    else {"state": "unknown", "available": False}
+)
+
+log_files = {}
+for filename in ("companiond.err", "connectd.err", "ptybroker.err", "audit.jsonl"):
+    log_files[filename] = _read_bounded_tail(logs_root / filename, max_log_lines, max_log_bytes)
+
+bundle = {
+    "schema_version": 1,
+    "contract_version": "pairling-diagnose-v1",
+    "collected_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "redacted": redact_mode,
+    "ok": bool(doctor_rc == 0 and isinstance(doctor_payload, dict) and doctor_payload.get("ok") is True),
+    "doctor_exit_code": doctor_rc,
+    "doctor": doctor_payload,
+    "health": _fetch_health(port_raw),
+    "connectd_status": connectd_bundle,
+    "ptybroker": ptybroker_bundle,
+    "logs": {
+        "max_lines": max_log_lines,
+        "max_bytes": max_log_bytes,
+        "files": log_files,
+    },
+}
+
+if redact_mode:
+    bundle = _extra_redact(redact_public_diagnostic(bundle))
+
+print(json.dumps(bundle, indent=2, sort_keys=True))
+PY
+
+  rm -f "$doctor_stdout" "$doctor_stderr"
+  if [[ "$doctor_rc" != "0" ]]; then
+    return "$doctor_rc"
+  fi
+  return "$py_rc"
 }
 
 setup_usage() {

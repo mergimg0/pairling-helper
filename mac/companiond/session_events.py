@@ -11,6 +11,7 @@ dropped. Nothing in this module polls.
 """
 from __future__ import annotations
 
+import errno
 import os
 import select
 import threading
@@ -49,19 +50,12 @@ class Subscription:
         subscription closes. A pending drop count is delivered first as
         {"type": "queue_gap", "dropped": n}."""
         with self._ready:
-            if self._dropped:
-                notice = {"type": "queue_gap", "dropped": self._dropped}
-                self._dropped = 0
-                return notice
-            if not self._events:
+            if not self._dropped and not self._events:
                 self._ready.wait(timeout=timeout)
             if self._dropped:
-                notice = {"type": "queue_gap", "dropped": self._dropped}
-                self._dropped = 0
-                return notice
-            if self._events:
-                return self._events.popleft()
-            return None
+                dropped, self._dropped = self._dropped, 0
+                return {"type": "queue_gap", "dropped": dropped}
+            return self._events.popleft() if self._events else None
 
     def wake(self) -> None:
         """Unblock a waiting get() without enqueueing an event."""
@@ -88,6 +82,22 @@ class EventHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._topics: dict[str, list[Subscription]] = {}
+        self._external_demand: dict[str, int] = {}
+        self._publish_hooks: list = []
+
+    def set_external_demand(self, topic: str, count: int) -> None:
+        key = str(topic)
+        n = max(0, int(count))
+        with self._lock:
+            if n > 0:
+                self._external_demand[key] = n
+            else:
+                self._external_demand.pop(key, None)
+
+    def add_publish_hook(self, hook) -> None:
+        with self._lock:
+            if hook not in self._publish_hooks:
+                self._publish_hooks.append(hook)
 
     def subscribe(self, topic: str, *, max_queue: int = 256) -> Subscription:
         subscription = Subscription(self, str(topic), max_queue)
@@ -108,10 +118,15 @@ class EventHub:
         return subscription
 
     def publish(self, topic: str, event: dict) -> int:
+        topic_str = str(topic)
         with self._lock:
-            subscribers = list(self._topics.get(str(topic), ()))
+            subscribers = list(self._topics.get(topic_str, ()))
+            hooks = list(self._publish_hooks)
         for subscription in subscribers:
             subscription._offer(event)
+        for hook in hooks:
+            try: hook(topic_str, event)
+            except Exception: pass  # allow-swallow: publish hook failure must not break EventHub
         return len(subscribers)
 
     def wake_all(self) -> int:
@@ -126,9 +141,19 @@ class EventHub:
             subscription.wake()
         return len(subscribers)
 
-    def subscriber_count(self, topic: str) -> int:
+    def external_demand(self, topic: str) -> int:
+        key = str(topic)
         with self._lock:
-            return len(self._topics.get(str(topic), ()))
+            return int(self._external_demand.get(key, 0))
+
+    def subscriber_count(self, topic: str) -> int:
+        key = str(topic)
+        with self._lock:
+            local = len(self._topics.get(key, ()))
+            ext = self._external_demand.get(key, 0)
+            if not ext and key.startswith("log:"):
+                ext = self._external_demand.get(f"{key}:slim", 0) + self._external_demand.get(f"{key}:raw", 0)
+            return local + ext
 
     def _remove(self, subscription: Subscription) -> None:
         with self._lock:
@@ -163,10 +188,8 @@ class WatchHandle:
         self._closed = False
 
     def wake(self) -> None:
-        """Unblock a waiting get() without enqueueing an event."""
-        with self._ready:
-            self._ready.notify_all()
-
+        if not self._closed:
+            self._watcher._hub.publish(self._topic, {"type": "wake", "path": self._path})
     def close(self) -> None:
         if self._closed:
             return
@@ -213,11 +236,26 @@ class FileWatcher:
         if self._kq is not None:
             self._wake_r, self._wake_w = os.pipe()
             os.set_blocking(self._wake_r, False)
-            self._kq.control([select.kevent(
-                self._wake_r,
-                filter=select.KQ_FILTER_READ,
-                flags=select.KQ_EV_ADD,
-            )], 0, 0)
+            os.set_blocking(self._wake_w, False)
+            try:
+                self._kq.control([select.kevent(
+                    self._wake_r,
+                    filter=select.KQ_FILTER_READ,
+                    flags=select.KQ_EV_ADD,
+                )], 0, 0)
+            except OSError:
+                for fd in (self._wake_r, self._wake_w):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                self._wake_r = self._wake_w = -1
+                try:
+                    self._kq.close()
+                except OSError:
+                    pass
+                self._kq = None
+                self._degraded_reason = "kqueue_unavailable"
         self._thread = threading.Thread(target=self._run, name="session-file-watcher", daemon=True)
         self._thread.start()
 
@@ -267,11 +305,6 @@ class FileWatcher:
         with self._lock:
             return len(self._watches)
 
-    def wake(self) -> None:
-        """Unblock a waiting get() without enqueueing an event."""
-        with self._ready:
-            self._ready.notify_all()
-
     def close(self) -> None:
         with self._lock:
             if self._closed:
@@ -283,19 +316,34 @@ class FileWatcher:
             for watch in self._watches.values():
                 self._close_fd(watch)
             self._watches.clear()
-            if self._wake_r >= 0:
-                os.close(self._wake_r)
-                os.close(self._wake_w)
-            if self._kq is not None:
-                self._kq.close()
+            wake_r, wake_w = self._wake_r, self._wake_w
+            self._wake_r = self._wake_w = -1
+            kq = self._kq
+            self._kq = None
+            if wake_r >= 0:
+                try:
+                    os.close(wake_r)
+                except OSError:
+                    pass
+            if wake_w >= 0:
+                try:
+                    os.close(wake_w)
+                except OSError:
+                    pass
+            if kq is not None:
+                try:
+                    kq.close()
+                except OSError:
+                    pass
 
     # -- internals ---------------------------------------------------------
 
     def _wake(self) -> None:
-        if self._wake_w >= 0:
+        wake_w = self._wake_w
+        if wake_w >= 0:
             try:
-                os.write(self._wake_w, b"x")
-            except OSError:
+                os.write(wake_w, b"x")
+            except (BlockingIOError, OSError):
                 pass
 
     def _unwatch(self, path: str, topic: str) -> None:
@@ -365,20 +413,52 @@ class FileWatcher:
         with self._lock:
             return any(w.awaiting_recreate or w.degraded for w in self._watches.values())
 
+    def _degrade_kqueue(self, reason: str = "kqueue_failed") -> None:
+        with self._lock:
+            kq = self._kq
+            self._kq = None
+            self._degraded_reason = reason
+            wake_r, wake_w = self._wake_r, self._wake_w
+            self._wake_r = self._wake_w = -1
+            for watch in self._watches.values():
+                self._close_fd(watch)
+                watch.awaiting_recreate = False
+                watch.degraded = True
+                watch.last_size = self._safe_size(watch.path)
+            self._pid_topics.clear()
+        for fd in (wake_r, wake_w):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if kq is not None:
+            try:
+                kq.close()
+            except OSError:
+                pass
+
     def _run(self) -> None:
         while True:
             with self._lock:
                 if self._closed:
                     return
-            if self._kq is None:
+                kq = self._kq
+            if kq is None:
                 time.sleep(self._fallback)
                 self._service_degraded()
                 continue
             timeout = self._fallback if self._needs_tick() else 30.0
             try:
-                events = self._kq.control(None, 64, timeout)
-            except OSError:
-                return
+                events = kq.control(None, 64, timeout)
+            except OSError as exc:
+                if exc.errno in (errno.EINTR, errno.EAGAIN):
+                    continue
+                with self._lock:
+                    if self._closed:
+                        return
+                self._degrade_kqueue("kqueue_failed")
+                continue
             for ev in events:
                 if ev.filter == select.KQ_FILTER_PROC:
                     with self._lock:
@@ -387,10 +467,13 @@ class FileWatcher:
                         self._hub.publish(topic, {"type": "process_exited", "pid": ev.ident})
                     continue
                 if ev.ident == self._wake_r:
-                    try:
-                        os.read(self._wake_r, 4096)
-                    except OSError:
-                        pass
+                    while True:
+                        try:
+                            chunk = os.read(self._wake_r, 4096)
+                            if not chunk:
+                                break
+                        except (BlockingIOError, OSError):
+                            break
                     continue
                 with self._lock:
                     watch = self._fd_map.get(ev.ident)
@@ -408,9 +491,19 @@ class FileWatcher:
 
     def _service_retries(self) -> None:
         with self._lock:
+            if self._kq is None:
+                return
             pending = [w for w in self._watches.values() if w.awaiting_recreate]
         for watch in pending:
             with self._lock:
+                if (
+                    self._closed
+                    or self._kq is None
+                    or self._watches.get(watch.path) is not watch
+                    or not watch.topic_counts
+                    or not watch.awaiting_recreate
+                ):
+                    continue
                 registered = self._try_register(watch)
             if registered:
                 # The recreated file's existing content counts as a change.

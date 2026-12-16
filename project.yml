@@ -2,15 +2,15 @@ name: Pairling
 options:
   bundleIdPrefix: dev.pairling
   deploymentTarget:
-    iOS: "26.0"
+    iOS: "27.0"
     watchOS: "26.0"
-    macOS: "26.0"
+    macOS: "15.0"
   developmentLanguage: en
 
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "27.0"
     TARGETED_DEVICE_FAMILY: "1,2"
   configs:
     Release:
@@ -37,6 +37,9 @@ packages:
   TalsecRuntime:
     url: https://github.com/talsec/Free-RASP-iOS
     exactVersion: 6.14.5
+  SwiftMath:
+    url: https://github.com/mgriebling/SwiftMath.git
+    exactVersion: 1.8.0
 
 targets:
   Pairling:
@@ -50,9 +53,12 @@ targets:
           - "AppIcon.icon"
           - "AppIcon.icon/**"
           - "Frameworks/**"
+          - "PrivacyInfo.xcprivacy"
           - "Resources/Fonts/*notch*"
       - path: PairlingShared
       - path: Pairling/AppIcon.icon
+      - path: Pairling/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: MarkdownUI
       - package: Splash
@@ -64,7 +70,10 @@ targets:
         product: NIOHTTP1
       - package: SwiftNIO
         product: NIOPosix
+      - package: SwiftNIO
+        product: NIOFoundationCompat
       - package: TalsecRuntime
+      - package: SwiftMath
       - framework: Pairling/Frameworks/PairlingTailnet.xcframework
         embed: false
       - target: PairlingWidgets
@@ -91,7 +100,7 @@ targets:
         CFBundleDisplayName: Pairling
         CFBundleIconName: AppIcon
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
         UIAppFonts:
           - stack-sans-headline-variable.ttf
         ITSAppUsesNonExemptEncryption: false
@@ -121,8 +130,10 @@ targets:
           - audio
           - remote-notification
           - push-to-talk
+          - voip
         NSUserActivityTypes:
           - INSendMessageIntent
+          - dev.pairling.lockedcapture.openOutbox
         NSBonjourServices:
           - _pairling-pair._tcp
         BGTaskSchedulerPermittedIdentifiers:
@@ -132,7 +143,6 @@ targets:
         PairlingTeamIdentifier: "$(DEVELOPMENT_TEAM)"
         PairlingAppAttestEnvironment: "$(PAIRLING_APP_ATTEST_ENVIRONMENT)"
         PairlingAPNSEnvironment: "$(PAIRLING_APNS_ENVIRONMENT)"
-        PairlingPhysicalRelayBaseURL: "$(PAIRLING_PHYSICAL_RELAY_BASE_URL)"
         PairlingSourceRevision: "$(PAIRLING_SOURCE_REVISION)"
         # No NSExceptionDomains: routes are dialed as IP literals (outside
         # ATS scope) or through the embedded Go bridge (outside ATS entirely).
@@ -143,8 +153,11 @@ targets:
         NSLocalNetworkUsageDescription: >-
           Pairling connects to your paired Mac on the local network to discover,
           pair with, and control your agent sessions.
+        NSLocationWhenInUseUsageDescription: >-
+          Pairling uses your current Wi-Fi network name when enabled to prefer direct
+          local-network connections to your paired Mac before waking remote transports.
         NSCameraUsageDescription: >-
-          Pairling uses the camera only to scan a Mac pairing QR code.
+          Pairling uses the camera to scan Mac pairing QR codes and capture text, tables, code, and diagrams from screens into Markdown.
         NSFaceIDUsageDescription: >-
           Pairling uses Face ID to verify you before restoring trust or performing remote actions on a Mac you paired.
         NSMicrophoneUsageDescription: >-
@@ -193,6 +206,8 @@ targets:
         # here and the app drains them into a session on next foreground.
         com.apple.security.application-groups:
           - group.dev.pairling.ios
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)dev.pairling.ios.shared"
         # Wave 0 runtime entitlements (already approved on dev.pairling.ios):
         # higher jetsam headroom for embedded tailnet + Metal streaming, steadier
         # thermal execution, and priority wireless scheduling for live screen.
@@ -255,6 +270,9 @@ targets:
         excludes:
           - "**/*.bak"
           - "**/.DS_Store"
+          - "PrivacyInfo.xcprivacy"
+      - path: PairlingWidgets/PrivacyInfo.xcprivacy
+        buildPhase: resources
       # The Lock Screen card is shared with the main app so "preview == ships".
       # Per-file dual membership (NOT via PairlingShared/, which also compiles
       # into the watchOS target — that target lacks the ActivityKit ContentState
@@ -271,10 +289,12 @@ targets:
       # needs the exact type the app pushes through activity.update(...).
       - path: Pairling/Foundation/PairlingFleetActivityAttributes.swift
       - path: Pairling/Foundation/PairlingComposeActivityAttributes.swift
+      - path: Pairling/Foundation/PairlingRunAlarmShared.swift
       # Interactive Live Activity intents (Stop, Pause/Continue, Allow/Deny).
       - path: Pairling/Foundation/PairlingLiveActivityIntents.swift
       # Control Center, Lock Screen corner, Action Button, and widget refresh intents.
       - path: Pairling/Foundation/PairlingControlIntents.swift
+      - path: Pairling/Foundation/PairlingQuickCaptureCameraIntent.swift
       # Shared Home Screen & Lock Screen widget snapshot store.
       - path: PairlingShared/HomeWidgetSnapshotStore.swift
       # Wave 2 RelevanceKit context policy shared between widgets and tests.
@@ -288,7 +308,7 @@ targets:
       properties:
         CFBundleDisplayName: Pairling Widgets
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
         UIAppFonts:
           - stack-sans-headline-variable.ttf
         NSExtension:
@@ -319,16 +339,24 @@ targets:
         excludes:
           - "**/*.bak"
           - "**/.DS_Store"
+          - "PrivacyInfo.xcprivacy"
+      - path: PairlingNotificationService/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: Pairling/ProviderBrandAssets.xcassets
       - path: PairlingShared/HomeWidgetSnapshotStore.swift
       - path: Pairling/Foundation/NotificationRichPayloadStore.swift
       - path: Pairling/Foundation/PairlingCommunicationNotificationBuilder.swift
       - path: Pairling/Foundation/PairlingE2EERelayClient.swift
+      - path: Pairling/Foundation/PairlingRunAlarmShared.swift
     info:
       path: PairlingNotificationService/Info.plist
       properties:
         CFBundleDisplayName: Pairling Notification Service
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
+        NSAlarmKitUsageDescription: >-
+          Pairling uses alarms to alert you through silent mode and Focus when
+          a long Mac session finishes, stops on an error, or needs your input.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationService"
@@ -358,6 +386,9 @@ targets:
         excludes:
           - "**/*.bak"
           - "**/.DS_Store"
+          - "PrivacyInfo.xcprivacy"
+      - path: PairlingNotificationContent/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Pairling/Foundation/NotificationRichPayloadStore.swift
       - path: Pairling/Foundation/PairlingE2EERelayClient.swift
     info:
@@ -365,7 +396,7 @@ targets:
       properties:
         CFBundleDisplayName: Pairling Notification Content
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationViewController"
@@ -403,13 +434,17 @@ targets:
         excludes:
           - "**/*.bak"
           - "**/.DS_Store"
+          - "PrivacyInfo.xcprivacy"
+      - path: PairlingLockedCapture/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Pairling/Foundation/ShareInbox.swift
+      - path: Pairling/Foundation/PairlingQuickCaptureCameraIntent.swift
     info:
       path: PairlingLockedCapture/Info.plist
       properties:
         CFBundleDisplayName: Pairling Quick Capture
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
         NSCameraUsageDescription: >-
           Pairling uses the camera from the Lock Screen to capture whiteboards, error screens, and printed specs into Outbox.
         EXAppExtensionAttributes:
@@ -440,13 +475,16 @@ targets:
         excludes:
           - "**/*.bak"
           - "**/.DS_Store"
+          - "PrivacyInfo.xcprivacy"
+      - path: PairlingFileProvider/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Pairling/Foundation/PairlingFileProviderModels.swift
     info:
       path: PairlingFileProvider/Info.plist
       properties:
         CFBundleDisplayName: Pairling Files
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.fileprovider-nonui
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).FileProviderExtension"
@@ -457,6 +495,8 @@ targets:
       properties:
         com.apple.security.application-groups:
           - group.dev.pairling.ios
+        keychain-access-groups:
+          - "$(AppIdentifierPrefix)dev.pairling.ios.shared"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.fileprovider
@@ -478,6 +518,9 @@ targets:
         excludes:
           - "**/*.bak"
           - "**/.DS_Store"
+          - "PrivacyInfo.xcprivacy"
+      - path: PairlingTunnel/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Pairling/Foundation/PairlingSplitTunnelConfig.swift
     dependencies:
       - framework: Pairling/Frameworks/PairlingTailnet.xcframework
@@ -487,7 +530,7 @@ targets:
       properties:
         CFBundleDisplayName: Pairling Split Tunnel
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"
@@ -518,6 +561,9 @@ targets:
         excludes:
           - "**/*.bak"
           - "**/.DS_Store"
+          - "PrivacyInfo.xcprivacy"
+      - path: PairlingClip/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Pairling/AppIcon.icon
     info:
       path: PairlingClip/Info.plist
@@ -526,9 +572,10 @@ targets:
         CFBundleIconName: AppIcon
         CFBundlePackageType: APPL
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
         ITSAppUsesNonExemptEncryption: false
         LSRequiresIPhoneOS: true
+        NSCameraUsageDescription: "Pairling uses the camera to scan your Mac's pairing QR code."
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         NSAppClip:
@@ -576,6 +623,9 @@ targets:
         excludes:
           - "**/*.bak"
           - "**/.DS_Store"
+          - "PrivacyInfo.xcprivacy"
+      - path: PairlingShare/PrivacyInfo.xcprivacy
+        buildPhase: resources
       # The inbox format is one source of truth, shared with the app so the
       # writer and the drainer can never drift.
       - path: Pairling/Foundation/ShareInbox.swift
@@ -585,7 +635,7 @@ targets:
       properties:
         CFBundleDisplayName: Send to Pairling
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
         BGTaskSchedulerPermittedIdentifiers:
           - dev.pairling.ios.pairdrop-transfer.*
         NSExtension:
@@ -621,6 +671,9 @@ targets:
         excludes:
           - "**/*.bak"
           - "**/.DS_Store"
+          - "PrivacyInfo.xcprivacy"
+      - path: PairlingWatch/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Pairling/AppIcon.icon
       - path: PairlingShared
     dependencies:
@@ -632,9 +685,13 @@ targets:
         CFBundleDisplayName: Pairling
         CFBundleIconName: AppIcon
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
         WKApplication: true
         WKCompanionAppBundleIdentifier: dev.pairling.ios
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.pairling.watch.url
+            CFBundleURLSchemes:
+              - pairling-watch
     entitlements:
       path: PairlingWatch/PairlingWatch.entitlements
       properties:
@@ -662,13 +719,16 @@ targets:
         excludes:
           - "**/*.bak"
           - "**/.DS_Store"
+          - "PrivacyInfo.xcprivacy"
+      - path: PairlingWatchWidgets/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: PairlingShared
     info:
       path: PairlingWatchWidgets/Info.plist
       properties:
         CFBundleDisplayName: Pairling Watch Widgets
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -718,7 +778,7 @@ targets:
         PRODUCT_NAME: Pairling
         PRODUCT_MODULE_NAME: PairlingAutomation
         EXECUTABLE_NAME: PairlingAutomation
-        MACOSX_DEPLOYMENT_TARGET: "26.0"
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
         DEVELOPMENT_TEAM: 965AVD34A3
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: Developer ID Application
@@ -741,7 +801,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.automation.tests
         PRODUCT_NAME: PairlingAutomationTests
-        MACOSX_DEPLOYMENT_TARGET: "26.0"
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
         DEVELOPMENT_TEAM: 965AVD34A3
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Pairling.app/Contents/MacOS/PairlingAutomation"
         CODE_SIGN_STYLE: Manual
@@ -759,7 +819,7 @@ targets:
       properties:
         CFBundleDisplayName: Pairling Tests
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "324"
+        CFBundleVersion: "360"
     dependencies:
       - target: Pairling
       - package: SwiftNIOSSH
@@ -772,6 +832,8 @@ targets:
         product: NIOHTTP1
       - package: SwiftNIO
         product: NIOPosix
+      - package: SwiftNIO
+        product: NIOFoundationCompat
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.pairling.ios.tests

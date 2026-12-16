@@ -1,19 +1,5 @@
 #!/usr/bin/env python3
-"""File-descriptor watchdog: restart clean instead of limping dead.
-
-On 2026-07-06 and 2026-07-07 the daemon leaked descriptors until EMFILE,
-then kept serving requests while every publisher, probe, and push delivery
-failed for hours (22 hours in the worst window). launchd restarts a crashed
-daemon in seconds, so once descriptors near the limit, the honest move is a
-loud log line and a deliberate exit. The PTY broker lives in its own
-process and terminal sessions live in their own terminals, so a daemon
-restart costs one SSE reconnect per client and nothing else.
-
-The watchdog also raises a small soft limit toward the hard limit at start,
-which buys runway without hiding the leak: the threshold scales with the
-limit, so a leak still trips the restart, and every trip logs the count so
-the leak stays visible while it is being hunted.
-"""
+"""File-descriptor watchdog: warn early at 70%, restart cleanly at 85% / limit-32."""
 
 from __future__ import annotations
 
@@ -23,27 +9,16 @@ import threading
 import time
 from typing import Callable
 
-# Restart once descriptors pass min(limit - HEADROOM, limit * FRACTION).
-# HEADROOM keeps enough spare descriptors for the exit path itself; the
-# fraction keeps the threshold meaningful on large limits.
 HEADROOM = 32
 FRACTION = 0.85
-
-# Raise a small soft limit to this many descriptors (bounded by the hard
-# limit). macOS gives launchd agents a small default; the raise buys runway
-# between leak onset and restart without masking the leak.
+WARN_FRACTION = 0.70
+WARN_COOLDOWN_SECONDS = 300.0
 RAISE_SOFT_TO = 8192
-
-# Exit status for a watchdog-initiated restart, so launchd logs and humans
-# can tell it apart from a crash.
 EXIT_STATUS = 70
 
 
 def fd_count() -> int:
-    """This process's open descriptor count, without spawning anything.
-
-    Returns -1 when /dev/fd itself cannot be listed. Listing needs a spare
-    descriptor, so failing to list IS the exhaustion signal."""
+    """This process's open descriptor count, without spawning anything."""
     try:
         return len(os.listdir("/dev/fd"))
     except OSError:
@@ -58,10 +33,7 @@ def soft_limit() -> int:
 
 
 def raise_soft_limit() -> tuple[int, int]:
-    """Raise a small soft limit toward min(hard, RAISE_SOFT_TO).
-
-    Returns (before, after). Best-effort: on failure the limits are simply
-    left as they were."""
+    """Raise a small soft limit toward min(hard, RAISE_SOFT_TO). Returns (before, after)."""
     try:
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         target = RAISE_SOFT_TO if hard == resource.RLIM_INFINITY else min(hard, RAISE_SOFT_TO)
@@ -73,17 +45,40 @@ def raise_soft_limit() -> tuple[int, int]:
         return soft_limit(), soft_limit()
 
 
-def should_restart(count: int, limit: int, *, headroom: int = HEADROOM, fraction: float = FRACTION) -> bool:
-    """Whether the process is close enough to exhaustion to restart now.
+def restart_threshold(limit: int, *, headroom: int = HEADROOM, fraction: float = FRACTION) -> int:
+    if limit <= 0:
+        return 0
+    return max(0, min(limit - headroom, int(limit * fraction)))
 
-    A negative count means counting itself failed, which is exhaustion. A
-    non-positive limit means the limit is unknowable; never restart on an
-    unknown limit, the count alone proves nothing against it."""
+
+def warn_threshold(limit: int, *, fraction: float = WARN_FRACTION) -> int:
+    return max(0, int(limit * fraction)) if limit > 0 else 0
+
+
+def should_warn(count: int, limit: int, *, fraction: float = WARN_FRACTION) -> bool:
+    if count < 0 or limit <= 0:
+        return False
+    return count >= warn_threshold(limit, fraction=fraction)
+
+
+def should_restart(count: int, limit: int, *, headroom: int = HEADROOM, fraction: float = FRACTION) -> bool:
     if count < 0:
         return True
     if limit <= 0:
         return False
-    return count >= min(limit - headroom, int(limit * fraction))
+    return count >= restart_threshold(limit, headroom=headroom, fraction=fraction)
+
+
+def snapshot() -> dict[str, int]:
+    """Return current open FD count, soft limit, and thresholds for /health."""
+    count = fd_count()
+    limit = soft_limit()
+    return {
+        "open": count,
+        "soft_limit": limit,
+        "threshold": restart_threshold(limit),
+        "warn_threshold": warn_threshold(limit),
+    }
 
 
 def start(
@@ -93,17 +88,17 @@ def start(
     interval_seconds: float = 30.0,
     now_fn: Callable[[], float] = time.time,
 ) -> threading.Thread:
-    """Raise the soft limit, then watch descriptors and exit for a launchd
-    restart when they near the limit. Runs as a daemon thread; exit_fn is
-    os._exit because sys.exit from a thread does not stop the process."""
+    """Raise the soft limit, warn at 70% high-water, and exit for launchd restart near exhaustion."""
     before, after = raise_soft_limit()
+    thresh = restart_threshold(after)
     logger(
         f"started (fds now {fd_count()}, soft limit {after}"
         + (f", raised from {before}" if after != before else "")
-        + f", restart threshold {min(after - HEADROOM, int(after * FRACTION)) if after > 0 else 'n/a'})"
+        + f", restart threshold {thresh if after > 0 else 'n/a'})"
     )
 
     def run() -> None:
+        last_warn_at = -1e9
         while True:
             time.sleep(max(5.0, float(interval_seconds)))
             count = fd_count()
@@ -114,6 +109,11 @@ def start(
                     f"exiting {EXIT_STATUS} so launchd starts a clean process"
                 )
                 exit_fn(EXIT_STATUS)
+            elif should_warn(count, limit):
+                now = now_fn()
+                if now - last_warn_at >= WARN_COOLDOWN_SECONDS:
+                    last_warn_at = now
+                    logger(f"high-water warning: file descriptors {count}/{limit} exceeded {int(WARN_FRACTION * 100)}% threshold")
 
     thread = threading.Thread(target=run, name="pairling-fd-watchdog", daemon=True)
     thread.start()

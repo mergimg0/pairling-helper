@@ -1,0 +1,2221 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pairling.dev/schemas/proof-carrying-session-control-protocol/1.0.0",
+  "title": "A protocol-neutral, proof-carrying typestate model for controlling exact durable agent sessions",
+  "description": "Candidate standalone wire model. This schema defines protocol messages; it does not claim standard status or exactly-once mutation semantics.",
+  "x-protocol-semantics": {
+    "current_version": {
+      "major": 1,
+      "minor": 0
+    },
+    "compatible_minors": [
+      0
+    ],
+    "core_features": [
+      "exact_binding",
+      "fresh_snapshot",
+      "proof_carrying_operations",
+      "typed_results",
+      "recovery_correlation",
+      "event_cursors"
+    ],
+    "terminal_states": [
+      "terminated"
+    ],
+    "cryptographic_profiles": {
+      "pairling-p256-v1": {
+        "algorithm": "p256-sha256",
+        "public_key": {
+          "curve": "P-256",
+          "encoding": "x963-uncompressed-65",
+          "wire_encoding": "base64url-no-padding",
+          "key_id": "pairling.control_authority.<lowercase-sha256-hex-of-x963>"
+        },
+        "envelope_signature": {
+          "signing_input": "restricted-json-v1-envelope-with-integrity-removed",
+          "signature_encoding": "ieee-p1363-r-concat-s-64",
+          "wire_encoding": "base64url-no-padding"
+        },
+        "proof_token": {
+          "format": "jws",
+          "serialization": "compact",
+          "algorithm": "ES256",
+          "type": "pairling-proof+jws",
+          "protected_header_members": [
+            "alg",
+            "kid",
+            "typ"
+          ],
+          "payload": "restricted-json-v1-proof-with-token-removed",
+          "signature_encoding": "ieee-p1363-r-concat-s-64",
+          "wire_encoding": "base64url-no-padding"
+        }
+      }
+    },
+    "proof_authorities": {
+      "operation_discovered": [
+        "control_manager",
+        "provider_adapter"
+      ],
+      "release_member": [
+        "reviewed_registry",
+        "control_manager"
+      ],
+      "exact_implementation": [
+        "control_manager"
+      ],
+      "fresh_generation": [
+        "control_manager"
+      ],
+      "exact_session": [
+        "control_manager",
+        "provider_adapter"
+      ],
+      "owned_process_live": [
+        "control_manager"
+      ],
+      "mutation_applied": [
+        "control_manager"
+      ],
+      "provider_authenticated": [
+        "credential_broker",
+        "control_manager"
+      ],
+      "safe_policy_active": [
+        "control_manager"
+      ],
+      "pending_request_correlated": [
+        "control_manager",
+        "provider_adapter"
+      ],
+      "safe_choices_discovered": [
+        "control_manager",
+        "provider_adapter"
+      ],
+      "confirmation_bound": [
+        "user_agent",
+        "control_manager"
+      ],
+      "lease_active": [
+        "control_manager"
+      ],
+      "terminality_observed": [
+        "control_manager",
+        "provider_adapter"
+      ],
+      "recovery_correlated": [
+        "control_manager",
+        "provider_adapter"
+      ],
+      "credential_epoch": [
+        "credential_broker"
+      ]
+    },
+    "typestate_transitions": {
+      "session.observed": [
+        [
+          null,
+          "observed"
+        ]
+      ],
+      "ownership.acquired": [
+        [
+          "observed",
+          "owned_idle"
+        ],
+        [
+          "ownership_lost",
+          "owned_idle"
+        ]
+      ],
+      "turn.started": [
+        [
+          "owned_idle",
+          "owned_running"
+        ]
+      ],
+      "request.pending": [
+        [
+          "owned_running",
+          "owned_waiting"
+        ]
+      ],
+      "request.resolved": [
+        [
+          "owned_waiting",
+          "owned_running"
+        ]
+      ],
+      "turn.completed": [
+        [
+          "owned_running",
+          "owned_idle"
+        ]
+      ],
+      "mutation.started": [
+        [
+          "owned_idle",
+          "mutation_pending"
+        ],
+        [
+          "owned_running",
+          "mutation_pending"
+        ],
+        [
+          "owned_waiting",
+          "mutation_pending"
+        ]
+      ],
+      "mutation.applied": [
+        [
+          "mutation_pending",
+          "owned_idle"
+        ],
+        [
+          "mutation_pending",
+          "owned_running"
+        ],
+        [
+          "mutation_pending",
+          "terminated"
+        ]
+      ],
+      "mutation.rejected": [
+        [
+          "mutation_pending",
+          "owned_idle"
+        ],
+        [
+          "mutation_pending",
+          "owned_running"
+        ],
+        [
+          "mutation_pending",
+          "owned_waiting"
+        ]
+      ],
+      "mutation.outcome_unknown": [
+        [
+          "mutation_pending",
+          "outcome_unknown"
+        ]
+      ],
+      "recovery.resolved": [
+        [
+          "outcome_unknown",
+          "owned_idle"
+        ],
+        [
+          "outcome_unknown",
+          "owned_running"
+        ],
+        [
+          "outcome_unknown",
+          "owned_waiting"
+        ],
+        [
+          "outcome_unknown",
+          "terminated"
+        ]
+      ],
+      "ownership.lost": [
+        [
+          "owned_idle",
+          "ownership_lost"
+        ],
+        [
+          "owned_running",
+          "ownership_lost"
+        ],
+        [
+          "owned_waiting",
+          "ownership_lost"
+        ],
+        [
+          "mutation_pending",
+          "ownership_lost"
+        ],
+        [
+          "outcome_unknown",
+          "ownership_lost"
+        ]
+      ],
+      "session.terminated": [
+        [
+          "observed",
+          "terminated"
+        ],
+        [
+          "owned_idle",
+          "terminated"
+        ],
+        [
+          "owned_running",
+          "terminated"
+        ],
+        [
+          "owned_waiting",
+          "terminated"
+        ],
+        [
+          "mutation_pending",
+          "terminated"
+        ],
+        [
+          "outcome_unknown",
+          "terminated"
+        ],
+        [
+          "ownership_lost",
+          "terminated"
+        ]
+      ],
+      "credential.rotated": [
+        [
+          "owned_idle",
+          "owned_idle"
+        ],
+        [
+          "owned_running",
+          "owned_running"
+        ],
+        [
+          "owned_waiting",
+          "owned_waiting"
+        ]
+      ]
+    },
+    "event_proof_requirements": {
+      "session.observed": [
+        "exact_session"
+      ],
+      "ownership.acquired": [
+        "owned_process_live"
+      ],
+      "turn.started": [
+        "owned_process_live"
+      ],
+      "request.pending": [
+        "pending_request_correlated"
+      ],
+      "request.resolved": [
+        "pending_request_correlated"
+      ],
+      "turn.completed": [
+        "owned_process_live"
+      ],
+      "mutation.started": [
+        "owned_process_live"
+      ],
+      "mutation.applied": [
+        "mutation_applied"
+      ],
+      "mutation.rejected": [
+        "owned_process_live"
+      ],
+      "mutation.outcome_unknown": [
+        "recovery_correlated"
+      ],
+      "recovery.resolved": [
+        "recovery_correlated"
+      ],
+      "ownership.lost": [
+        "exact_session"
+      ],
+      "session.terminated": [
+        "terminality_observed"
+      ],
+      "credential.rotated": [
+        "credential_epoch"
+      ]
+    },
+    "transport_profiles": {
+      "https-json": {
+        "wire_format": "json",
+        "media_type": "application/vnd.pairling.session-control+json",
+        "charset": "utf-8",
+        "canonicalization": "restricted-json-v1",
+        "authentication": {
+          "authenticated_transport": true,
+          "request_proof": true,
+          "principal_source": "transport"
+        },
+        "limits": {
+          "max_request_bytes": 1000000,
+          "max_response_bytes": 1000000,
+          "max_event_bytes": 65536,
+          "unary_timeout_seconds": 15,
+          "stream_timeout_seconds": 600,
+          "keepalive_seconds": 20,
+          "negotiation_context_ttl_seconds": 900
+        },
+        "exchanges": {
+          "negotiate": {
+            "method": "POST",
+            "mode": "unary",
+            "request_kind": "negotiate.request",
+            "response_kind": "negotiate.response"
+          },
+          "snapshot": {
+            "method": "GET",
+            "mode": "unary",
+            "response_kind": "snapshot.publish",
+            "selector_parameters": [
+              "session",
+              "context_id"
+            ]
+          },
+          "execute": {
+            "method": "POST",
+            "mode": "unary",
+            "request_kind": "execute.request",
+            "response_kind": "execute.response"
+          },
+          "recover": {
+            "method": "POST",
+            "mode": "unary",
+            "request_kind": "recover.request",
+            "response_kind": "recover.response"
+          },
+          "events": {
+            "method": "GET",
+            "mode": "sse",
+            "response_kind": "event.publish",
+            "selector_parameters": [
+              "session_id",
+              "context_id",
+              "after_sequence",
+              "predecessor_digest"
+            ]
+          }
+        },
+        "failure_semantics": {
+          "typed_results_use_http_success": true,
+          "disconnect_cancels_dispatched_mutation": false,
+          "ambiguous_execute_is_never_retried": true,
+          "outcome_unknown_is_protocol_result": true,
+          "cursor_gap_requires_snapshot": true
+        }
+      }
+    },
+    "known_extensions": {
+      "urn:proof-carrying-session-control:extension:credential-rotation:1": "#/$defs/credentialRotationPayload"
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/negotiateRequestMessage"
+    },
+    {
+      "$ref": "#/$defs/negotiateResponseMessage"
+    },
+    {
+      "$ref": "#/$defs/snapshotPublishMessage"
+    },
+    {
+      "$ref": "#/$defs/executeRequestMessage"
+    },
+    {
+      "$ref": "#/$defs/executeResponseMessage"
+    },
+    {
+      "$ref": "#/$defs/recoverRequestMessage"
+    },
+    {
+      "$ref": "#/$defs/recoverResponseMessage"
+    },
+    {
+      "$ref": "#/$defs/eventPublishMessage"
+    }
+  ],
+  "$defs": {
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?Z$"
+    },
+    "nominalId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.:-]{1,255}$"
+    },
+    "messageId": {
+      "type": "string",
+      "pattern": "^msg_[A-Za-z0-9_-]{16,128}$"
+    },
+    "requestId": {
+      "type": "string",
+      "pattern": "^req_[A-Za-z0-9_-]{16,128}$"
+    },
+    "negotiationContextId": {
+      "type": "string",
+      "pattern": "^neg_[A-Za-z0-9_-]{16,128}$"
+    },
+    "actionId": {
+      "type": "string",
+      "pattern": "^act_[A-Za-z0-9_-]{16,128}$"
+    },
+    "sessionId": {
+      "type": "string",
+      "pattern": "^ses_[A-Za-z0-9_-]{16,128}$"
+    },
+    "snapshotId": {
+      "type": "string",
+      "pattern": "^snp_[A-Za-z0-9_-]{16,128}$"
+    },
+    "proofId": {
+      "type": "string",
+      "pattern": "^prf_[A-Za-z0-9_-]{16,128}$"
+    },
+    "leaseId": {
+      "type": "string",
+      "pattern": "^lea_[A-Za-z0-9_-]{16,128}$"
+    },
+    "confirmationId": {
+      "type": "string",
+      "pattern": "^cnf_[A-Za-z0-9_-]{16,128}$"
+    },
+    "receiptId": {
+      "type": "string",
+      "pattern": "^rcp_[A-Za-z0-9_-]{16,128}$"
+    },
+    "eventId": {
+      "type": "string",
+      "pattern": "^evt_[A-Za-z0-9_-]{16,128}$"
+    },
+    "recoveryId": {
+      "type": "string",
+      "pattern": "^rec_[A-Za-z0-9_-]{16,128}$"
+    },
+    "transportProfile": {
+      "enum": [
+        "https-json",
+        "websocket-json",
+        "stdio-json",
+        "mcp-tool",
+        "acp-method"
+      ]
+    },
+    "version": {
+      "type": "object",
+      "required": [
+        "major",
+        "minor"
+      ],
+      "properties": {
+        "major": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "minor": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "versionRange": {
+      "type": "object",
+      "required": [
+        "major",
+        "min_minor",
+        "max_minor"
+      ],
+      "properties": {
+        "major": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_minor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_minor": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "signature": {
+      "type": "object",
+      "required": [
+        "algorithm",
+        "key_id",
+        "value"
+      ],
+      "properties": {
+        "algorithm": {
+          "enum": [
+            "ed25519",
+            "p256-sha256"
+          ]
+        },
+        "key_id": {
+          "$ref": "#/$defs/nominalId"
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43,512}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "integrity": {
+      "type": "object",
+      "required": [
+        "canonicalization",
+        "payload_digest",
+        "signature"
+      ],
+      "properties": {
+        "canonicalization": {
+          "const": "restricted-json-v1"
+        },
+        "payload_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "signature": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/signature"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "extension": {
+      "type": "object",
+      "required": [
+        "extension_id",
+        "critical",
+        "payload"
+      ],
+      "properties": {
+        "extension_id": {
+          "type": "string",
+          "pattern": "^urn:[a-z0-9][a-z0-9:._-]{7,255}$"
+        },
+        "critical": {
+          "type": "boolean"
+        },
+        "payload": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
+    },
+    "envelope": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "protocol_version",
+        "message_id",
+        "negotiation_context_id",
+        "sent_at",
+        "kind",
+        "body",
+        "extensions",
+        "integrity"
+      ],
+      "properties": {
+        "protocol": {
+          "const": "proof-carrying-session-control"
+        },
+        "protocol_version": {
+          "$ref": "#/$defs/version"
+        },
+        "message_id": {
+          "$ref": "#/$defs/messageId"
+        },
+        "negotiation_context_id": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/negotiationContextId"
+            }
+          ]
+        },
+        "sent_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "kind": {
+          "enum": [
+            "negotiate.request",
+            "negotiate.response",
+            "snapshot.publish",
+            "execute.request",
+            "execute.response",
+            "recover.request",
+            "recover.response",
+            "event.publish"
+          ]
+        },
+        "body": {},
+        "extensions": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/extension"
+          }
+        },
+        "integrity": {
+          "$ref": "#/$defs/integrity"
+        }
+      },
+      "additionalProperties": false
+    },
+    "binding": {
+      "type": "object",
+      "required": [
+        "graph_digest",
+        "provider_id",
+        "implementation_id",
+        "provider_version",
+        "provider_channel",
+        "launch_config_digest",
+        "binding_digest"
+      ],
+      "properties": {
+        "graph_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "provider_id": {
+          "$ref": "#/$defs/nominalId"
+        },
+        "implementation_id": {
+          "$ref": "#/$defs/nominalId"
+        },
+        "provider_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "provider_channel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "launch_config_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        }
+      },
+      "additionalProperties": false
+    },
+    "sessionTypestate": {
+      "type": "object",
+      "required": [
+        "state",
+        "state_version",
+        "terminal"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "observed",
+            "owned_idle",
+            "owned_running",
+            "owned_waiting",
+            "mutation_pending",
+            "outcome_unknown",
+            "ownership_lost",
+            "terminated"
+          ]
+        },
+        "state_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "terminal": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "session": {
+      "type": "object",
+      "required": [
+        "session_id",
+        "generation",
+        "binding_digest",
+        "ownership",
+        "typestate"
+      ],
+      "properties": {
+        "session_id": {
+          "$ref": "#/$defs/sessionId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "ownership": {
+          "type": "object",
+          "required": [
+            "state",
+            "owner_id",
+            "epoch"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "unowned",
+                "owned",
+                "lost"
+              ]
+            },
+            "owner_id": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/nominalId"
+                }
+              ]
+            },
+            "epoch": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "typestate": {
+          "$ref": "#/$defs/sessionTypestate"
+        }
+      },
+      "additionalProperties": false
+    },
+    "retrySemantics": {
+      "type": "object",
+      "required": [
+        "replay",
+        "recovery",
+        "ambiguity",
+        "correlation"
+      ],
+      "properties": {
+        "replay": {
+          "enum": [
+            "safe",
+            "same_action_only",
+            "recover_only",
+            "forbidden"
+          ]
+        },
+        "recovery": {
+          "enum": [
+            "provider_status",
+            "provider_event",
+            "manager_receipt",
+            "process_observation",
+            "unavailable"
+          ]
+        },
+        "ambiguity": {
+          "enum": [
+            "outcome_unknown",
+            "rejected"
+          ]
+        },
+        "correlation": {
+          "enum": [
+            "none",
+            "client_action_id",
+            "provider_operation_id",
+            "client_and_provider"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "operationIdentity": {
+      "type": "object",
+      "required": [
+        "operation_id",
+        "implementation_operation_id",
+        "semantic_digest"
+      ],
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "pattern": "^(?:session|provider)(?:\\.[a-z][a-z0-9_]*){1,3}$"
+        },
+        "implementation_operation_id": {
+          "$ref": "#/$defs/nominalId"
+        },
+        "semantic_digest": {
+          "$ref": "#/$defs/digest"
+        }
+      },
+      "additionalProperties": false
+    },
+    "operationAttestation": {
+      "type": "object",
+      "required": [
+        "operation_id",
+        "implementation_operation_id",
+        "semantic_digest",
+        "authority_scope",
+        "mutation",
+        "confirmation",
+        "lease_scope",
+        "retry",
+        "required_proof_kinds"
+      ],
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "pattern": "^(?:session|provider)(?:\\.[a-z][a-z0-9_]*){1,3}$"
+        },
+        "implementation_operation_id": {
+          "$ref": "#/$defs/nominalId"
+        },
+        "semantic_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "authority_scope": {
+          "enum": [
+            "provider",
+            "session"
+          ]
+        },
+        "mutation": {
+          "enum": [
+            "read",
+            "mutation"
+          ]
+        },
+        "confirmation": {
+          "enum": [
+            "none",
+            "user_confirmation",
+            "point_of_risk"
+          ]
+        },
+        "lease_scope": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "enum": [
+                "input",
+                "mutation",
+                "approval"
+              ]
+            }
+          ]
+        },
+        "retry": {
+          "$ref": "#/$defs/retrySemantics"
+        },
+        "required_proof_kinds": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/proofKind"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "proofKind": {
+      "enum": [
+        "operation_discovered",
+        "release_member",
+        "exact_implementation",
+        "fresh_generation",
+        "exact_session",
+        "owned_process_live",
+        "mutation_applied",
+        "provider_authenticated",
+        "safe_policy_active",
+        "pending_request_correlated",
+        "safe_choices_discovered",
+        "confirmation_bound",
+        "lease_active",
+        "terminality_observed",
+        "recovery_correlated",
+        "credential_epoch"
+      ]
+    },
+    "authority": {
+      "type": "object",
+      "required": [
+        "authority_id",
+        "authority_class"
+      ],
+      "properties": {
+        "authority_id": {
+          "$ref": "#/$defs/nominalId"
+        },
+        "authority_class": {
+          "enum": [
+            "reviewed_registry",
+            "control_manager",
+            "provider_adapter",
+            "user_agent",
+            "transport_peer",
+            "credential_broker"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "proof": {
+      "type": "object",
+      "required": [
+        "proof_id",
+        "proof_kind",
+        "authority",
+        "subject_digest",
+        "binding_digest",
+        "session_id",
+        "generation",
+        "issued_at",
+        "expires_at",
+        "claims_digest",
+        "token"
+      ],
+      "properties": {
+        "proof_id": {
+          "$ref": "#/$defs/proofId"
+        },
+        "proof_kind": {
+          "$ref": "#/$defs/proofKind"
+        },
+        "authority": {
+          "$ref": "#/$defs/authority"
+        },
+        "subject_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "session_id": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/sessionId"
+            }
+          ]
+        },
+        "generation": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 1
+            }
+          ]
+        },
+        "issued_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "claims_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "token": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "format",
+                "value"
+              ],
+              "properties": {
+                "format": {
+                  "enum": [
+                    "opaque",
+                    "jws",
+                    "cose"
+                  ]
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 16,
+                  "maxLength": 4096
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "lease": {
+      "type": "object",
+      "required": [
+        "lease_id",
+        "scope",
+        "holder_id",
+        "binding_digest",
+        "session_id",
+        "generation",
+        "epoch",
+        "issued_at",
+        "expires_at",
+        "proof_id"
+      ],
+      "properties": {
+        "lease_id": {
+          "$ref": "#/$defs/leaseId"
+        },
+        "scope": {
+          "enum": [
+            "input",
+            "mutation",
+            "approval"
+          ]
+        },
+        "holder_id": {
+          "$ref": "#/$defs/nominalId"
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "session_id": {
+          "$ref": "#/$defs/sessionId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "issued_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "proof_id": {
+          "$ref": "#/$defs/proofId"
+        }
+      },
+      "additionalProperties": false
+    },
+    "confirmation": {
+      "type": "object",
+      "required": [
+        "confirmation_id",
+        "operation",
+        "arguments_digest",
+        "binding_digest",
+        "session_id",
+        "generation",
+        "snapshot_id",
+        "confirmer_id",
+        "issued_at",
+        "expires_at",
+        "proof_id"
+      ],
+      "properties": {
+        "confirmation_id": {
+          "$ref": "#/$defs/confirmationId"
+        },
+        "operation": {
+          "$ref": "#/$defs/operationIdentity"
+        },
+        "arguments_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "session_id": {
+          "$ref": "#/$defs/sessionId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "snapshot_id": {
+          "$ref": "#/$defs/snapshotId"
+        },
+        "confirmer_id": {
+          "$ref": "#/$defs/nominalId"
+        },
+        "issued_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "proof_id": {
+          "$ref": "#/$defs/proofId"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cursor": {
+      "type": "object",
+      "required": [
+        "stream_id",
+        "generation",
+        "sequence",
+        "previous_event_digest"
+      ],
+      "properties": {
+        "stream_id": {
+          "$ref": "#/$defs/nominalId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "previous_event_digest": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/digest"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "correlation": {
+      "type": "object",
+      "required": [
+        "action_id",
+        "provider_operation_id"
+      ],
+      "properties": {
+        "action_id": {
+          "$ref": "#/$defs/actionId"
+        },
+        "provider_operation_id": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "snapshot": {
+      "type": "object",
+      "required": [
+        "snapshot_id",
+        "issued_at",
+        "expires_at",
+        "binding",
+        "session",
+        "operations",
+        "proofs",
+        "leases",
+        "cursor"
+      ],
+      "properties": {
+        "snapshot_id": {
+          "$ref": "#/$defs/snapshotId"
+        },
+        "issued_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "binding": {
+          "$ref": "#/$defs/binding"
+        },
+        "session": {
+          "$ref": "#/$defs/session"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/operationAttestation"
+          }
+        },
+        "proofs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/proof"
+          }
+        },
+        "leases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lease"
+          }
+        },
+        "cursor": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/cursor"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "class",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "properties": {
+        "class": {
+          "enum": [
+            "protocol",
+            "authority",
+            "freshness",
+            "ownership",
+            "provider",
+            "transport",
+            "recovery"
+          ]
+        },
+        "code": {
+          "enum": [
+            "invalid_message",
+            "unsupported_version",
+            "unsupported_feature",
+            "unsupported_transport",
+            "unknown_critical_extension",
+            "stale_snapshot",
+            "wrong_binding",
+            "wrong_session",
+            "ownership_required",
+            "proof_missing",
+            "proof_invalid",
+            "proof_expired",
+            "confirmation_required",
+            "confirmation_mismatch",
+            "lease_required",
+            "lease_conflict",
+            "operation_unsupported",
+            "semantic_contract_stale",
+            "credential_epoch_stale",
+            "recovery_required",
+            "cursor_gap",
+            "terminal_session",
+            "provider_rejected",
+            "outcome_unknown"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "recoveryHandle": {
+      "type": "object",
+      "required": [
+        "recovery_id",
+        "strategy",
+        "correlation",
+        "operation",
+        "arguments_digest",
+        "binding_digest",
+        "session_id",
+        "generation",
+        "not_before",
+        "expires_at",
+        "authority_proof"
+      ],
+      "properties": {
+        "recovery_id": {
+          "$ref": "#/$defs/recoveryId"
+        },
+        "strategy": {
+          "enum": [
+            "provider_status",
+            "provider_event",
+            "manager_receipt",
+            "process_observation",
+            "unavailable"
+          ]
+        },
+        "correlation": {
+          "$ref": "#/$defs/correlation"
+        },
+        "operation": {
+          "$ref": "#/$defs/operationIdentity"
+        },
+        "arguments_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "session_id": {
+          "$ref": "#/$defs/sessionId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "not_before": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "authority_proof": {
+          "$ref": "#/$defs/proof"
+        }
+      },
+      "additionalProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "required": [
+        "receipt_id",
+        "action_id",
+        "operation",
+        "arguments_digest",
+        "binding_digest",
+        "session_id",
+        "generation",
+        "provider_operation_id",
+        "completed_at",
+        "resulting_state",
+        "output",
+        "evidence"
+      ],
+      "properties": {
+        "receipt_id": {
+          "$ref": "#/$defs/receiptId"
+        },
+        "action_id": {
+          "$ref": "#/$defs/actionId"
+        },
+        "operation": {
+          "$ref": "#/$defs/operationIdentity"
+        },
+        "arguments_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "session_id": {
+          "$ref": "#/$defs/sessionId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "provider_operation_id": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          ]
+        },
+        "completed_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "resulting_state": {
+          "$ref": "#/$defs/sessionTypestate"
+        },
+        "output": {},
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/proof"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "appliedResult": {
+      "type": "object",
+      "required": [
+        "status",
+        "state",
+        "receipt"
+      ],
+      "properties": {
+        "status": {
+          "const": "applied"
+        },
+        "state": {
+          "$ref": "#/$defs/sessionTypestate"
+        },
+        "receipt": {
+          "$ref": "#/$defs/receipt"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rejectedResult": {
+      "type": "object",
+      "required": [
+        "status",
+        "state",
+        "error"
+      ],
+      "properties": {
+        "status": {
+          "const": "rejected"
+        },
+        "state": {
+          "$ref": "#/$defs/sessionTypestate"
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        }
+      },
+      "additionalProperties": false
+    },
+    "inProgressResult": {
+      "type": "object",
+      "required": [
+        "status",
+        "state",
+        "recovery"
+      ],
+      "properties": {
+        "status": {
+          "const": "in_progress"
+        },
+        "state": {
+          "$ref": "#/$defs/sessionTypestate"
+        },
+        "recovery": {
+          "$ref": "#/$defs/recoveryHandle"
+        }
+      },
+      "additionalProperties": false
+    },
+    "outcomeUnknownResult": {
+      "type": "object",
+      "required": [
+        "status",
+        "state",
+        "recovery",
+        "error"
+      ],
+      "properties": {
+        "status": {
+          "const": "outcome_unknown"
+        },
+        "state": {
+          "$ref": "#/$defs/sessionTypestate"
+        },
+        "recovery": {
+          "$ref": "#/$defs/recoveryHandle"
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        }
+      },
+      "additionalProperties": false
+    },
+    "executeResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/appliedResult"
+        },
+        {
+          "$ref": "#/$defs/rejectedResult"
+        },
+        {
+          "$ref": "#/$defs/inProgressResult"
+        },
+        {
+          "$ref": "#/$defs/outcomeUnknownResult"
+        }
+      ]
+    },
+    "negotiateRequestBody": {
+      "type": "object",
+      "required": [
+        "request_id",
+        "supported_versions",
+        "required_features",
+        "optional_features",
+        "transport_profiles",
+        "supported_extensions"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "supported_versions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/versionRange"
+          }
+        },
+        "required_features": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/nominalId"
+          }
+        },
+        "optional_features": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/nominalId"
+          }
+        },
+        "transport_profiles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/transportProfile"
+          }
+        },
+        "supported_extensions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^urn:[a-z0-9][a-z0-9:._-]{7,255}$"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "negotiateAcceptedBody": {
+      "type": "object",
+      "required": [
+        "request_id",
+        "accepted",
+        "selected_version",
+        "enabled_features",
+        "transport_profile",
+        "enabled_extensions"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "accepted": {
+          "const": true
+        },
+        "selected_version": {
+          "$ref": "#/$defs/version"
+        },
+        "enabled_features": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/nominalId"
+          }
+        },
+        "transport_profile": {
+          "$ref": "#/$defs/transportProfile"
+        },
+        "enabled_extensions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^urn:[a-z0-9][a-z0-9:._-]{7,255}$"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "negotiateRejectedBody": {
+      "type": "object",
+      "required": [
+        "request_id",
+        "accepted",
+        "error"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "accepted": {
+          "const": false
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        }
+      },
+      "additionalProperties": false
+    },
+    "snapshotPublishBody": {
+      "type": "object",
+      "required": [
+        "snapshot"
+      ],
+      "properties": {
+        "snapshot": {
+          "$ref": "#/$defs/snapshot"
+        }
+      },
+      "additionalProperties": false
+    },
+    "executeRequestBody": {
+      "type": "object",
+      "required": [
+        "action_id",
+        "binding_digest",
+        "session_id",
+        "generation",
+        "snapshot",
+        "operation",
+        "arguments",
+        "arguments_digest",
+        "confirmation",
+        "lease"
+      ],
+      "properties": {
+        "action_id": {
+          "$ref": "#/$defs/actionId"
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "session_id": {
+          "$ref": "#/$defs/sessionId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "snapshot": {
+          "$ref": "#/$defs/snapshot"
+        },
+        "operation": {
+          "$ref": "#/$defs/operationIdentity"
+        },
+        "arguments": {},
+        "arguments_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "confirmation": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/confirmation"
+            }
+          ]
+        },
+        "lease": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/lease"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "executeResponseBody": {
+      "type": "object",
+      "required": [
+        "action_id",
+        "binding_digest",
+        "session_id",
+        "generation",
+        "operation",
+        "arguments_digest",
+        "result"
+      ],
+      "properties": {
+        "action_id": {
+          "$ref": "#/$defs/actionId"
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "session_id": {
+          "$ref": "#/$defs/sessionId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "operation": {
+          "$ref": "#/$defs/operationIdentity"
+        },
+        "arguments_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "result": {
+          "$ref": "#/$defs/executeResult"
+        }
+      },
+      "additionalProperties": false
+    },
+    "recoverRequestBody": {
+      "type": "object",
+      "required": [
+        "action_id",
+        "binding_digest",
+        "session_id",
+        "generation",
+        "operation",
+        "arguments_digest",
+        "recovery",
+        "snapshot"
+      ],
+      "properties": {
+        "action_id": {
+          "$ref": "#/$defs/actionId"
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "session_id": {
+          "$ref": "#/$defs/sessionId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "operation": {
+          "$ref": "#/$defs/operationIdentity"
+        },
+        "arguments_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "recovery": {
+          "$ref": "#/$defs/recoveryHandle"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/snapshot"
+        }
+      },
+      "additionalProperties": false
+    },
+    "recoverResponseBody": {
+      "type": "object",
+      "required": [
+        "action_id",
+        "binding_digest",
+        "session_id",
+        "generation",
+        "operation",
+        "arguments_digest",
+        "recovered_at",
+        "result"
+      ],
+      "properties": {
+        "action_id": {
+          "$ref": "#/$defs/actionId"
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "session_id": {
+          "$ref": "#/$defs/sessionId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "operation": {
+          "$ref": "#/$defs/operationIdentity"
+        },
+        "arguments_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "recovered_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "result": {
+          "$ref": "#/$defs/executeResult"
+        }
+      },
+      "additionalProperties": false
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "event_id",
+        "event_type",
+        "binding_digest",
+        "session_id",
+        "generation",
+        "cursor",
+        "observed_at",
+        "before",
+        "after",
+        "correlation",
+        "evidence",
+        "data"
+      ],
+      "properties": {
+        "event_id": {
+          "$ref": "#/$defs/eventId"
+        },
+        "event_type": {
+          "enum": [
+            "session.observed",
+            "ownership.acquired",
+            "turn.started",
+            "request.pending",
+            "request.resolved",
+            "turn.completed",
+            "mutation.started",
+            "mutation.applied",
+            "mutation.rejected",
+            "mutation.outcome_unknown",
+            "recovery.resolved",
+            "ownership.lost",
+            "session.terminated",
+            "credential.rotated"
+          ]
+        },
+        "binding_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "session_id": {
+          "$ref": "#/$defs/sessionId"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cursor": {
+          "$ref": "#/$defs/cursor"
+        },
+        "observed_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "before": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/sessionTypestate"
+            }
+          ]
+        },
+        "after": {
+          "$ref": "#/$defs/sessionTypestate"
+        },
+        "correlation": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/correlation"
+            }
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/proof"
+          }
+        },
+        "data": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
+    },
+    "eventPublishBody": {
+      "type": "object",
+      "required": [
+        "event"
+      ],
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/event"
+        }
+      },
+      "additionalProperties": false
+    },
+    "credentialRotationPayload": {
+      "type": "object",
+      "required": [
+        "action",
+        "isolation_domain",
+        "credential_id_digest",
+        "previous_epoch",
+        "new_epoch",
+        "effective_at",
+        "broker_proof"
+      ],
+      "properties": {
+        "action": {
+          "enum": [
+            "rotate",
+            "revoke"
+          ]
+        },
+        "isolation_domain": {
+          "$ref": "#/$defs/nominalId"
+        },
+        "credential_id_digest": {
+          "$ref": "#/$defs/digest"
+        },
+        "previous_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "new_epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "effective_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "broker_proof": {
+          "$ref": "#/$defs/proof"
+        }
+      },
+      "additionalProperties": false
+    },
+    "negotiateRequestMessage": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "negotiate.request"
+            },
+            "negotiation_context_id": {
+              "type": "null"
+            },
+            "body": {
+              "$ref": "#/$defs/negotiateRequestBody"
+            }
+          }
+        }
+      ]
+    },
+    "negotiateResponseMessage": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "negotiate.response"
+            },
+            "body": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/negotiateAcceptedBody"
+                },
+                {
+                  "$ref": "#/$defs/negotiateRejectedBody"
+                }
+              ]
+            }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "negotiation_context_id": {
+                  "$ref": "#/$defs/negotiationContextId"
+                },
+                "body": {
+                  "$ref": "#/$defs/negotiateAcceptedBody"
+                }
+              }
+            },
+            {
+              "properties": {
+                "negotiation_context_id": {
+                  "type": "null"
+                },
+                "body": {
+                  "$ref": "#/$defs/negotiateRejectedBody"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "snapshotPublishMessage": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "snapshot.publish"
+            },
+            "negotiation_context_id": {
+              "$ref": "#/$defs/negotiationContextId"
+            },
+            "body": {
+              "$ref": "#/$defs/snapshotPublishBody"
+            }
+          }
+        }
+      ]
+    },
+    "executeRequestMessage": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "execute.request"
+            },
+            "negotiation_context_id": {
+              "$ref": "#/$defs/negotiationContextId"
+            },
+            "body": {
+              "$ref": "#/$defs/executeRequestBody"
+            }
+          }
+        }
+      ]
+    },
+    "executeResponseMessage": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "execute.response"
+            },
+            "negotiation_context_id": {
+              "$ref": "#/$defs/negotiationContextId"
+            },
+            "body": {
+              "$ref": "#/$defs/executeResponseBody"
+            }
+          }
+        }
+      ]
+    },
+    "recoverRequestMessage": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "recover.request"
+            },
+            "negotiation_context_id": {
+              "$ref": "#/$defs/negotiationContextId"
+            },
+            "body": {
+              "$ref": "#/$defs/recoverRequestBody"
+            }
+          }
+        }
+      ]
+    },
+    "recoverResponseMessage": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "recover.response"
+            },
+            "negotiation_context_id": {
+              "$ref": "#/$defs/negotiationContextId"
+            },
+            "body": {
+              "$ref": "#/$defs/recoverResponseBody"
+            }
+          }
+        }
+      ]
+    },
+    "eventPublishMessage": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "event.publish"
+            },
+            "negotiation_context_id": {
+              "$ref": "#/$defs/negotiationContextId"
+            },
+            "body": {
+              "$ref": "#/$defs/eventPublishBody"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

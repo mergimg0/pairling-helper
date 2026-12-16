@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +47,96 @@ FAITHFUL_CLEANUP_SYSTEM_PROMPT = (
 )
 
 MAX_CLEANUP_INPUT_CHARS = 120_000
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_JS_SOURCE_FRAME_RE = re.compile(r"^\s*\d+\s*\|")
+_CARET_POINTER_RE = re.compile(r"^\s*\^+\s*$")
+_JS_STACK_LINE_RE = re.compile(r"^\s*at\s+\S+")
+_PROGRESS_NOISE_RE = re.compile(r"^(?:Working|Loading|Connecting|Starting)\.{0,3}$", re.IGNORECASE)
+_EXPLICIT_ERROR_PREFIX_RE = re.compile(r"^(?:error|fatal|exception)\s*:\s*(.+)$", re.IGNORECASE)
+
+
+def _read_omp_default_model(home: Path | None = None) -> str | None:
+    """Read `modelRoles.default` from `~/.omp/agent/config.yml` when configured."""
+    config_path = (home or Path.home()) / ".omp" / "agent" / "config.yml"
+    try:
+        text = config_path.read_text(encoding="utf-8")[:512_000]
+    except (OSError, UnicodeError):
+        return None
+    in_model_roles = False
+    roles_indent: int | None = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if not in_model_roles:
+            if stripped == "modelRoles:":
+                in_model_roles = True
+                roles_indent = indent
+            continue
+        if roles_indent is not None and indent <= roles_indent:
+            break
+        match = re.match(r'^default\s*:\s*["\']?([^"\'#\n]+?)["\']?\s*(?:#.*)?$', stripped)
+        if match:
+            candidate = match.group(1).strip()
+            if candidate and not candidate.startswith("@"):
+                return candidate[:256]
+            return None
+    return None
+
+
+def summarize_cli_error(
+    stderr: str | None,
+    stdout: str | None,
+    *,
+    returncode: int,
+    max_chars: int = 280,
+) -> str:
+    """Extract a clean, readable failure message from CLI stderr/stdout without raw stack dumps."""
+    raw = (stderr or "").strip() or (stdout or "").strip()
+    if not raw:
+        return f"exit {returncode}"
+    cleaned_raw = _ANSI_ESCAPE_RE.sub("", raw)
+    lines = [line.strip() for line in cleaned_raw.splitlines() if line.strip()]
+    if not lines:
+        return f"exit {returncode}"
+
+    # Prefer the last explicit `error: ...` line (e.g. Bun/Node/CLI errors printed after code frames).
+    for line in reversed(lines):
+        if _JS_SOURCE_FRAME_RE.match(line) or _CARET_POINTER_RE.match(line):
+            continue
+        match = _EXPLICIT_ERROR_PREFIX_RE.match(line)
+        if match:
+            message = match.group(1).strip()
+            if message:
+                return _trim_error_message(message, max_chars=max_chars)
+
+    # Otherwise strip progress chatter, numbered code snippets, caret pointers, and stack frames.
+    filtered: list[str] = []
+    for line in lines:
+        if (
+            _PROGRESS_NOISE_RE.match(line)
+            or _JS_SOURCE_FRAME_RE.match(line)
+            or _CARET_POINTER_RE.match(line)
+            or _JS_STACK_LINE_RE.match(line)
+            or line.startswith("Traceback (most recent call last):")
+        ):
+            continue
+        filtered.append(line)
+
+    candidate = filtered[-1] if filtered else lines[-1]
+    return _trim_error_message(candidate, max_chars=max_chars)
+
+
+def _trim_error_message(message: str, *, max_chars: int) -> str:
+    collapsed = " ".join(message.split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    cutoff = collapsed.rfind(" ", 0, max_chars - 1)
+    if cutoff >= max_chars // 2:
+        return collapsed[:cutoff].rstrip(" ,;:") + "…"
+    return collapsed[: max_chars - 1].rstrip() + "…"
 
 
 @dataclass(frozen=True)
@@ -127,6 +218,9 @@ def list_cleanup_providers(
             default_model = None
             models = []
 
+        if pid == "omp" and default_model is None:
+            default_model = _read_omp_default_model(home)
+
         fallback_models = list(_DEFAULT_PROVIDER_FALLBACK_MODELS.get(pid, ()))
         merged_models: list[str] = []
         seen: set[str] = set()
@@ -135,7 +229,9 @@ def list_cleanup_providers(
                 seen.add(candidate)
                 merged_models.append(candidate)
 
-        if default_model is None and merged_models:
+        # Never promote an arbitrary scraped session model into OMP's default;
+        # when OMP has no configured default, omitting `--model` lets OMP use its own default.
+        if default_model is None and merged_models and pid != "omp":
             default_model = merged_models[0]
 
         result.append({
@@ -369,10 +465,10 @@ def run_transcript_cleanup(
         ) from exc
 
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()[:400]
+        err = summarize_cli_error(proc.stderr, proc.stdout, returncode=proc.returncode)
         raise OutboxCleanupError(
             "cleanup_provider_failed",
-            f"{pid} cleanup failed: {err or f'exit {proc.returncode}'}",
+            f"{pid} cleanup failed: {err}",
             status=502,
         )
 

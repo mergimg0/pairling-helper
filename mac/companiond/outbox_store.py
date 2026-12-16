@@ -378,22 +378,25 @@ class OutboxStore:
             0o600,
         )
         try:
-            with open(source, "rb") as src, os.fdopen(fd, "wb") as dst:
-                while True:
-                    chunk = src.read(256 * 1024)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    h.update(chunk)
-                    dst.write(chunk)
-                dst.flush()
-                os.fsync(dst.fileno())
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
+            with open(source, "rb") as src:
+                dst = os.fdopen(fd, "wb")
+                fd = -1
+                with dst:
+                    while True:
+                        chunk = src.read(256 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        h.update(chunk)
+                        dst.write(chunk)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         return total, h.hexdigest()
 
     def _cleanup_stale_stages_if_due(self, directory: Path) -> None:
@@ -919,24 +922,9 @@ class OutboxStore:
         with self._draft_lock(validated_draft):
             draft_dir = self._ensure_safe_dir(self.root / validated_draft)
             voice_dir = self._ensure_safe_dir(draft_dir / "voice")
+            manifest = self._read_draft_json_unlocked(draft_dir) or self.to_payload_blank_manifest(validated_draft, now)
             self._atomic_write_bytes(voice_dir / f"{validated_vn}.raw.txt", validated_raw.encode("utf-8"))
             self._atomic_write_bytes(voice_dir / f"{validated_vn}.cleaned.txt", validated_cleaned.encode("utf-8"))
-
-            manifest = self._read_draft_json_unlocked(draft_dir)
-            if not manifest:
-                manifest = {
-                    "schema_version": self.schema_version,
-                    "draft_id": validated_draft,
-                    "title": "",
-                    "status": "draft",
-                    "created_at": now,
-                    "updated_at": now,
-                    "voice_notes": [],
-                    "attachments": [],
-                    "links": [],
-                    "ship_records": [],
-                    "library_path": f"{self.display_root}/{validated_draft}",
-                }
             voice_notes = list(manifest.get("voice_notes") or [])
             matched = False
             for entry in voice_notes:
@@ -988,14 +976,13 @@ class OutboxStore:
         with self._draft_lock(validated):
             draft_dir = self._ensure_safe_dir(self.root / validated)
             think_json_path = draft_dir / "think.json"
+            raw = self._read_draft_json_unlocked(draft_dir, filename="think.json", kind="think")
             existing: list[dict[str, Any]] = []
-            if think_json_path.is_file() and not think_json_path.is_symlink():
-                try:
-                    raw = json.loads(think_json_path.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict) and isinstance(raw.get("entries"), list):
-                        existing = [e for e in raw["entries"] if isinstance(e, dict)]
-                except (OSError, ValueError):
-                    existing = []
+            if raw:
+                raw_entries = raw.get("entries")
+                if not isinstance(raw_entries, list):
+                    raise OutboxStoreError("corrupt_think_manifest", "Think history manifest is corrupt.", status=409)
+                existing = [e for e in raw_entries if isinstance(e, dict)]
             existing.extend(entries)
             if len(existing) > 200:
                 existing = existing[-200:]
@@ -1033,22 +1020,8 @@ class OutboxStore:
         now = self._now()
         with self._draft_lock(validated):
             draft_dir = self._ensure_safe_dir(self.root / validated)
+            manifest = self._read_draft_json_unlocked(draft_dir) or self.to_payload_blank_manifest(validated, now)
             self._atomic_write_bytes(draft_dir / "brief.md", validated_brief.encode("utf-8"))
-            manifest = self._read_draft_json_unlocked(draft_dir)
-            if not manifest:
-                manifest = {
-                    "schema_version": self.schema_version,
-                    "draft_id": validated,
-                    "title": "",
-                    "status": "draft",
-                    "created_at": now,
-                    "updated_at": now,
-                    "voice_notes": [],
-                    "attachments": [],
-                    "links": [],
-                    "ship_records": [],
-                    "library_path": f"{self.display_root}/{validated}",
-                }
             manifest["brief_text"] = validated_brief
             manifest["brief_distilled_by"] = {"provider": provider, "model": model, "at": now}
             manifest["updated_at"] = now
@@ -1083,21 +1056,7 @@ class OutboxStore:
         now = self._now()
         with self._draft_lock(validated):
             draft_dir = self._ensure_safe_dir(self.root / validated)
-            manifest = self._read_draft_json_unlocked(draft_dir)
-            if not manifest:
-                manifest = {
-                    "schema_version": self.schema_version,
-                    "draft_id": validated,
-                    "title": "",
-                    "status": "draft",
-                    "created_at": now,
-                    "updated_at": now,
-                    "voice_notes": [],
-                    "attachments": [],
-                    "links": [],
-                    "ship_records": [],
-                    "library_path": f"{self.display_root}/{validated}",
-                }
+            manifest = self._read_draft_json_unlocked(draft_dir) or self.to_payload_blank_manifest(validated, now)
             if clean_title and not str(manifest.get("title") or "").strip():
                 manifest["title"] = clean_title
             manifest["overview_summary"] = clean_summary
@@ -1166,13 +1125,54 @@ class OutboxStore:
                 lines.append("")
         return "\n".join(lines).rstrip() + "\n"
 
+    def to_payload_blank_manifest(self, draft_id: str, now: str) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version, "draft_id": draft_id, "title": "",
+            "status": "draft", "created_at": now, "updated_at": now,
+            "voice_notes": [], "attachments": [], "links": [], "ship_records": [],
+            "library_path": f"{self.display_root}/{draft_id}",
+        }
+
     @staticmethod
-    def _read_draft_json_unlocked(draft_dir: Path) -> dict[str, Any]:
-        manifest_path = draft_dir / "draft.json"
-        if not manifest_path.is_file() or manifest_path.is_symlink():
-            return {}
+    def _read_draft_json_unlocked(
+        draft_dir: Path,
+        *,
+        filename: str = "draft.json",
+        kind: str = "draft",
+    ) -> dict[str, Any]:
+        manifest_path = draft_dir / filename
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            fd = os.open(str(manifest_path), flags)
+        except FileNotFoundError:
             return {}
-        return data if isinstance(data, dict) else {}
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise OutboxStoreError(f"unsafe_{kind}_manifest", f"{kind.capitalize()} manifest cannot be a symlink.", status=409) from exc
+            raise OutboxStoreError(f"{kind}_manifest_unavailable", f"Could not read {kind} manifest: {exc}", status=503) from exc
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OutboxStoreError(f"unsafe_{kind}_manifest", f"{kind.capitalize()} manifest must be a regular file.", status=409)
+            fh = os.fdopen(fd, "r", encoding="utf-8")
+            fd = -1
+            with fh:
+                raw_text = fh.read()
+        except OutboxStoreError:
+            raise
+        except UnicodeDecodeError as exc:
+            raise OutboxStoreError(f"corrupt_{kind}_manifest", f"{kind.capitalize()} manifest is corrupt.", status=409) from exc
+        except OSError as exc:
+            raise OutboxStoreError(f"{kind}_manifest_unavailable", f"Could not read {kind} manifest: {exc}", status=503) from exc
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        try:
+            data = json.loads(raw_text)
+        except ValueError as exc:
+            raise OutboxStoreError(f"corrupt_{kind}_manifest", f"{kind.capitalize()} manifest is corrupt.", status=409) from exc
+        if not isinstance(data, dict):
+            raise OutboxStoreError(f"corrupt_{kind}_manifest", f"{kind.capitalize()} manifest must be a JSON object.", status=409)
+        return data

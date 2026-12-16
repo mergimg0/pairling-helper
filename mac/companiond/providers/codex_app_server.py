@@ -12,7 +12,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .base import managed_child_environment
 from .controls import (
@@ -34,7 +34,7 @@ from .operations import (
 _MAX_REQUEST_BYTES = 256 * 1024
 _MAX_RESPONSE_LINE_BYTES = 1024 * 1024
 _MAX_TEXT_FIELD_BYTES = 64 * 1024
-_MAX_EVENTS = 512
+_MAX_EVENTS = 4096
 _MAX_RAW_DIAGNOSTIC_EVENTS = 8
 _MAX_PENDING_REQUESTS = 32
 _MAX_INTERACTIVE_REQUESTS_PER_WINDOW = 32
@@ -525,6 +525,20 @@ class _CodexAppServerProcess:
         self._current_turn_id: str | None = None
         self._current_item_id: str | None = None
         self._turn_active = False
+        self._on_event: Callable[[], None] | None = None
+
+    def set_on_event(self, callback: Callable[[], None] | None) -> None:
+        with self._state_lock:
+            self._on_event = callback
+
+    def _notify_event(self) -> None:
+        with self._state_lock:
+            cb = self._on_event
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     @property
     def capability_generation(self) -> int:
@@ -773,6 +787,8 @@ class _CodexAppServerProcess:
                         "status": "unavailable",
                         "reason": type(error).__name__,
                     })
+        if emit_event:
+            self._notify_event()
         if not owns_cleanup:
             if (
                 cleanup_complete is not None
@@ -996,6 +1012,7 @@ class _CodexAppServerProcess:
                 event["cwd"] = _bounded_text(cwd, 4096)
             self._append_event_locked(event)
             self._approval_ready.notify_all()
+        self._notify_event()
 
     def _handle_question_request(
         self,
@@ -1049,6 +1066,7 @@ class _CodexAppServerProcess:
                 **pending.proof(),
             })
             self._approval_ready.notify_all()
+        self._notify_event()
 
     def _handle_notification(
         self,
@@ -1056,13 +1074,17 @@ class _CodexAppServerProcess:
         params: Mapping[str, Any],
         raw_message: Mapping[str, Any],
     ) -> None:
+        emitted = False
         with self._state_lock:
             if self._internal_diagnostics_enabled:
                 self._raw_events.append(dict(raw_message))
             event = self._normalize_notification(method, params)
             if event is not None:
                 self._append_event_locked(event)
+                emitted = True
             self._update_correlation_locked(method, params)
+        if emitted:
+            self._notify_event()
 
     def _normalize_notification(
         self,
@@ -1108,12 +1130,9 @@ class _CodexAppServerProcess:
                 "item/reasoning/summaryTextDelta",
                 "item/reasoning/textDelta",
             }:
-                event.update({
-                    "kind": "partial_text",
-                    "text": _redacted_public_text(delta),
-                    "role": "thinking",
-                })
-                return event
+                # Reasoning settles cleanly on item/completed (block_thinking);
+                # never emit reasoning deltas as assistant prose partial_text.
+                return None
             if method == "item/commandExecution/outputDelta":
                 event.update({
                     "kind": "tool_result",
@@ -2104,6 +2123,9 @@ class CodexAppServerDriver:
             self._current_model = None
             self._owned_thread_id = None
             self._owned_project = None
+
+    def set_on_event(self, callback: Callable[[], None] | None) -> None:
+        self._process.set_on_event(callback)
 
     def poll_events(self, cursor: str | int | None = None) -> list[dict[str, Any]]:
         parsed_cursor: int

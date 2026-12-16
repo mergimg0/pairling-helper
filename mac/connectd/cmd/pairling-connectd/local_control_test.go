@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -268,13 +269,18 @@ func TestMonitorUpstreamRecoversAndTracksFailuresOverUnixControlSocket(t *testin
 }
 
 func TestRefreshUpstreamStatusFallsBackToReadyzWhenSocketAbsent(t *testing.T) {
+	var validContract atomic.Bool
 	upstreamServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/readyz" {
 			http.NotFound(writer, request)
 			return
 		}
 		writer.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(writer, `{"ok":true}`)
+		if !validContract.Load() {
+			_, _ = io.WriteString(writer, `{"ok":true}`)
+			return
+		}
+		_, _ = io.WriteString(writer, `{"ok":true,"schema_version":1,"contract_version":"pairling-runtime-v1"}`)
 	}))
 	defer upstreamServer.Close()
 
@@ -283,11 +289,109 @@ func TestRefreshUpstreamStatusFallsBackToReadyzWhenSocketAbsent(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := status.NewStore("pairling-test")
+	store.SetAuthenticated()
+	store.SetTailnetIP("100.64.0.10")
+	store.SetListenerRunning(true)
 	missingSocket := filepath.Join(t.TempDir(), "missing.sock")
-	if !refreshUpstreamStatus(context.Background(), parsed, missingSocket, store) {
-		t.Fatal("expected /readyz fallback to succeed when Unix socket is absent")
+
+	// Missing contract_version must fail closed (never falsely report healthy).
+	if refreshUpstreamStatus(context.Background(), parsed, missingSocket, store) {
+		t.Fatal("expected /readyz without contract_version to fail closed")
 	}
-	if !store.Snapshot().UpstreamReachable {
-		t.Fatal("expected UpstreamReachable=true after /readyz fallback")
+	failedSnap := store.Snapshot()
+	if failedSnap.UpstreamReachable || failedSnap.GatewayHealthy || failedSnap.OK {
+		t.Fatalf("invalid /readyz must keep gateway unhealthy: %+v", failedSnap)
+	}
+	if !strings.Contains(failedSnap.LastGatewayFailure, "validation_failed") {
+		t.Fatalf("expected validation_failed recorded on invalid /readyz, got %q", failedSnap.LastGatewayFailure)
+	}
+
+	// Valid semantic /readyz recovers gateway after GatewayRecoveryProofs consecutive proofs.
+	validContract.Store(true)
+	for i := 0; i < status.GatewayRecoveryProofs; i++ {
+		if !refreshUpstreamStatus(context.Background(), parsed, missingSocket, store) {
+			t.Fatalf("expected valid /readyz fallback attempt %d to succeed", i+1)
+		}
+	}
+	snap := store.Snapshot()
+	if !snap.UpstreamReachable || !snap.GatewayHealthy || !snap.OK {
+		t.Fatalf("expected /readyz fallback to recover UpstreamReachable & GatewayHealthy: %+v", snap)
+	}
+	if len(snap.AdvertisedRoutes) != 1 || snap.AdvertisedRoutes[0].Status != status.RouteStatusReady {
+		t.Fatalf("expected ready route after /readyz recovery proofs, got %+v", snap.AdvertisedRoutes)
+	}
+}
+
+func TestProbePairlingRouteRecordsFailureFromBootAndRecovers(t *testing.T) {
+	path := shortUnixSocketPath(t, "pairling-boot-fail")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetUnlinkOnClose(false)
+	var mode atomic.Int32 // 0=503, 1=invalid contract, 2=valid
+	server := &http.Server{Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch mode.Load() {
+		case 0:
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(writer, `{"ok":false}`)
+		case 1:
+			_, _ = io.WriteString(writer, `{"ok":true,"schema_version":1,"contract_version":"wrong"}`)
+		default:
+			_, _ = io.WriteString(writer, `{"ok":true,"schema_version":1,"contract_version":"pairling-runtime-v1","runtime":{"verified":true,"contract_version":"pairling-runtime-v1"}}`)
+		}
+	})}
+	go func() {
+		_ = server.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		_ = server.Shutdown(context.Background())
+		_ = listener.Close()
+	})
+
+	store := status.NewStore("pairling-boot-test")
+	store.SetAuthenticated()
+	store.SetTailnetIP("100.64.0.11")
+	store.SetListenerRunning(true)
+
+	// Failure from boot (upstreamEverReady == false) must still record LastGatewayFailure.
+	if probePairlingRoute(context.Background(), path, store) {
+		t.Fatal("expected 503 /routez to fail")
+	}
+	snap := store.Snapshot()
+	if snap.OK || snap.GatewayHealthy || !strings.Contains(snap.LastGatewayFailure, "status=503") {
+		t.Fatalf("503 from boot must record failure and keep unhealthy: %+v", snap)
+	}
+	if len(snap.AdvertisedRoutes) != 1 || snap.AdvertisedRoutes[0].Status != status.RouteStatusDegraded {
+		t.Fatalf("route must be degraded on 503 from boot: %+v", snap.AdvertisedRoutes)
+	}
+
+	mode.Store(1)
+	if probePairlingRoute(context.Background(), path, store) {
+		t.Fatal("expected invalid contract /routez to fail")
+	}
+	snap = store.Snapshot()
+	if !strings.Contains(snap.LastGatewayFailure, "validation_failed") {
+		t.Fatalf("expected validation_failed on invalid contract, got %+v", snap)
+	}
+
+	// Recover via 2 consecutive valid proofs through refreshUpstreamStatus.
+	mode.Store(2)
+	if !refreshUpstreamStatus(context.Background(), nil, path, store) {
+		t.Fatal("first valid proof failed")
+	}
+	if store.Snapshot().GatewayHealthy {
+		t.Fatal("single valid proof must not recover gateway")
+	}
+	if !refreshUpstreamStatus(context.Background(), nil, path, store) {
+		t.Fatal("second valid proof failed")
+	}
+	recovered := store.Snapshot()
+	if !recovered.OK || !recovered.GatewayHealthy || !recovered.UpstreamReachable || recovered.LastGatewayFailure != "" {
+		t.Fatalf("two valid proofs should recover gateway: %+v", recovered)
+	}
+	if len(recovered.AdvertisedRoutes) != 1 || recovered.AdvertisedRoutes[0].Status != status.RouteStatusReady {
+		t.Fatalf("recovered route should be ready: %+v", recovered.AdvertisedRoutes)
 	}
 }

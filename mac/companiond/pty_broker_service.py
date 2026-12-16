@@ -1,13 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import argparse
-import json
-import os
-import signal
-import socket
-import sys
-import time
+import argparse, json, os, signal, socket, sys, threading, time
 from pathlib import Path
 
 from pty_broker import (
@@ -200,13 +194,12 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
-    stopping = False
+    stop_event = threading.Event()
 
     def _handle_signal(signum, _frame) -> None:
-        nonlocal stopping
-        stopping = True
+        stop_event.set()
         print(
-            f"pairling pty broker received {signal.Signals(signum).name}; live PTYs will hang up if the service exits",
+            f"pairling pty broker received {signal.Signals(signum).name}; shutting down listener and exiting",
             file=sys.stderr,
             flush=True,
         )
@@ -228,20 +221,9 @@ def main(argv: list[str] | None = None) -> int:
             rpc_conn = socket.socket(fileno=adopted_reexec_rpc_fd)
             rpc_conn.setblocking(True)
             rpc_conn.settimeout(5.0)
-            _write_rpc_frame(
-                rpc_conn,
-                {
-                    "ok": True,
-                    "reexec": True,
-                    "status": manager.status(),
-                },
-            )
+            _write_rpc_frame(rpc_conn, {"ok": True, "reexec": True, "status": manager.status()})
         except OSError as exc:
-            print(
-                f"pairling pty broker handover reply failed: {type(exc).__name__}: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
+            print(f"pairling pty broker handover reply failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         finally:
             if rpc_conn is not None:
                 try:
@@ -249,8 +231,11 @@ def main(argv: list[str] | None = None) -> int:
                 except OSError:
                     pass
 
-    while not stopping:
-        time.sleep(1.0)
+    try:
+        while not stop_event.is_set():
+            stop_event.wait(timeout=1.0)
+    finally:
+        manager.shutdown_attach_server()
     return 0
 
 

@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"dev.pairling/connectd/internal/ssehub"
 )
 
 func hasRouteKind(routes []AdvertisedRoute, kind string) bool {
@@ -31,11 +33,15 @@ func TestRouteAvailabilityDependsOnlyOnTailnetState(t *testing.T) {
 
 	if got := store.Snapshot().AdvertisedRoutes; len(got) != 1 {
 		t.Fatalf("authenticated listener should advertise one route: %+v", got)
+	} else if got[0].Status != RouteStatusDegraded {
+		t.Fatalf("unproven route must fail closed as degraded, got %+v", got[0])
 	}
 	store.SetUpstreamReachable(false)
 	store.RecordGatewayEvent("GET", "/routez", http.StatusBadGateway, "upstream_error")
 	if got := store.Snapshot().AdvertisedRoutes; len(got) != 1 {
 		t.Fatalf("application failures must not hide tailnet route identity: %+v", got)
+	} else if got[0].Status != RouteStatusDegraded {
+		t.Fatalf("failed gateway route must report degraded, got %+v", got[0])
 	}
 	store.SetTailnetIP("")
 	if got := store.Snapshot().AdvertisedRoutes; len(got) != 0 {
@@ -371,5 +377,163 @@ func TestRecordGatewayEventFastPathZeroAllocsAndSnapshotDefensiveCopy(t *testing
 	clean := store.Snapshot()
 	if clean.AdvertisedRoutes[0].Host != "100.64.0.10" || clean.Tags[0] != "tag:pairling-connect" || clean.TailnetIPs[0] != "100.64.0.10" {
 		t.Fatalf("Snapshot() exposed mutable internal slices: %+v", clean)
+	}
+}
+
+func TestStoreFailClosedRouteReadinessAndTwoProofRecovery(t *testing.T) {
+	store := NewStore("pairling-inst-abcdef")
+	store.SetAuthenticated()
+	store.SetTailnetIP("100.64.0.10")
+	store.SetFunnelHostname("pairling-inst-abcdef.tail1234.ts.net")
+	store.SetListenerRunning(true)
+
+	// Before upstream reachability & route proofs, routes must fail closed as degraded.
+	initial := store.Snapshot()
+	if initial.OK || initial.GatewayHealthy {
+		t.Fatalf("unproven authenticated listener must not report OK/GatewayHealthy: %+v", initial)
+	}
+	if len(initial.AdvertisedRoutes) != 2 {
+		t.Fatalf("expected tailnet + funnel routes, got %+v", initial.AdvertisedRoutes)
+	}
+	for _, r := range initial.AdvertisedRoutes {
+		if r.Status != RouteStatusDegraded {
+			t.Fatalf("unproven route %s status = %q, want %q", r.ID, r.Status, RouteStatusDegraded)
+		}
+	}
+
+	store.SetUpstreamReachable(true)
+	proveGatewayReady(store)
+	ready := store.Snapshot()
+	if !ready.OK || !ready.GatewayHealthy || !ready.UpstreamReachable || ready.LastRouteProofAt == "" {
+		t.Fatalf("proven gateway should be healthy and OK: %+v", ready)
+	}
+	for _, r := range ready.AdvertisedRoutes {
+		if r.Status != RouteStatusReady {
+			t.Fatalf("proven route %s status = %q, want %q", r.ID, r.Status, RouteStatusReady)
+		}
+	}
+
+	failures := []struct {
+		name    string
+		path    string
+		status  int
+		outcome string
+	}{
+		{name: "502 upstream_error", path: "/sessions-catalog", status: 502, outcome: "upstream_error"},
+		{name: "504 gateway_timeout", path: "/health", status: 504, outcome: "forwarded"},
+		{name: "validation_failed", path: "/routez", status: 200, outcome: "validation_failed"},
+		{name: "connection_refused", path: "/routez", status: 0, outcome: "connection_refused"},
+	}
+
+	for _, tc := range failures {
+		t.Run(tc.name, func(t *testing.T) {
+			store.RecordGatewayEvent(http.MethodGet, tc.path, tc.status, tc.outcome)
+			degraded := store.Snapshot()
+			if degraded.OK || degraded.GatewayHealthy {
+				t.Fatalf("gateway failure must flip OK=false & GatewayHealthy=false: %+v", degraded)
+			}
+			if degraded.LastGatewayFailure == "" || degraded.LastGatewayFailureAt == "" {
+				t.Fatalf("gateway failure must populate failure reason/timestamp: %+v", degraded)
+			}
+			for _, r := range degraded.AdvertisedRoutes {
+				if r.Status != RouteStatusDegraded {
+					t.Fatalf("failed route %s status = %q, want %q", r.ID, r.Status, RouteStatusDegraded)
+				}
+			}
+
+			// Single valid /routez proof is NOT enough to recover.
+			store.RecordGatewayEvent(http.MethodGet, "/routez", http.StatusOK, "route_verified")
+			afterOne := store.Snapshot()
+			if afterOne.OK || afterOne.GatewayHealthy {
+				t.Fatalf("1 valid /routez proof must not recover gateway: %+v", afterOne)
+			}
+			for _, r := range afterOne.AdvertisedRoutes {
+				if r.Status != RouteStatusDegraded {
+					t.Fatalf("route %s must stay degraded after 1 proof, got %q", r.ID, r.Status)
+				}
+			}
+
+			// Second consecutive valid /routez proof restores ready state.
+			store.RecordGatewayEvent(http.MethodGet, "/routez", http.StatusOK, "route_verified")
+			recovered := store.Snapshot()
+			if !recovered.OK || !recovered.GatewayHealthy || recovered.LastGatewayFailure != "" {
+				t.Fatalf("2 consecutive valid /routez proofs must recover gateway: %+v", recovered)
+			}
+			for _, r := range recovered.AdvertisedRoutes {
+				if r.Status != RouteStatusReady {
+					t.Fatalf("recovered route %s status = %q, want %q", r.ID, r.Status, RouteStatusReady)
+				}
+			}
+		})
+	}
+}
+
+func TestStoreUpstreamUnreachableFromBootRecordsFailureAndDegradesRoute(t *testing.T) {
+	store := NewStore("pairling-boot-broken")
+	store.SetAuthenticated()
+	store.SetTailnetIP("100.64.0.10")
+	store.SetListenerRunning(true)
+	store.SetUpstreamReachable(false)
+
+	snap := store.Snapshot()
+	if snap.OK || snap.GatewayHealthy || snap.UpstreamReachable {
+		t.Fatalf("boot-broken upstream must fail closed: %+v", snap)
+	}
+	if snap.LastGatewayFailure == "" {
+		t.Fatalf("boot-broken upstream must record LastGatewayFailure: %+v", snap)
+	}
+	if len(snap.AdvertisedRoutes) != 1 || snap.AdvertisedRoutes[0].Status != RouteStatusDegraded {
+		t.Fatalf("boot-broken upstream route must be degraded: %+v", snap.AdvertisedRoutes)
+	}
+}
+
+func TestStoreSnapshotIncludesLiveSSEHubTelemetry(t *testing.T) {
+	store := NewStore("pairling-sse-telemetry")
+	if got := store.Snapshot().SSEHub; got != nil {
+		t.Fatalf("expected nil SSEHub without provider, got %+v", got)
+	}
+
+	store.SetSSEHubStatsProvider(func() ssehub.HubStats {
+		return ssehub.HubStats{
+			BusConnected:           true,
+			ActiveSubscribers:      3,
+			ActiveTopics:           2,
+			KeepAwakeStreams:       1,
+			LatestDropped:          4,
+			QueueGapEvictions:      5,
+			LeaseEvictions:         6,
+			BusConnects:            7,
+			BusDisconnects:         2,
+			BusAuthFailures:        1,
+			BrokerWatcherOverflows: 8,
+			BrokerReconnects:       9,
+		}
+	})
+
+	rec := httptest.NewRecorder()
+	store.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var decoded Snapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.SSEHub == nil {
+		t.Fatalf("expected sse_hub in /status JSON: %s", rec.Body.String())
+	}
+	if !decoded.SSEHub.BusConnected ||
+		decoded.SSEHub.ActiveSubscribers != 3 ||
+		decoded.SSEHub.ActiveTopics != 2 ||
+		decoded.SSEHub.KeepAwakeStreams != 1 ||
+		decoded.SSEHub.LatestDropped != 4 ||
+		decoded.SSEHub.QueueGapEvictions != 5 ||
+		decoded.SSEHub.LeaseEvictions != 6 ||
+		decoded.SSEHub.BusConnects != 7 ||
+		decoded.SSEHub.BusDisconnects != 2 ||
+		decoded.SSEHub.BusAuthFailures != 1 ||
+		decoded.SSEHub.BrokerWatcherOverflows != 8 ||
+		decoded.SSEHub.BrokerReconnects != 9 {
+		t.Fatalf("unexpected sse_hub telemetry: %+v", decoded.SSEHub)
 	}
 }

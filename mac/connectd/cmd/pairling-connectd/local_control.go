@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"dev.pairling/connectd/internal/gateway"
@@ -175,6 +176,16 @@ func newUnixControlHandler(store *status.Store, opener *authOpenGate) http.Handl
 	})
 }
 
+func probeErrorOutcome(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+		return "timeout"
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return "connection_refused"
+	}
+	return "upstream_error"
+}
+
 func probePairlingRoute(ctx context.Context, socketPath string, store *status.Store) bool {
 	transport := &http.Transport{
 		DialContext: func(dialContext context.Context, _, _ string) (net.Conn, error) {
@@ -193,23 +204,42 @@ func probePairlingRoute(ctx context.Context, socketPath string, store *status.St
 		nil,
 	)
 	if err != nil {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/routez", 0, "upstream_error")
+		}
 		return false
 	}
 	response, err := client.Do(request)
 	if err != nil {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/routez", 0, probeErrorOutcome(err))
+		}
 		return false
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, (64<<10)+1))
-	valid := err == nil &&
-		len(body) <= 64<<10 &&
-		response.StatusCode >= 200 &&
-		response.StatusCode < 400 &&
-		gateway.RouteResponseIsValid(body)
-	if valid {
+	if err != nil || len(body) > 64<<10 {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/routez", response.StatusCode, "upstream_error")
+		}
+		return false
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 400 {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/routez", response.StatusCode, "upstream_error")
+		}
+		return false
+	}
+	if !gateway.RouteResponseIsValid(body) {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/routez", response.StatusCode, "validation_failed")
+		}
+		return false
+	}
+	if store != nil {
 		store.RecordGatewayEvent(http.MethodGet, "/routez", response.StatusCode, "route_verified")
 	}
-	return valid
+	return true
 }
 
 

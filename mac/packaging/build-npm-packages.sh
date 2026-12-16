@@ -140,6 +140,7 @@ PACKAGED_SOURCE_PATHS=(
   "mac/automation-helper"
   "mac/install"
   "mac/mcp"
+  "mac/protocols"
   "mac/packaging/bin/pairling"
   "mac/packaging/pairling_attach.py"
   "mac/packaging/build-npm-packages.sh"
@@ -151,6 +152,7 @@ PACKAGED_SOURCE_PATHS=(
   "relay/app_attest_validator.py"
   "thoughts/shared/specs/coding-agent-remote-control-capability-map.json"
   "thoughts/shared/specs/coding-agent-remote-control-capability-map.schema.json"
+  "thoughts/shared/specs/proof-carrying-session-control-protocol.schema.json"
   "project.yml"
 )
 SOURCE_DIRTY="false"
@@ -334,7 +336,10 @@ for name, digest in verifier.PROVIDER_RUNTIME_ASSET_DIGESTS.items():
     ):
         errors.append(f"native provider runtime asset missing or unreviewed: {name}")
 
-required_inputs = ("relay/app_attest_validator.py",)
+required_inputs = (
+    "relay/app_attest_validator.py",
+    "thoughts/shared/specs/proof-carrying-session-control-protocol.schema.json",
+)
 for relative in required_inputs:
     path = root / relative
     if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
@@ -426,6 +431,7 @@ mkdir -p \
   "$MACPAY/connectd/internal" \
   "$MACPAY/install" \
   "$MACPAY/mcp" \
+  "$MACPAY/protocols" \
   "$MACPAY/packaging/bin"
 
 printf '%s\n' "$VERSION" > "$MACPAY/VERSION"
@@ -480,6 +486,13 @@ PY
 cp "$SOURCE_ROOT/mac/companiond/integrations/__init__.py" "$MACPAY/companiond/integrations/"
 cp "$SOURCE_ROOT/mac/companiond/integrations/aperture_cli/"*.py "$MACPAY/companiond/integrations/aperture_cli/"
 cp "$SOURCE_ROOT/mac/mcp/"*.py "$MACPAY/mcp/"
+cp "$SOURCE_ROOT/mac/protocols/"*.py "$MACPAY/protocols/"
+if [[ ! -f "$SOURCE_ROOT/thoughts/shared/specs/proof-carrying-session-control-protocol.schema.json" ]]; then
+  echo "ERROR: Pairling session control protocol schema is missing" >&2
+  exit 1
+fi
+cp "$SOURCE_ROOT/thoughts/shared/specs/proof-carrying-session-control-protocol.schema.json" \
+  "$MACPAY/protocols/proof-carrying-session-control-protocol.schema.json"
 cp "$SOURCE_ROOT/mac/install/"*.sh "$MACPAY/install/"
 cp "$SOURCE_ROOT/mac/install/"*.py "$MACPAY/install/"
 cp "$SOURCE_ROOT/mac/connectd/go.mod" "$SOURCE_ROOT/mac/connectd/go.sum" "$MACPAY/connectd/"
@@ -507,6 +520,7 @@ PYTHONPYCACHEPREFIX="$PYCACHE" python3 -m py_compile \
   "$MACPAY/companiond/integrations/aperture_cli/"*.py \
   "$MACPAY/packaging/pairling_attach.py" \
   "$MACPAY/mcp/"*.py \
+  "$MACPAY/protocols/"*.py \
   "$MACPAY/install/"*.py
 rm -rf "$PYCACHE"
 
@@ -612,7 +626,7 @@ name: PairlingAutomation
 options:
   bundleIdPrefix: dev.pairling
   deploymentTarget:
-    macOS: "26.0"
+    macOS: "15.0"
   developmentLanguage: en
 
 settings:
@@ -654,7 +668,7 @@ targets:
         PRODUCT_NAME: Pairling
         PRODUCT_MODULE_NAME: PairlingAutomation
         EXECUTABLE_NAME: PairlingAutomation
-        MACOSX_DEPLOYMENT_TARGET: "26.0"
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
         DEVELOPMENT_TEAM: 965AVD34A3
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: Developer ID Application

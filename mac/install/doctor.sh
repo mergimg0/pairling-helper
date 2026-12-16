@@ -863,12 +863,63 @@ if PAIR_ROOT.exists():
 else:
     add("pair_storage_permissions", False, "error", "Pair storage directory is missing.", str(PAIR_ROOT))
 
+COMPANIOND_LAUNCHAGENT_ENV_ALLOWLIST = (
+    "PAIRLING_RUNTIME_PORT",
+    "COMPANION_DAEMON_PORT",
+    "PAIRLING_BIND_MODE",
+    "PAIRLING_APP_SUPPORT_ROOT",
+    "PAIRLING_LOGS_ROOT",
+    "PAIRLING_PAIRDROP_ROOT",
+    "PAIRLING_RELAY_PUBLIC_KEYS",
+    "PAIRLING_RELAY_CLAIMS_REQUIRED",
+    "PAIRLING_CLAUDE_AGENT_SDK_ROOT",
+    "PAIRLING_COPILOT_SDK_ROOT",
+    "PAIRLING_COPILOT_BIN",
+    "PAIRLING_NODE_BIN",
+    "PAIRLING_NODE_SHA256",
+    "PAIRLING_KEEP_AWAKE",
+    "PYTHONDONTWRITEBYTECODE",
+    "PATH",
+)
+CONNECTD_LAUNCHAGENT_ENV_ALLOWLIST = (
+    "PAIRLING_RUNTIME_PORT",
+    "PAIRLING_APP_SUPPORT_ROOT",
+    "PAIRLING_LOGS_ROOT",
+    "PAIRLING_SSH_GATEWAY",
+    "PAIRLING_CONTROL_URL",
+    "PATH",
+)
+
+
+def allowlisted_launchagent_env(raw_env: object, allowlist: tuple[str, ...]) -> dict[str, object]:
+    if not isinstance(raw_env, dict):
+        return {}
+    filtered: dict[str, object] = {}
+    for key in allowlist:
+        if key in raw_env:
+            value = raw_env[key]
+            if key == "PAIRLING_CONTROL_URL" and isinstance(value, str):
+                value = re.sub(r"://[^/@\s]+@", "://[REDACTED]@", value)
+                value = value.split("?", 1)[0].split("#", 1)[0]
+            filtered[key] = value
+    omitted_count = sum(1 for key in raw_env if str(key) not in filtered)
+    if omitted_count:
+        filtered["omitted_non_allowlisted_count"] = omitted_count
+    return filtered
+
+
 try:
     payload = load_plist(USER_PLIST)
     args = payload.get("ProgramArguments") or []
     env = payload.get("EnvironmentVariables") or {}
     add("launchagent_plist", payload.get("Label") == PAIRLING_LABEL and any(str(CURRENT / "companiond" / "pairlingd.py") == value for value in args), "error", "Pairling LaunchAgent points at runtime/current.", {"label": payload.get("Label"), "args": args})
-    add("launchagent_port_env", env.get("PAIRLING_RUNTIME_PORT") == str(PAIRLING_PORT), "error", "Pairling LaunchAgent advertises port 7773.", env)
+    add(
+        "launchagent_port_env",
+        env.get("PAIRLING_RUNTIME_PORT") == str(PAIRLING_PORT),
+        "error",
+        f"Pairling LaunchAgent advertises port {PAIRLING_PORT}.",
+        allowlisted_launchagent_env(env, COMPANIOND_LAUNCHAGENT_ENV_ALLOWLIST),
+    )
 except Exception as exc:
     add("launchagent_plist", False, "error", f"Pairling LaunchAgent plist unreadable: {type(exc).__name__}: {exc}", str(USER_PLIST))
     add("launchagent_port_env", False, "error", "Cannot validate Pairling LaunchAgent environment.", str(USER_PLIST))
@@ -888,8 +939,8 @@ try:
         "connectd_launchagent_env",
         env.get("PAIRLING_RUNTIME_PORT") == str(PAIRLING_PORT),
         "error",
-        "Pairling Connect LaunchAgent advertises port 7773.",
-        env,
+        f"Pairling Connect LaunchAgent advertises port {PAIRLING_PORT}.",
+        allowlisted_launchagent_env(env, CONNECTD_LAUNCHAGENT_ENV_ALLOWLIST),
     )
 except Exception as exc:
     add("connectd_launchagent_plist", False, "error", f"Pairling Connect LaunchAgent plist unreadable: {type(exc).__name__}: {exc}", str(CONNECTD_USER_PLIST))
@@ -954,16 +1005,46 @@ legacy_conflict = any("Python" in line or "python" in line for line in listeners
 add("legacy_port_7723_clear", not legacy_conflict, "error", "Legacy 7723 daemon is not conflicting.", listeners_7723)
 
 health = None
+health_status = None
 try:
     req = urllib.request.Request(f"http://127.0.0.1:{PAIRLING_PORT}/health")
     with urllib.request.urlopen(req, timeout=3) as resp:
+        health_status = resp.status
         health = json.loads(resp.read().decode("utf-8"))
-        add("health_endpoint", resp.status == 200, "error", "GET /health returned HTTP 200.", resp.status)
+except urllib.error.HTTPError as exc:
+    health_status = exc.code
+    try:
+        health = json.loads(exc.read().decode("utf-8"))
+    except Exception:
+        health = None
+    add(
+        "health_endpoint",
+        False,
+        "error",
+        f"GET /health returned HTTP {exc.code}.",
+        {"status": exc.code, "ok": health.get("ok") if isinstance(health, dict) else None},
+    )
 except Exception as exc:
     add("health_endpoint", False, "error", f"GET /health failed: {type(exc).__name__}: {exc}", f"http://127.0.0.1:{PAIRLING_PORT}/health")
+else:
+    health_ok = isinstance(health, dict) and health.get("ok") is True
+    add(
+        "health_endpoint",
+        health_status == 200 and health_ok,
+        "error",
+        "GET /health returned HTTP 200 with ok=true." if (health_status == 200 and health_ok) else "GET /health reported unhealthy state (ok != true).",
+        {"status": health_status, "ok": health.get("ok") if isinstance(health, dict) else None},
+    )
 
-if health:
-    add("health_contract", health.get("contract_version") == "pairling-runtime-v1", "error", "/health reports Pairling runtime contract.", health.get("contract_version"))
+if isinstance(health, dict):
+    health_contract_ok = health.get("contract_version") == "pairling-runtime-v1" and health.get("ok") is True
+    add(
+        "health_contract",
+        health_contract_ok,
+        "error",
+        "/health reports healthy Pairling runtime contract." if health_contract_ok else "/health contract or ok status failed.",
+        {"contract_version": health.get("contract_version"), "ok": health.get("ok")},
+    )
 else:
     add("health_contract", False, "error", "Cannot validate /health contract without response.")
 
@@ -1036,6 +1117,85 @@ add(
     "error",
     "Live Pairling Connect process matches launchd and the verified managed release.",
     connectd_identity_evidence,
+)
+
+gateway_healthy_present = ("gateway_healthy" in connectd_summary) or ("gateway_healthy" in connectd_status)
+gateway_healthy_val = (
+    connectd_summary["gateway_healthy"]
+    if "gateway_healthy" in connectd_summary
+    else connectd_status.get("gateway_healthy")
+)
+upstream_reachable_val = (
+    connectd_summary["upstream_reachable"]
+    if "upstream_reachable" in connectd_summary
+    else connectd_status.get("upstream_reachable")
+)
+last_gateway_failure = str(
+    connectd_summary.get("last_gateway_failure")
+    or connectd_status.get("last_gateway_failure")
+    or ""
+).strip()
+last_gateway_failure_at = (
+    connectd_summary.get("last_gateway_failure_at")
+    or connectd_status.get("last_gateway_failure_at")
+)
+last_route_proof_at = (
+    connectd_summary.get("last_route_proof_at")
+    or connectd_status.get("last_route_proof_at")
+)
+last_connectd_error = str(
+    connectd_summary.get("last_error")
+    or connectd_status.get("last_error")
+    or ""
+).strip()
+connectd_auth_state = str(
+    connectd_summary.get("auth_state")
+    or connectd_status.get("auth_state")
+    or "unknown"
+)
+connectd_ok_val = connectd_status.get("ok")
+connectd_gateway_ok = (
+    bool(connectd_status)
+    and connectd_ok_val is True
+    and (gateway_healthy_val is True if gateway_healthy_present else True)
+    and upstream_reachable_val is True
+    and not last_gateway_failure
+)
+add(
+    "connectd_gateway_health",
+    connectd_gateway_ok,
+    "error",
+    (
+        "Pairling Connect gateway and upstream route are healthy."
+        if connectd_gateway_ok
+        else f"Pairling Connect gateway is unhealthy (gateway_healthy={gateway_healthy_val!r}, upstream_reachable={upstream_reachable_val!r}, last_gateway_failure={last_gateway_failure or 'none'})."
+    ),
+    {
+        "ok": connectd_ok_val,
+        "gateway_healthy": gateway_healthy_val,
+        "upstream_reachable": upstream_reachable_val,
+        "last_gateway_failure": last_gateway_failure or None,
+        "last_gateway_failure_at": last_gateway_failure_at,
+        "last_route_proof_at": last_route_proof_at,
+        "last_error": last_connectd_error or None,
+        "auth_state": connectd_auth_state,
+    },
+)
+connectd_auth_ok = bool(connectd_status) and connectd_auth_state == "authenticated"
+add(
+    "connectd_auth_state",
+    connectd_auth_ok,
+    "error",
+    (
+        "Pairling Connect tailnet node is authenticated."
+        if connectd_auth_ok
+        else f"Pairling Connect tailnet authentication is not ready (auth_state={connectd_auth_state})."
+    ),
+    {
+        "auth_state": connectd_auth_state,
+        "auth_url_present": bool(connectd_summary.get("auth_url_present")),
+        "last_error": last_connectd_error or None,
+    },
 )
 
 provider_evidence = {}
@@ -1133,7 +1293,7 @@ runtime_running = checks_by_id.get("health_endpoint", {}).get("status") == "ok"
 runtime_running_for_first_run = runtime_running or os.environ.get("PAIRLING_TEST_FIRST_RUN_RUNTIME_READY") == "1"
 pair_window_open = bool(active_pairs)
 tailnet_ip = detected_tailnet_ip()
-remote_ready = bool(connectd_summary.get("route_ready"))
+remote_ready = bool(connectd_summary.get("route_ready")) and connectd_gateway_ok and connectd_auth_ok
 remote_status = "ready" if remote_ready else str(connectd_summary.get("status") or "missing_mac")
 permissions = permission_readiness()
 terminal_control = permissions["terminal_control"]

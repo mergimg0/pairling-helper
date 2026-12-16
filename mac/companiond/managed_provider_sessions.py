@@ -590,7 +590,10 @@ def normalize_driver_event(event_value: Any, *, provider: str, binding_id: str,
             public_payload["role"] = role
         source_uuid = _managed_source_uuid(
             provider,
-            payload.get("source_uuid") or payload.get("message_id"),
+            payload.get("source_uuid")
+            or payload.get("message_id")
+            or payload.get("item_id")
+            or event.get("item_id"),
         )
         if source_uuid:
             public_payload["source_uuid"] = source_uuid
@@ -4647,19 +4650,130 @@ class ManagedProviderSessionManager:
         driver_factory: Callable[[str, str], Any],
         ambient_identity_exists: Callable[[str], bool] | None = None,
         event_publisher: Callable[[str, dict], None] | None = None,
+        event_batch_publisher: Callable[[str, list[dict]], None] | None = None,
+        live_partials: Any = None,
+        partial_publisher: Callable[[str, str, dict[str, object]], None] | None = None,
+        poll_coalesce_seconds: float = 0.0,
         fork_recovery: Callable[[dict], Any] | None = None,
     ) -> None:
         self.store = store
         self._driver_factory = driver_factory
         self._ambient_identity_exists = ambient_identity_exists
         self._event_publisher = event_publisher
+        self._event_batch_publisher = event_batch_publisher
+        self._live_partials = live_partials
+        self._partial_publisher = partial_publisher
+        self._poll_coalesce_seconds = max(0.0, float(poll_coalesce_seconds))
         self._fork_recovery = fork_recovery
         self._drivers: dict[str, Any] = {}
         self._lock = threading.RLock()
+        self._poll_locks: dict[str, threading.RLock] = {}
+        self._ephemeral_cursors: dict[tuple[str, str, int], str] = {}
+        self._poll_timers: dict[str, threading.Timer] = {}
+        self._poll_active: set[str] = set()
+        self._poll_pending: set[str] = set()
         self._list_rows_cache: dict[
             tuple[str, bool, int | None, int, bool],
             tuple[tuple[Any, ...], float, list[dict]],
         ] = {}
+
+    def _poll_lock_for(self, session_id: str) -> threading.RLock:
+        sid = str(session_id)
+        with self._lock:
+            lock = self._poll_locks.get(sid)
+            if lock is None:
+                lock = threading.RLock()
+                self._poll_locks[sid] = lock
+            return lock
+
+    def _attach_driver_locked(self, session_id: str, driver: Any) -> None:
+        sid = str(session_id)
+        self._drivers[sid] = driver
+        set_on_event = getattr(driver, "set_on_event", None)
+        if callable(set_on_event):
+            try:
+                set_on_event(lambda target_sid=sid: self._schedule_poll(target_sid))
+            except Exception:
+                pass
+
+    def _detach_driver_locked(self, session_id: str) -> Any | None:
+        sid = str(session_id)
+        driver = self._drivers.pop(sid, None)
+        timer = self._poll_timers.pop(sid, None)
+        if timer is not None:
+            timer.cancel()
+        self._poll_pending.discard(sid)
+        stale_keys = [key for key in self._ephemeral_cursors if key[0] == sid]
+        for key in stale_keys:
+            self._ephemeral_cursors.pop(key, None)
+        if driver is not None:
+            set_on_event = getattr(driver, "set_on_event", None)
+            if callable(set_on_event):
+                try:
+                    set_on_event(None)
+                except Exception:
+                    pass
+        return driver
+
+    def _schedule_poll(self, session_id: str) -> None:
+        sid = str(session_id)
+        with self._lock:
+            if sid not in self._drivers:
+                return
+            if self._poll_coalesce_seconds <= 0.0:
+                if sid in self._poll_active:
+                    self._poll_pending.add(sid)
+                    return
+                self._poll_active.add(sid)
+                worker = threading.Thread(
+                    target=self._drain_immediate_polls,
+                    args=(sid,),
+                    name="pairling-managed-poll",
+                    daemon=True,
+                )
+                worker.start()
+                return
+            if sid in self._poll_timers:
+                return
+            timer = threading.Timer(
+                self._poll_coalesce_seconds,
+                self._run_scheduled_poll,
+                args=(sid,),
+            )
+            timer.daemon = True
+            self._poll_timers[sid] = timer
+            timer.start()
+
+    def _drain_immediate_polls(self, session_id: str) -> None:
+        sid = str(session_id)
+        try:
+            while True:
+                with self._lock:
+                    if sid not in self._drivers:
+                        return
+                    self._poll_pending.discard(sid)
+                try:
+                    self.poll(sid)
+                except Exception:
+                    pass
+                with self._lock:
+                    if sid not in self._poll_pending or sid not in self._drivers:
+                        return
+        finally:
+            with self._lock:
+                self._poll_active.discard(sid)
+                self._poll_pending.discard(sid)
+
+    def _run_scheduled_poll(self, session_id: str) -> None:
+        sid = str(session_id)
+        with self._lock:
+            self._poll_timers.pop(sid, None)
+            if sid not in self._drivers:
+                return
+        try:
+            self.poll(sid)
+        except Exception:
+            pass
 
     @staticmethod
     def _binding_field(driver: Any, key: str, default: Any = None) -> Any:
@@ -4872,7 +4986,7 @@ class ManagedProviderSessionManager:
             )
             if deferred_prompt:
                 with self._lock:
-                    self._drivers[row["id"]] = driver
+                    self._attach_driver_locked(row["id"], driver)
                 attached = True
                 truth = self.store.session_truth(row["id"])
                 if not isinstance(truth, dict):
@@ -4969,7 +5083,7 @@ class ManagedProviderSessionManager:
                         session_id=row["id"],
                     ) from exc
                 with self._lock:
-                    self._drivers.pop(row["id"], None)
+                    self._detach_driver_locked(row["id"])
                 try:
                     self.store.mark_closed(
                         row["id"],
@@ -4984,7 +5098,7 @@ class ManagedProviderSessionManager:
             raise
         if not attached:
             with self._lock:
-                self._drivers[row["id"]] = driver
+                self._attach_driver_locked(row["id"], driver)
         self.poll(row["id"])
         return self.store.get(row["id"]) or row
 
@@ -5085,7 +5199,14 @@ class ManagedProviderSessionManager:
     def _mark_stale(self, session_id: str, reason: str) -> None:
         self.store.mark_driver_unavailable(session_id, reason=reason)
         with self._lock:
-            driver = self._drivers.pop(str(session_id), None)
+            driver = self._detach_driver_locked(str(session_id))
+        if self._live_partials is not None:
+            ends = self._live_partials.clear_session(
+                str(session_id), emit_ends=True, reason="error"
+            )
+            if self._partial_publisher is not None:
+                for end_payload in ends:
+                    self._partial_publisher(str(session_id), "partial_end", end_payload)
         close = getattr(driver, "close", None)
         if callable(close):
             try:
@@ -5199,6 +5320,10 @@ class ManagedProviderSessionManager:
         )
 
     def poll(self, session_id: str) -> int:
+        with self._poll_lock_for(session_id):
+            return self._poll_locked(session_id)
+
+    def _poll_locked(self, session_id: str) -> int:
         row = self.store.get(session_id)
         driver = self.driver(session_id)
         if row is None or driver is None:
@@ -5224,7 +5349,16 @@ class ManagedProviderSessionManager:
                             "provider driver capability generation is stale",
                         )
                         return 0
-            result = driver.poll_events(row.get("provider_cursor"))
+            cursor_key = (
+                str(session_id),
+                str(row["binding_id"]),
+                int(row["capability_generation"]),
+            )
+            with self._lock:
+                effective_cursor = self._ephemeral_cursors.get(
+                    cursor_key, row.get("provider_cursor")
+                )
+            result = driver.poll_events(effective_cursor)
         except Exception as exc:
             self._mark_stale(
                 session_id,
@@ -5315,20 +5449,166 @@ class ManagedProviderSessionManager:
                     )
                 prepared_events.append(public)
             events = prepared_events
-        inserted = self.store.append_driver_events(
-            session_id,
-            row["binding_id"],
-            int(row["capability_generation"]),
-            events,
-            resume_cursor=resume_cursor,
-        )
-        if inserted and self._event_publisher is not None:
-            for event in self.store.history(
+
+        binding_id = str(row["binding_id"])
+        generation = int(row["capability_generation"])
+        cursor_key = (str(session_id), binding_id, generation)
+        if self._live_partials is None:
+            inserted = self.store.append_driver_events(
                 session_id,
-                since_seq=max(0, self.store.last_seq(session_id) - inserted),
-            ):
-                self._event_publisher(session_id, event)
+                binding_id,
+                generation,
+                events,
+                resume_cursor=resume_cursor,
+            )
+            if inserted:
+                self._publish_durable_batch(session_id, inserted)
+            return inserted
+
+        # Ephemeral partial_text fast-path: coalesce streaming deltas in memory
+        # and emit directly over /session-events-v2 without polluting SQLite.
+        provider_id = str(row.get("provider") or row.get("provider_id") or "")
+        fallback_stream_key = f"managed-turn:{session_id}:{generation}"
+        durable_events: list[Any] = []
+        pending_partials: dict[tuple[str, int], dict[str, Any]] = {}
+        settled_blocks: list[tuple[str | None, int | None]] = []
+        terminal_reason: str | None = None
+        latest_cursor: str | None = (
+            _bounded_text(resume_cursor, 512) if resume_cursor is not None else None
+        )
+
+        for raw_event in events:
+            raw_dict = _object_dict(raw_event)
+            ev_cursor = raw_dict.get("provider_cursor", raw_dict.get("cursor"))
+            if ev_cursor is not None and str(ev_cursor).strip():
+                latest_cursor = _bounded_text(ev_cursor, 512)
+            normalized = normalize_driver_event(
+                raw_event,
+                provider=provider_id,
+                binding_id=binding_id,
+                generation=generation,
+            )
+            kind = normalized["kind"]
+            payload = normalized["payload"]
+            if kind == "partial_text":
+                role = str(payload.get("role") or "assistant")
+                if role != "assistant":
+                    continue
+                delta = str(payload.get("text") or "")
+                if not delta:
+                    continue
+                stream_key = str(payload.get("source_uuid") or fallback_stream_key)
+                raw_idx = payload.get("block_index")
+                block_index = (
+                    raw_idx
+                    if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0
+                    else 0
+                )
+                key = (stream_key, block_index)
+                entry = pending_partials.get(key)
+                if entry is None:
+                    pending_partials[key] = {
+                        "stream_key": stream_key,
+                        "block_index": block_index,
+                        "role": role,
+                        "delta": delta,
+                    }
+                else:
+                    entry["delta"] += delta
+                terminal_reason = None
+                continue
+
+            durable_events.append(raw_event)
+            if kind == "block_text":
+                suid = payload.get("source_uuid")
+                raw_idx = payload.get("block_index")
+                bidx = (
+                    raw_idx
+                    if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0
+                    else 0
+                )
+                if isinstance(suid, str) and suid:
+                    pending_partials.pop((suid, bidx), None)
+                    settled_blocks.append((suid, bidx))
+                else:
+                    pending_partials.pop((fallback_stream_key, bidx), None)
+                    settled_blocks.append((fallback_stream_key, None))
+            elif kind == "lifecycle":
+                status = str(payload.get("status") or "").strip().lower()
+                subtype = str(payload.get("subtype") or "").strip().lower()
+                if status in {"failed", "error", "aborted", "cancelled", "closed", "unavailable"}:
+                    terminal_reason = "error" if status in {"failed", "error", "unavailable"} else (
+                        "shutdown" if status == "closed" else "aborted"
+                    )
+                    pending_partials.clear()
+                elif status in {"completed", "idle", "waiting"} or subtype in {"completed", "idle", "turn_result"}:
+                    # Normal turn end: clear any orphaned fallback partials without error reason.
+                    terminal_reason = "aborted"
+                    pending_partials.clear()
+
+        inserted = 0
+        if durable_events:
+            inserted = self.store.append_driver_events(
+                session_id,
+                binding_id,
+                generation,
+                durable_events,
+                resume_cursor=latest_cursor,
+            )
+            with self._lock:
+                self._ephemeral_cursors.pop(cursor_key, None)
+        elif latest_cursor is not None:
+            with self._lock:
+                self._ephemeral_cursors[cursor_key] = latest_cursor
+
+        for sk, bidx in settled_blocks:
+            self._live_partials.clear_settled(
+                str(session_id),
+                stream_key=sk,
+                source_uuid=sk,
+                block_index=bidx,
+            )
+
+        if inserted:
+            self._publish_durable_batch(session_id, inserted)
+
+        if terminal_reason is not None and not pending_partials:
+            ends = self._live_partials.clear_session(
+                str(session_id), emit_ends=True, reason=terminal_reason
+            )
+            if self._partial_publisher is not None:
+                for end_payload in ends:
+                    self._partial_publisher(str(session_id), "partial_end", end_payload)
+
+        for entry in pending_partials.values():
+            partial_payload = self._live_partials.record_delta(
+                str(session_id),
+                stream_key=entry["stream_key"],
+                block_index=entry["block_index"],
+                delta=entry["delta"],
+                role=entry["role"],
+            )
+            if partial_payload is not None and self._partial_publisher is not None:
+                self._partial_publisher(str(session_id), "partial_text", partial_payload)
+
         return inserted
+
+    def _publish_durable_batch(self, session_id: str, inserted: int) -> None:
+        if not inserted:
+            return
+        if self._event_batch_publisher is None and self._event_publisher is None:
+            return
+        new_events = self.store.history(
+            session_id,
+            since_seq=max(0, self.store.last_seq(session_id) - inserted),
+        )
+        if not new_events:
+            return
+        if self._event_batch_publisher is not None:
+            self._event_batch_publisher(session_id, new_events)
+        elif self._event_publisher is not None:
+            for event in new_events:
+                self._event_publisher(session_id, event)
 
     def list_rows(self, *, provider: str = "all", live_only: bool = False,
                   active_within_min: int | None = None, limit: int = 500,
@@ -5536,7 +5816,7 @@ class ManagedProviderSessionManager:
             )
             return False
         with self._lock:
-            self._drivers[row["id"]] = driver
+            self._attach_driver_locked(row["id"], driver)
         self.poll(row["id"])
         return bool(
             (self.store.get(row["id"]) or {}).get("control_state")
@@ -5599,5 +5879,12 @@ class ManagedProviderSessionManager:
                     reason=f"provider close failed: {type(exc).__name__}: {str(exc)[:200]}",
                 )
             with self._lock:
-                self._drivers.pop(str(session_id), None)
+                self._detach_driver_locked(str(session_id))
+        if self._live_partials is not None:
+            ends = self._live_partials.clear_session(
+                str(session_id), emit_ends=True, reason="shutdown"
+            )
+            if self._partial_publisher is not None:
+                for end_payload in ends:
+                    self._partial_publisher(str(session_id), "partial_end", end_payload)
         return self.store.mark_closed(session_id, reason=reason)

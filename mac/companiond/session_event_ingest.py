@@ -727,6 +727,13 @@ def parse_omp_transcript_line(line: str) -> list[dict]:
         normalized["type"] = role if role in {"user", "assistant"} else "unknown"
         normalized["message"] = {"role": role or "unknown", "content": blocks}
     events = parse_claude_transcript_entry(normalized)
+    if role == "assistant":
+        msg_ts = message.get("timestamp")
+        if isinstance(msg_ts, (int, float)) and not isinstance(msg_ts, bool) and msg_ts > 0:
+            stream_key = f"omp-msg:{int(msg_ts)}"
+            for event in events:
+                if event.get("kind") in {"block_text", "block_thinking", "tool_call"}:
+                    event["stream_key"] = stream_key
     # The shared parser turns a result into text, where a picture is only a
     # label. What the phone needs to ask for each one rides beside that text.
     if images:
@@ -1030,7 +1037,13 @@ def _transcript_stat_sig(path: str | Path) -> tuple[int, int, int] | None:
 def _hub_has_topic_subscribers(hub, topic: str) -> bool:
     if hub is None:
         return False
-    for attr in ("_subscribers", "_subs", "subscribers"):
+    count_fn = getattr(hub, "subscriber_count", None)
+    if callable(count_fn):
+        try:
+            return int(count_fn(topic)) > 0
+        except Exception:
+            pass
+    for attr in ("_topics", "_subscribers", "_subs", "subscribers"):
         mapping = getattr(hub, attr, None)
         if isinstance(mapping, dict):
             lock = getattr(hub, "_lock", None)

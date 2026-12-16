@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -28,6 +29,7 @@ import (
 	"dev.pairling/connectd/internal/e2eerelay"
 	"dev.pairling/connectd/internal/gateway"
 	runtimecfg "dev.pairling/connectd/internal/runtime"
+	"dev.pairling/connectd/internal/ssehub"
 	"dev.pairling/connectd/internal/status"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn"
@@ -76,15 +78,33 @@ func run(args []string) int {
 	if defaultPairlingControlSocket == "" {
 		defaultPairlingControlSocket = filepath.Join(home, ".claude", "companion", "control.sock")
 	}
+	defaultBusSocket := strings.TrimSpace(os.Getenv("PAIRLING_BUS_SOCKET"))
+	if defaultBusSocket == "" {
+		defaultBusSocket = filepath.Join(home, ".claude", "companion", "connectd-bus.sock")
+	}
+	defaultPtyBrokerSocket := strings.TrimSpace(os.Getenv("PAIRLING_PTY_BROKER_SOCKET"))
+	if defaultPtyBrokerSocket == "" {
+		defaultPtyBrokerSocket = filepath.Join(home, ".claude", "companion", "pty-broker.sock")
+	}
+
+	defaultUpstreamSocket := strings.TrimSpace(os.Getenv("PAIRLING_HTTP_SOCKET"))
+	upstreamSocketAuto := false
+	if defaultUpstreamSocket == "" {
+		defaultUpstreamSocket = filepath.Join(home, ".claude", "companion", "http.sock")
+		upstreamSocketAuto = true
+	}
 
 	upstreamRaw := fs.String("upstream", "http://127.0.0.1:7773", "Pairling daemon upstream URL")
+	upstreamSocket := fs.String("upstream-socket", defaultUpstreamSocket, "optional pairlingd same-UID Unix HTTP socket path")
 	listenAddr := fs.String("listen", ":7773", "tailnet-only service listen address")
 	statusAddr := fs.String("status-addr", "127.0.0.1:7774", "loopback status server address")
 	controlSocket := fs.String("control-socket", defaultControlSocket, "same-UID Unix status/control socket path")
 	pairlingControlSocket := fs.String("pairling-control-socket", defaultPairlingControlSocket, "pairlingd same-UID Unix control socket path")
+	busSocket := fs.String("bus-socket", defaultBusSocket, "same-UID Unix SSE pub/sub bus socket path")
+	ptyBrokerSocket := fs.String("pty-broker-socket", defaultPtyBrokerSocket, "same-UID Unix pty-broker.sock path for direct terminal splicing")
 	stateDir := fs.String("state-dir", defaultStateDir, "tsnet state directory")
 	hostname := fs.String("hostname", defaultHostname, "tailnet hostname for this Pairling Connect node")
-	controlURL := fs.String("control-url", "", "advanced: custom Tailscale-compatible control server URL")
+	controlURL := fs.String("control-url", defaultControlURL(), "advanced: custom Tailscale-compatible control server URL")
 	maxBodyBytes := fs.Int64("max-body-bytes", 1_000_000, "maximum proxied request body size")
 	verbose := fs.Bool("verbose", false, "enable verbose tsnet backend logs")
 	// WS1: a tagged auth key (minted from an OAuth client scoped to
@@ -127,13 +147,32 @@ func run(args []string) int {
 		return 1
 	}
 	gatewayToken := (&internalHookTokenCache{home: home}).load
+	busToken := (&busSecretCache{home: home}).load
+	brokerToken := (&ptyBrokerSecretCache{home: home}).load
+	var sseHub *ssehub.Hub
+	if busSockPath := strings.TrimSpace(*busSocket); busSockPath != "" {
+		if hub, hubErr := ssehub.NewHub(busSockPath, busToken); hubErr != nil {
+			log.Printf("cannot start SSE bus hub (%s): %v (continuing with proxy fallback)", busSockPath, hubErr)
+		} else {
+			if brokerSockPath := strings.TrimSpace(*ptyBrokerSocket); brokerSockPath != "" {
+				hub.AttachBroker(brokerSockPath, brokerToken)
+			}
+			sseHub = hub
+			defer func() { _ = sseHub.Close() }()
+		}
+	}
 
 	statusStore := status.NewStore(*hostname)
 	statusStore.SetControlURLMode(controlURLMode(*controlURL))
 	statusStore.SetListenPort(listenPort(*listenAddr))
 	statusStore.SetBuildIdentity(os.Getpid(), info.Version, info.SourceRevision, info.SourceDirty)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	if sseHub != nil {
+		statusStore.SetSSEHubStatsProvider(sseHub.Stats)
+	}
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	authOpener := newAuthOpenGate()
 	statusServer, err := startStatusServer(*statusAddr, statusStore, home, authOpener)
@@ -180,15 +219,28 @@ func run(args []string) int {
 	if screenMediaSocket == "" {
 		screenMediaSocket = filepath.Join(appSupport, "automation", "screen-media.sock")
 	}
+	resolvedUpstreamSocket := strings.TrimSpace(*upstreamSocket)
+	upstreamSocketFallbackTCP := false
+	if upstreamSocketAuto && resolvedUpstreamSocket == defaultUpstreamSocket {
+		if strings.TrimSpace(*upstreamRaw) != "http://127.0.0.1:7773" {
+			resolvedUpstreamSocket = ""
+		} else {
+			upstreamSocketFallbackTCP = true
+		}
+	}
 	handler, err := gateway.NewHandler(gateway.Options{
-		Upstream:               upstream,
-		MaxBodyBytes:           *maxBodyBytes,
-		Mode:                   gateway.ExposureModePairlingConnect,
-		Logger:                 gatewayLogger{store: statusStore},
-		RateLimiter:            gateway.NewMemoryRateLimiter(20, 5*time.Minute),
-		PeerNodeResolver:       peerResolver,
-		GatewayToken:           gatewayToken,
-		ScreenStreamSocketPath: screenMediaSocket,
+		Upstream:                  upstream,
+		UpstreamSocketPath:        resolvedUpstreamSocket,
+		UpstreamSocketFallbackTCP: upstreamSocketFallbackTCP,
+		MaxBodyBytes:              *maxBodyBytes,
+		Mode:                      gateway.ExposureModePairlingConnect,
+		Logger:                    gatewayLogger{store: statusStore, mode: "tailnet"},
+		RateLimiter:               gateway.NewMemoryRateLimiter(20, 5*time.Minute),
+		PeerNodeResolver:          peerResolver,
+		GatewayToken:              gatewayToken,
+		BusToken:                  busToken,
+		SSEHub:                    sseHub,
+		ScreenStreamSocketPath:    screenMediaSocket,
 	})
 	if err != nil {
 		log.Printf("cannot create gateway: %v", err)
@@ -202,6 +254,11 @@ func run(args []string) int {
 		return 1
 	}
 	defer srv.Close()
+	// Register sseHub.Close() AFTER srv.Close() so LIFO guarantees active SSE
+	// handlers flush daemon_restarting while tsnet is still open on any exit path.
+	if sseHub != nil {
+		defer func() { _ = sseHub.Close() }()
+	}
 	statusStore.SetListenerRunning(true)
 	go monitorTailnetState(ctx, srv, statusStore, peerResolver)
 	go monitorUpstream(
@@ -227,13 +284,15 @@ func run(args []string) int {
 			funnelMacIDHash = hex.EncodeToString(sum[:])
 		}
 		funnelHandler, ferr := gateway.NewHandler(gateway.Options{
-			Upstream:        upstream,
-			MaxBodyBytes:    *maxBodyBytes,
-			Mode:            gateway.ExposureModeFunnelBootstrap,
-			Logger:          gatewayLogger{store: statusStore},
-			FunnelLimiter:   gateway.NewFunnelLimiter(120, 5, 6),
-			FunnelMacIDHash: funnelMacIDHash,
-			GatewayToken:    gatewayToken,
+			Upstream:                  upstream,
+			UpstreamSocketPath:        resolvedUpstreamSocket,
+			UpstreamSocketFallbackTCP: upstreamSocketFallbackTCP,
+			MaxBodyBytes:              *maxBodyBytes,
+			Mode:                      gateway.ExposureModeFunnelBootstrap,
+			Logger:                    gatewayLogger{store: statusStore, mode: "funnel"},
+			FunnelLimiter:             gateway.NewFunnelLimiter(120, 5, 6),
+			FunnelMacIDHash:           funnelMacIDHash,
+			GatewayToken:              gatewayToken,
 		})
 		if ferr != nil {
 			log.Printf("cannot create funnel gateway: %v", ferr)
@@ -244,7 +303,7 @@ func run(args []string) int {
 			statusStore.SetLastError(ferr.Error())
 			log.Printf("cannot start funnel listener: %v", ferr)
 		} else {
-			funnelServer = newFunnelHTTPServer(funnelHandler)
+			funnelServer = newFunnelHTTPServer(funnelHandler, ctx)
 			if domains := srv.CertDomains(); len(domains) > 0 {
 				statusStore.SetFunnelHostname(domains[0])
 				log.Printf("pairling-connectd funnel listener open host=%s", domains[0])
@@ -258,6 +317,8 @@ func run(args []string) int {
 		}
 	}
 
+	baseCtxFn := func(net.Listener) context.Context { return ctx }
+
 	// SPEC-p5 §2.1: the loopback SSH-tunnel gateway, off by default. A
 	// SEPARATE handler in ExposureModeSSH — post-pair surface only, no
 	// /pair/* lifecycle — so a user-supplied `ssh -L` targets the perimeter
@@ -265,17 +326,33 @@ func run(args []string) int {
 	// logged but does not bring down the tailnet listener.
 	var sshServer *http.Server
 	if *sshGatewayEnabled {
-		sshHandler, serr := newSSHGatewayHandler(upstream, *maxBodyBytes, *sshGatewayAddr, gatewayToken, screenMediaSocket)
+		sshHandler, serr := newSSHGatewayHandler(
+			upstream,
+			*maxBodyBytes,
+			*sshGatewayAddr,
+			gatewayToken,
+			gatewayLogger{store: statusStore, mode: "ssh"},
+			screenMediaSocket,
+			resolvedUpstreamSocket,
+		)
 		if serr != nil {
 			log.Printf("cannot create ssh gateway: %v", serr)
 			return 1
+		}
+		if sseHub != nil {
+			sshHandler.AttachSSEHub(sseHub, busToken)
 		}
 		sshLn, serr := net.Listen("tcp", *sshGatewayAddr)
 		if serr != nil {
 			statusStore.SetLastError(serr.Error())
 			log.Printf("cannot start ssh gateway listener: %v", serr)
 		} else {
-			sshServer = &http.Server{Handler: sshHandler, ReadHeaderTimeout: 10 * time.Second}
+			sshServer = &http.Server{
+				Handler:           sshHandler,
+				BaseContext:       baseCtxFn,
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       60 * time.Second,
+			}
 			log.Printf("pairling-connectd ssh gateway open addr=%s", *sshGatewayAddr)
 			go func() {
 				if serveErr := sshServer.Serve(sshLn); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -289,6 +366,7 @@ func run(args []string) int {
 	log.Printf("pairling-connectd hostname=%s state_dir=%s listen=%s upstream=%s status=%s", *hostname, *stateDir, *listenAddr, upstream.String(), *statusAddr)
 	server := &http.Server{
 		Handler:           handler,
+		BaseContext:       baseCtxFn,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -299,14 +377,13 @@ func run(args []string) int {
 	}()
 
 	select {
-	case <-ctx.Done():
+	case <-sigCtx.Done():
 		peerResolver.Invalidate()
-		shutdownHTTPServer(server)
-		shutdownHTTPServer(funnelServer)
-		shutdownHTTPServer(sshServer)
+		drainAndShutdown(sseHub, cancel, server, funnelServer, sshServer)
 		return 0
 	case err := <-errCh:
 		peerResolver.Invalidate()
+		drainAndShutdown(sseHub, cancel, server, funnelServer, sshServer)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			statusStore.SetLastError(err.Error())
 			log.Printf("tailnet server stopped: %v", err)
@@ -316,14 +393,43 @@ func run(args []string) int {
 	}
 }
 
-func newFunnelHTTPServer(handler http.Handler) *http.Server {
-	return &http.Server{
+func drainAndShutdown(sseHub *ssehub.Hub, cancel context.CancelFunc, servers ...*http.Server) {
+	// Close sseHub FIRST while HTTP listeners and tsnet remain open so active
+	// SSE handlers flush daemon_restarting cleanly before teardown.
+	if sseHub != nil {
+		_ = sseHub.Close()
+	}
+	// Cancel BaseContext and background workers so non-hub long-lived handlers
+	// exit promptly instead of waiting for shutdownHTTPServer's 3s deadline.
+	if cancel != nil {
+		cancel()
+	}
+	var wg sync.WaitGroup
+	for _, s := range servers {
+		if s == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(srv *http.Server) {
+			defer wg.Done()
+			shutdownHTTPServer(srv)
+		}(s)
+	}
+	wg.Wait()
+}
+
+func newFunnelHTTPServer(handler http.Handler, baseCtx context.Context) *http.Server {
+	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	if baseCtx != nil {
+		srv.BaseContext = func(net.Listener) context.Context { return baseCtx }
+	}
+	return srv
 }
 
 func currentBuildInfo() (buildInfo, error) {
@@ -347,6 +453,10 @@ func writeBuildInfo(writer io.Writer) error {
 	encoder := json.NewEncoder(writer)
 	encoder.SetEscapeHTML(false)
 	return encoder.Encode(info)
+}
+
+func defaultControlURL() string {
+	return strings.TrimSpace(os.Getenv("PAIRLING_CONTROL_URL"))
 }
 
 func controlURLMode(raw string) string {
@@ -457,6 +567,7 @@ func listenPort(addr string) int {
 
 type gatewayLogger struct {
 	store *status.Store
+	mode  string
 }
 
 func (l gatewayLogger) Log(event gateway.Event) {
@@ -465,7 +576,22 @@ func (l gatewayLogger) Log(event gateway.Event) {
 		strings.HasSuffix(event.Path, "/bytes") &&
 		event.Status >= 200 && event.Status < 300
 	if !isQuietChunk {
-		log.Printf("gateway method=%s path=%s status=%d outcome=%s", event.Method, event.Path, event.Status, event.Outcome)
+		var b strings.Builder
+		fmt.Fprintf(&b, "gateway method=%s path=%s status=%d outcome=%s duration_ms=%d",
+			event.Method, event.Path, event.Status, event.Outcome, event.DurationMs)
+		if l.mode != "" {
+			fmt.Fprintf(&b, " mode=%s", l.mode)
+		}
+		if event.RequestID != "" {
+			fmt.Fprintf(&b, " req_id=%s", event.RequestID)
+		}
+		if event.StreamID != "" {
+			fmt.Fprintf(&b, " stream_id=%s", event.StreamID)
+		}
+		if event.Err != "" {
+			fmt.Fprintf(&b, " err=%q", status.Redact(event.Err))
+		}
+		log.Print(b.String())
 	}
 	if l.store != nil {
 		l.store.RecordGatewayEvent(event.Method, event.Path, event.Status, event.Outcome)
@@ -769,6 +895,278 @@ func loadInternalHookToken(home string) string {
 		return ""
 	}
 	return token
+}
+
+type secretFileStamp struct {
+	dev     uint64
+	ino     uint64
+	size    int64
+	mtimeNS int64
+	mode    uint32
+	uid     uint32
+}
+
+func statSecretFile(path string) (secretFileStamp, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return secretFileStamp{}, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return secretFileStamp{}, false
+	}
+	return secretFileStamp{
+		dev:     uint64(st.Dev),
+		ino:     uint64(st.Ino),
+		size:    info.Size(),
+		mtimeNS: info.ModTime().UnixNano(),
+		mode:    uint32(st.Mode),
+		uid:     st.Uid,
+	}, true
+}
+
+func busSecretPath(home string) string {
+	if path := strings.TrimSpace(os.Getenv("PAIRLING_BUS_TOKEN_FILE")); path != "" {
+		return path
+	}
+	return filepath.Join(home, ".claude", "companion", "connectd-bus-token")
+}
+
+func ptyBrokerSecretPath(home string) string {
+	if path := strings.TrimSpace(os.Getenv("PAIRLING_PTY_BROKER_TOKEN_FILE")); path != "" {
+		return path
+	}
+	return filepath.Join(home, ".claude", "companion", "pty-broker-token")
+}
+
+type busSecretCache struct {
+	mu    sync.RWMutex
+	home  string
+	token string
+	stamp secretFileStamp
+}
+
+func (cache *busSecretCache) load() string {
+	path := busSecretPath(cache.home)
+	curStamp, hasStamp := statSecretFile(path)
+	cache.mu.RLock()
+	if hasStamp && cache.token != "" && cache.stamp == curStamp {
+		tok := cache.token
+		cache.mu.RUnlock()
+		return tok
+	}
+	cache.mu.RUnlock()
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	curStamp, hasStamp = statSecretFile(path)
+	if hasStamp && cache.token != "" && cache.stamp == curStamp {
+		return cache.token
+	}
+	cache.token = loadOrCreateBusSecret(cache.home)
+	if nextStamp, ok := statSecretFile(path); ok {
+		cache.stamp = nextStamp
+	} else {
+		cache.stamp = secretFileStamp{}
+	}
+	return cache.token
+}
+
+type ptyBrokerSecretCache struct {
+	mu    sync.RWMutex
+	home  string
+	token string
+	stamp secretFileStamp
+}
+
+func (cache *ptyBrokerSecretCache) load() string {
+	path := ptyBrokerSecretPath(cache.home)
+	curStamp, hasStamp := statSecretFile(path)
+	cache.mu.RLock()
+	if hasStamp && cache.token != "" && cache.stamp == curStamp {
+		tok := cache.token
+		cache.mu.RUnlock()
+		return tok
+	}
+	cache.mu.RUnlock()
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	curStamp, hasStamp = statSecretFile(path)
+	if hasStamp && cache.token != "" && cache.stamp == curStamp {
+		return cache.token
+	}
+	cache.token = readValidOwnerSecret(path)
+	if hasStamp && cache.token != "" {
+		cache.stamp = curStamp
+	} else {
+		cache.stamp = secretFileStamp{}
+	}
+	return cache.token
+}
+
+func readValidOwnerSecret(path string) string {
+	metadata, err := os.Lstat(path)
+	if err != nil || !metadata.Mode().IsRegular() || metadata.Mode().Perm()&0o077 != 0 {
+		return ""
+	}
+	if system, ok := metadata.Sys().(*syscall.Stat_t); !ok || int(system.Uid) != os.Getuid() {
+		return ""
+	}
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	token := strings.TrimSpace(string(payload))
+	if len(token) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(token); err != nil {
+		return ""
+	}
+	return token
+}
+
+func fsyncDir(dirPath string) error {
+	d, err := os.Open(dirPath)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+func isSelfHealableOwnerSecretFile(path string) (absent bool, selfHealable bool) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, false
+		}
+		return false, false
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return false, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Getuid() {
+		return false, false
+	}
+	return false, true
+}
+
+func acquireSecretFileLock(parent string) (*os.File, error) {
+	lockPath := filepath.Join(parent, ".connectd-bus-token.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := lockFile.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = lockFile.Close()
+		return nil, errors.New("invalid bus token lock file")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() {
+		_ = lockFile.Close()
+		return nil, errors.New("bus token lock file uid mismatch")
+	}
+	_ = lockFile.Chmod(0o600)
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		_ = lockFile.Close()
+		return nil, err
+	}
+	return lockFile, nil
+}
+
+func loadOrCreateBusSecret(home string) string {
+	path := strings.TrimSpace(os.Getenv("PAIRLING_BUS_TOKEN_FILE"))
+	if path == "" {
+		path = filepath.Join(home, ".claude", "companion", "connectd-bus-token")
+	}
+	if tok := readValidOwnerSecret(path); tok != "" {
+		return tok
+	}
+	parent := filepath.Dir(path)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return ""
+	}
+	_ = os.Chmod(parent, 0o700)
+
+	lockFile, err := acquireSecretFileLock(parent)
+	if err != nil {
+		return ""
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+
+	// Re-check under flock in case a sibling daemon finished creating it.
+	if tok := readValidOwnerSecret(path); tok != "" {
+		return tok
+	}
+	absent, selfHealable := isSelfHealableOwnerSecretFile(path)
+	if !absent && !selfHealable {
+		// Refuse to overwrite symlinks, foreign-owned files, or files with unsafe perms (e.g. 0644).
+		return ""
+	}
+
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return ""
+	}
+	tok := hex.EncodeToString(buf[:])
+
+	tmpFile, err := os.CreateTemp(parent, ".connectd-bus-token-*.tmp")
+	if err != nil {
+		return ""
+	}
+	tmpPath := tmpFile.Name()
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return ""
+	}
+	payload := tok + "\n"
+	if n, err := tmpFile.WriteString(payload); err != nil || n != len(payload) {
+		_ = tmpFile.Close()
+		return ""
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return ""
+	}
+	if err := tmpFile.Close(); err != nil {
+		return ""
+	}
+
+	if absent {
+		if err := os.Link(tmpPath, path); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return readValidOwnerSecret(path)
+			}
+			return ""
+		}
+		_ = os.Remove(tmpPath)
+		published = true
+	} else {
+		if err := os.Rename(tmpPath, path); err != nil {
+			return ""
+		}
+		published = true
+	}
+	if err := fsyncDir(parent); err != nil {
+		log.Printf("connectd-bus-token parent dir fsync failed: %v", err)
+	}
+	return tok
 }
 
 func monitorTailnetState(
@@ -1215,11 +1613,11 @@ func refreshUpstreamStatus(
 
 	socketPath := strings.TrimSpace(pairlingControlSocket)
 	if socketPath != "" {
-		if probePairlingRoute(probeCtx, socketPath, store) {
-			store.SetUpstreamReachable(true)
-			return true
-		}
 		if _, err := os.Lstat(socketPath); err == nil {
+			if probePairlingRoute(probeCtx, socketPath, store) {
+				store.SetUpstreamReachable(true)
+				return true
+			}
 			// The Unix control socket exists, so a failed /routez proof means
 			// upstream semantic readiness failed even if TCP accepts connections.
 			store.SetUpstreamReachable(false)
@@ -1227,7 +1625,7 @@ func refreshUpstreamStatus(
 		}
 	}
 
-	if probeUpstreamReadyz(probeCtx, upstream) {
+	if probeUpstreamReadyz(probeCtx, upstream, store) {
 		store.SetUpstreamReachable(true)
 		return true
 	}
@@ -1235,8 +1633,13 @@ func refreshUpstreamStatus(
 	return false
 }
 
-func probeUpstreamReadyz(ctx context.Context, upstream *url.URL) bool {
+const expectedRuntimeContractVersion = "pairling-runtime-v1"
+
+func probeUpstreamReadyz(ctx context.Context, upstream *url.URL, store *status.Store) bool {
 	if upstream == nil {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/readyz", 0, "upstream_error")
+		}
 		return false
 	}
 	target := *upstream
@@ -1246,26 +1649,51 @@ func probeUpstreamReadyz(ctx context.Context, upstream *url.URL) bool {
 	target.Fragment = ""
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/readyz", 0, "upstream_error")
+		}
 		return false
 	}
 	client := &http.Client{Timeout: upstreamProbeTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/readyz", 0, probeErrorOutcome(err))
+		}
 		return false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/readyz", resp.StatusCode, "upstream_error")
+		}
 		return false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
 	if err != nil || len(body) > 64<<10 {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/readyz", resp.StatusCode, "upstream_error")
+		}
 		return false
 	}
 	var payload struct {
-		OK bool `json:"ok"`
+		OK              bool   `json:"ok"`
+		ContractVersion string `json:"contract_version"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/readyz", resp.StatusCode, "validation_failed")
+		}
 		return false
 	}
-	return payload.OK
+	if !payload.OK || strings.TrimSpace(payload.ContractVersion) != expectedRuntimeContractVersion {
+		if store != nil {
+			store.RecordGatewayEvent(http.MethodGet, "/readyz", resp.StatusCode, "validation_failed")
+		}
+		return false
+	}
+	if store != nil {
+		store.RecordGatewayEvent(http.MethodGet, "/routez", resp.StatusCode, "route_verified")
+	}
+	return true
 }

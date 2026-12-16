@@ -85,6 +85,11 @@ DEFAULT_PAIR_TTL_SECONDS = 600
 DEFAULT_DELEGATE_PAIR_TTL_SECONDS = 120
 MAX_DELEGATE_PAIR_TTL_SECONDS = 180
 DELEGATE_CHALLENGE_TTL_SECONDS = 60
+KNOCK_PAIR_CONTRACT_V1 = "pairling.knock.v1"
+KNOCK_PAIR_TTL_SECONDS = 90
+KNOCK_PAIR_APPROVED_RETENTION_SECONDS = 30
+KNOCK_PAIR_MAX_PENDING = 3
+KNOCK_PAIR_MAX_CODE_ATTEMPTS = 3
 MIN_PAIR_TTL_SECONDS = 60
 MAX_PAIR_TTL_SECONDS = 1800
 PAIR_RECORD_PRUNE_SCAN_LIMIT = 256
@@ -738,6 +743,431 @@ class DelegatePairingStore:
         return verify_p256_signature(point_b64, expected_msg, signature_der)
 
 
+def _sanitize_knock_label(value: object, *, fallback: str, max_len: int) -> str:
+    raw = str(value or "")
+    cleaned = "".join(ch if ch.isprintable() and ch not in "\r\n\t" else " " for ch in raw)
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return fallback
+    return cleaned[:max_len]
+
+
+def derive_knock_material(
+    *,
+    shared_secret: bytes,
+    install_id: str,
+    knock_id: str,
+    phone_ephemeral_pub: bytes,
+    mac_ephemeral_pub: bytes,
+    knock_nonce: bytes,
+) -> tuple[str, bytes, bytes]:
+    """Derive (sas_code_6_digits, wrap_key_32, status_key_32) for pairling.knock.v1."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    if len(shared_secret) != 32 or secrets.compare_digest(shared_secret, b"\x00" * 32):
+        raise ValueError("invalid X25519 shared secret")
+    if len(phone_ephemeral_pub) != 32 or len(mac_ephemeral_pub) != 32:
+        raise ValueError("ephemeral public keys must be 32 raw bytes")
+    if len(knock_nonce) != 12:
+        raise ValueError("knock nonce must be 12 raw bytes")
+    clean_install = str(install_id or "").strip()
+    clean_knock = str(knock_id or "").strip()
+    if not clean_install or not clean_knock:
+        raise ValueError("install_id and knock_id are required")
+
+    transcript = (
+        f"{KNOCK_PAIR_CONTRACT_V1}\n{clean_install}\n{clean_knock}\n".encode("utf-8")
+        + phone_ephemeral_pub
+        + mac_ephemeral_pub
+        + knock_nonce
+    )
+    salt = hashlib.sha256(transcript).digest()
+    sas_bytes = HKDF(
+        algorithm=hashes.SHA256(),
+        length=4,
+        salt=salt,
+        info=b"pairling.knock.sas.v1",
+    ).derive(shared_secret)
+    sas_code = f"{int.from_bytes(sas_bytes, 'big') % 1_000_000:06d}"
+    wrap_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        info=b"pairling.knock.wrap.v1",
+    ).derive(shared_secret)
+    status_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        info=b"pairling.knock.status.v1",
+    ).derive(shared_secret)
+    return sas_code, wrap_key, status_key
+
+
+def compute_knock_status_proof(
+    *,
+    status_key: bytes,
+    install_id: str,
+    knock_id: str,
+) -> str:
+    msg = f"pairling.knock.status.v1\n{install_id}\n{knock_id}".encode("utf-8")
+    return hmac.new(status_key, msg, hashlib.sha256).hexdigest()
+
+
+def seal_knock_invite(
+    *,
+    wrap_key: bytes,
+    knock_nonce: bytes,
+    install_id: str,
+    knock_id: str,
+    invite_payload: dict,
+) -> str:
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+    aad = f"pairling.knock.invite.v1\n{install_id}\n{knock_id}".encode("utf-8")
+    plaintext = json.dumps(invite_payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ciphertext = ChaCha20Poly1305(wrap_key).encrypt(knock_nonce, plaintext, aad)
+    return base64.b64encode(ciphertext).decode("ascii")
+
+
+def unseal_knock_invite(
+    *,
+    wrap_key: bytes,
+    knock_nonce: bytes,
+    install_id: str,
+    knock_id: str,
+    sealed_invite_b64: str,
+) -> dict:
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+    aad = f"pairling.knock.invite.v1\n{install_id}\n{knock_id}".encode("utf-8")
+    ciphertext = base64.b64decode(sealed_invite_b64.encode("ascii"), validate=True)
+    plaintext = ChaCha20Poly1305(wrap_key).decrypt(knock_nonce, ciphertext, aad)
+    parsed = json.loads(plaintext.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("sealed invite payload must be a JSON object")
+    return parsed
+
+
+@dataclass
+class _KnockRecord:
+    knock_id: str
+    install_id: str
+    device_name: str
+    device_model: str
+    transport: str
+    peer_hint: str
+    knock_nonce: bytes
+    mac_ephemeral_pub_b64: str
+    sas_code: str
+    wrap_key: bytes | None
+    status_key: bytes
+    created_at: float
+    expires_at: float
+    status: str = "pending"
+    sealed_invite_b64: str | None = None
+    pair_id: str | None = None
+    approved_at: float | None = None
+    code_attempts: int = 0
+    approval_method: str | None = None
+
+
+class KnockPairingStore:
+    """In-memory store for Bonjour and Tailnet knock-to-pair approvals.
+
+    Keeps pairing secrets strictly out of plaintext transport:
+    1. Phone sends ephemeral X25519 pubkey + 12-byte nonce (`POST /pair/knock`).
+    2. Mac generates ephemeral X25519 keypair and derives a 6-digit SAS code
+       plus wrap/status keys. `sas_code` is NEVER returned to the phone.
+    3. Native `Pairling.app` prompts the Mac user with Touch ID (visual 6-digit
+       match) or manual 6-digit code entry over the owner-only AF_UNIX socket.
+    4. Only after Mac approval does the Mac mint a fresh WS3 PSK invite, seal
+       it under `wrap_key` (ChaCha20-Poly1305), and expose the ciphertext to
+       the authenticated phone status poll.
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: int = KNOCK_PAIR_TTL_SECONDS,
+        max_pending: int = KNOCK_PAIR_MAX_PENDING,
+        max_code_attempts: int = KNOCK_PAIR_MAX_CODE_ATTEMPTS,
+    ):
+        self.ttl_seconds = max(30, min(int(ttl_seconds), 180))
+        self.max_pending = max(1, min(int(max_pending), 16))
+        self.max_code_attempts = max(1, min(int(max_code_attempts), 5))
+        self._lock = threading.Lock()
+        self._knocks: OrderedDict[str, _KnockRecord] = OrderedDict()
+
+    def _prune_locked(self, now: float) -> None:
+        stale_ids: list[str] = []
+        for knock_id, record in self._knocks.items():
+            if record.status == "pending" and now >= record.expires_at:
+                record.status = "expired"
+                record.wrap_key = None
+            if record.status == "approved":
+                retention_until = max(
+                    record.expires_at,
+                    (record.approved_at or now) + KNOCK_PAIR_APPROVED_RETENTION_SECONDS,
+                )
+                if now >= retention_until:
+                    stale_ids.append(knock_id)
+            elif record.status in {"rejected", "expired"}:
+                if now >= record.expires_at + 30.0:
+                    stale_ids.append(knock_id)
+        for knock_id in stale_ids:
+            self._knocks.pop(knock_id, None)
+
+    def create_knock(
+        self,
+        *,
+        install_id: str,
+        phone_ephemeral_pub_b64: str,
+        knock_nonce_b64: str,
+        device_name: str,
+        device_model: str = "",
+        transport: str = "tailnet",
+        peer_hint: str = "",
+        now: float | None = None,
+    ) -> dict:
+        from cryptography.hazmat.primitives.asymmetric.x25519 import (
+            X25519PrivateKey,
+            X25519PublicKey,
+        )
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        clean_install = normalize_install_id(install_id)
+        if not clean_install:
+            raise PairingError("invalid_install_id", 400, "Mac install_id is unavailable")
+        clean_transport = str(transport or "").strip().lower()
+        if clean_transport not in {"bonjour", "tailnet"}:
+            raise PairingError("invalid_transport", 400, "transport must be 'bonjour' or 'tailnet'")
+        try:
+            phone_pub_raw = base64.b64decode(str(phone_ephemeral_pub_b64 or "").encode("ascii"), validate=True)
+            knock_nonce_raw = base64.b64decode(str(knock_nonce_b64 or "").encode("ascii"), validate=True)
+        except Exception as exc:
+            raise PairingError("invalid_knock_crypto", 400, "invalid base64 key or nonce") from exc
+        if len(phone_pub_raw) != 32:
+            raise PairingError("invalid_knock_crypto", 400, "phone_ephemeral_pub must be 32 bytes")
+        if len(knock_nonce_raw) != 12:
+            raise PairingError("invalid_knock_crypto", 400, "knock_nonce must be 12 bytes")
+
+        try:
+            phone_pub = X25519PublicKey.from_public_bytes(phone_pub_raw)
+            mac_priv = X25519PrivateKey.generate()
+            mac_pub_raw = mac_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+            shared_secret = mac_priv.exchange(phone_pub)
+        except Exception as exc:
+            raise PairingError("invalid_knock_crypto", 400, "X25519 key agreement failed") from exc
+
+        knock_id = f"knk_{secrets.token_hex(12)}"
+        try:
+            sas_code, wrap_key, status_key = derive_knock_material(
+                shared_secret=shared_secret,
+                install_id=clean_install,
+                knock_id=knock_id,
+                phone_ephemeral_pub=phone_pub_raw,
+                mac_ephemeral_pub=mac_pub_raw,
+                knock_nonce=knock_nonce_raw,
+            )
+        except ValueError as exc:
+            raise PairingError("invalid_knock_crypto", 400, str(exc)) from exc
+
+        clean_name = _sanitize_knock_label(device_name, fallback="iOS Device", max_len=64)
+        clean_model = _sanitize_knock_label(device_model, fallback="", max_len=32)
+        clean_peer = _sanitize_knock_label(peer_hint, fallback="", max_len=64)
+        ts = time.time() if now is None else float(now)
+        expires_at = ts + self.ttl_seconds
+
+        with self._lock:
+            self._prune_locked(ts)
+            pending_count = sum(1 for item in self._knocks.values() if item.status == "pending")
+            if pending_count >= self.max_pending:
+                raise PairingError(
+                    "too_many_pending_knocks",
+                    429,
+                    "This Mac already has pending pairing requests. Approve or decline them first.",
+                )
+            record = _KnockRecord(
+                knock_id=knock_id,
+                install_id=clean_install,
+                device_name=clean_name,
+                device_model=clean_model,
+                transport=clean_transport,
+                peer_hint=clean_peer,
+                knock_nonce=knock_nonce_raw,
+                mac_ephemeral_pub_b64=base64.b64encode(mac_pub_raw).decode("ascii"),
+                sas_code=sas_code,
+                wrap_key=wrap_key,
+                status_key=status_key,
+                created_at=ts,
+                expires_at=expires_at,
+            )
+            self._knocks[knock_id] = record
+
+        return {
+            "contract": KNOCK_PAIR_CONTRACT_V1,
+            "knock_id": knock_id,
+            "install_id": clean_install,
+            "mac_ephemeral_pub": record.mac_ephemeral_pub_b64,
+            "expires_at": expires_at,
+            "ttl_seconds": self.ttl_seconds,
+        }
+
+    def list_pending_for_mac(self, *, now: float | None = None) -> list[dict]:
+        """Return pending knocks INCLUDING `sas_code` for the local Mac UI only."""
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            items = []
+            for record in self._knocks.values():
+                if record.status != "pending":
+                    continue
+                items.append(
+                    {
+                        "knock_id": record.knock_id,
+                        "device_name": record.device_name,
+                        "device_model": record.device_model,
+                        "transport": record.transport,
+                        "peer_hint": record.peer_hint,
+                        "sas_code": record.sas_code,
+                        "created_at": record.created_at,
+                        "expires_at": record.expires_at,
+                        "attempts_remaining": max(0, self.max_code_attempts - record.code_attempts),
+                    }
+                )
+            return items
+
+    def approve_knock(
+        self,
+        *,
+        knock_id: str,
+        approval_method: str,
+        invite_factory: Callable[[], dict],
+        sas_code: str | None = None,
+        now: float | None = None,
+    ) -> dict:
+        clean_id = str(knock_id or "").strip()
+        clean_method = str(approval_method or "").strip().lower()
+        if clean_method not in {"touch_id", "code"}:
+            raise PairingError(
+                "invalid_approval_method",
+                400,
+                "approval_method must be 'touch_id' or 'code'",
+            )
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            record = self._knocks.get(clean_id)
+            if record is None or record.status == "expired":
+                raise PairingError("knock_expired", 410, "This pairing request has expired.")
+            if record.status == "rejected":
+                raise PairingError("knock_rejected", 409, "This pairing request was declined.")
+            if record.status == "approved":
+                return {
+                    "knock_id": record.knock_id,
+                    "status": "approved",
+                    "pair_id": record.pair_id,
+                    "approval_method": record.approval_method,
+                }
+            if clean_method == "code":
+                supplied = "".join(ch for ch in str(sas_code or "") if ch.isdigit())
+                if len(supplied) != 6 or not secrets.compare_digest(supplied, record.sas_code):
+                    record.code_attempts += 1
+                    remaining = max(0, self.max_code_attempts - record.code_attempts)
+                    if remaining == 0:
+                        record.status = "rejected"
+                        record.wrap_key = None
+                    raise PairingError(
+                        "sas_code_mismatch",
+                        403,
+                        (
+                            "Security code did not match. Request cancelled after too many attempts."
+                            if remaining == 0
+                            else f"Security code did not match ({remaining} attempts left)."
+                        ),
+                    )
+            wrap_key = record.wrap_key
+            if wrap_key is None:
+                raise PairingError("knock_expired", 410, "This pairing request is no longer active.")
+            install_id = record.install_id
+            knock_nonce = record.knock_nonce
+
+        # Mint the single-use WS3 PSK invite outside the knock store lock.
+        invite_payload = invite_factory()
+        sealed_b64 = seal_knock_invite(
+            wrap_key=wrap_key,
+            knock_nonce=knock_nonce,
+            install_id=install_id,
+            knock_id=clean_id,
+            invite_payload=invite_payload,
+        )
+
+        with self._lock:
+            record = self._knocks.get(clean_id)
+            if record is None or record.status != "pending":
+                raise PairingError("knock_expired", 410, "This pairing request expired during approval.")
+            record.status = "approved"
+            record.sealed_invite_b64 = sealed_b64
+            record.pair_id = str(invite_payload.get("pair_id") or "")
+            record.approved_at = ts
+            record.approval_method = clean_method
+            record.wrap_key = None
+            return {
+                "knock_id": record.knock_id,
+                "status": "approved",
+                "pair_id": record.pair_id,
+                "approval_method": clean_method,
+            }
+
+    def reject_knock(self, *, knock_id: str, now: float | None = None) -> dict:
+        clean_id = str(knock_id or "").strip()
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            record = self._knocks.get(clean_id)
+            if record is None:
+                return {"knock_id": clean_id, "status": "expired"}
+            record.status = "rejected"
+            record.wrap_key = None
+            record.sealed_invite_b64 = None
+            return {"knock_id": record.knock_id, "status": "rejected"}
+
+    def status_for_phone(
+        self,
+        *,
+        knock_id: str,
+        proof_hex: str,
+        now: float | None = None,
+    ) -> dict:
+        clean_id = str(knock_id or "").strip()
+        clean_proof = str(proof_hex or "").strip().lower()
+        if not clean_id or len(clean_proof) != 64:
+            raise PairingError("invalid_knock_proof", 403, "Invalid knock status proof.")
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            record = self._knocks.get(clean_id)
+            if record is None:
+                return {"knock_id": clean_id, "status": "expired"}
+            expected = compute_knock_status_proof(
+                status_key=record.status_key,
+                install_id=record.install_id,
+                knock_id=record.knock_id,
+            )
+            if not secrets.compare_digest(clean_proof, expected):
+                raise PairingError("invalid_knock_proof", 403, "Invalid knock status proof.")
+            response: dict = {
+                "knock_id": record.knock_id,
+                "status": record.status,
+                "expires_at": record.expires_at,
+            }
+            if record.status == "approved" and record.sealed_invite_b64:
+                response["sealed_invite_b64"] = record.sealed_invite_b64
+            return response
+
+
 @dataclass(frozen=True)
 class PairStart:
     pair_id: str
@@ -1364,23 +1794,20 @@ class PairingStore:
         try:
             tmp_fd = os.open(tmp.name, tmp_flags, 0o600, dir_fd=root_fd)
             try:
-                with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                fh = os.fdopen(tmp_fd, "w", encoding="utf-8")
+                tmp_fd = -1
+                with fh:
                     json.dump(record, fh, indent=2, sort_keys=True)
                     fh.write("\n")
                     fh.flush()
                     os.fsync(fh.fileno())
-            except Exception:
-                try:
-                    os.close(tmp_fd)
-                except OSError:
-                    pass
-                raise
-            os.replace(
-                tmp.name,
-                path.name,
-                src_dir_fd=root_fd,
-                dst_dir_fd=root_fd,
-            )
+            finally:
+                if tmp_fd >= 0:
+                    try:
+                        os.close(tmp_fd)
+                    except OSError:
+                        pass
+            os.replace(tmp.name, path.name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
         except OSError as exc:
             try:
                 os.unlink(tmp.name, dir_fd=root_fd)

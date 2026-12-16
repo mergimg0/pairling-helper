@@ -47,6 +47,54 @@ const permissionWaiters = new Map();
 const questionWaiters = new Map();
 const preInitEvents = [];
 const resolvedApprovalIds = new Set();
+const streamScopeState = new Map();
+const streamMessageHistory = new Map();
+
+function rememberStreamMessageState(scopeKey, messageId) {
+  const state = {
+    messageId: typeof messageId === "string" && messageId ? messageId : null,
+    blocks: [],
+    nextFallbackIndex: 0,
+  };
+  streamScopeState.set(scopeKey, state);
+  if (state.messageId) {
+    streamMessageHistory.delete(state.messageId);
+    streamMessageHistory.set(state.messageId, state);
+    while (streamMessageHistory.size > 16) {
+      const oldest = streamMessageHistory.keys().next().value;
+      if (oldest === undefined) break;
+      streamMessageHistory.delete(oldest);
+    }
+  }
+  return state;
+}
+
+function matchAssistantBlockIndex(msgState, block, position, blockCount) {
+  const blockType = typeof block?.type === "string" ? block.type : "";
+  const toolId = blockType === "tool_use" && typeof block?.id === "string" ? block.id : null;
+  if (msgState && Array.isArray(msgState.blocks)) {
+    for (const entry of msgState.blocks) {
+      if (entry.consumed) continue;
+      if (entry.type !== blockType) continue;
+      if (toolId && entry.toolUseId && entry.toolUseId !== toolId) continue;
+      entry.consumed = true;
+      if (typeof entry.apiIndex === "number" && Number.isInteger(entry.apiIndex) && entry.apiIndex >= 0) {
+        if (entry.apiIndex >= msgState.nextFallbackIndex) {
+          msgState.nextFallbackIndex = entry.apiIndex + 1;
+        }
+        return entry.apiIndex;
+      }
+    }
+    if (blockCount > 1) {
+      if (position >= msgState.nextFallbackIndex) msgState.nextFallbackIndex = position + 1;
+      return position;
+    }
+    const idx = msgState.nextFallbackIndex;
+    msgState.nextFallbackIndex += 1;
+    return idx;
+  }
+  return position;
+}
 
 const SECRET_KEY = /(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|credential|private[_-]?key)/i;
 const SECRET_PATTERNS = [
@@ -1013,25 +1061,78 @@ function normalizeSDKMessage(message) {
     return;
   }
   if (message.type === "stream_event") {
-    const delta = message.event?.delta;
-    if (typeof delta?.text === "string") event("stream_delta", { text: delta.text, role: "assistant" }, message.uuid);
-    else if (typeof delta?.thinking === "string") event("thinking", { text: delta.thinking, role: "assistant" }, message.uuid);
-    else event("lifecycle", { subtype: "stream_event" }, message.uuid);
+    const scopeKey = typeof message.parent_tool_use_id === "string" && message.parent_tool_use_id
+      ? message.parent_tool_use_id
+      : "__root__";
+    const ev = message.event;
+    if (ev?.type === "message_start") {
+      rememberStreamMessageState(scopeKey, ev.message?.id || message.uuid);
+      return;
+    }
+    if (ev?.type === "content_block_start") {
+      const state = streamScopeState.get(scopeKey) || rememberStreamMessageState(scopeKey, message.uuid);
+      const apiIndex = Number.isInteger(ev.index) && ev.index >= 0 ? ev.index : state.blocks.length;
+      state.blocks.push({
+        apiIndex,
+        type: typeof ev.content_block?.type === "string" ? ev.content_block.type : "",
+        toolUseId: typeof ev.content_block?.id === "string" ? ev.content_block.id : null,
+        consumed: false,
+      });
+      return;
+    }
+    if (ev?.type === "content_block_delta") {
+      // Only stream root assistant text deltas into the main transcript bubble.
+      // Thinking deltas and tool input JSON deltas settle via the completed assistant block.
+      if (scopeKey !== "__root__") return;
+      const delta = ev.delta;
+      if (delta?.type === "text_delta" && typeof delta.text === "string" && delta.text.length > 0) {
+        const state = streamScopeState.get(scopeKey);
+        const sourceUuid = state?.messageId || (typeof message.uuid === "string" ? message.uuid : undefined);
+        const apiIndex = Number.isInteger(ev.index) && ev.index >= 0 ? ev.index : 0;
+        const payload = {
+          text: delta.text,
+          role: "assistant",
+          block_index: apiIndex,
+        };
+        if (sourceUuid) payload.source_uuid = sourceUuid;
+        event("stream_delta", payload, message.uuid);
+      }
+      return;
+    }
     return;
   }
   if (message.type === "assistant") {
+    const scopeKey = typeof message.parent_tool_use_id === "string" && message.parent_tool_use_id
+      ? message.parent_tool_use_id
+      : "__root__";
+    const apiMessageId = typeof message.message?.id === "string" && message.message.id
+      ? message.message.id
+      : null;
+    const msgState = (apiMessageId && streamMessageHistory.get(apiMessageId))
+      || streamScopeState.get(scopeKey)
+      || (apiMessageId ? rememberStreamMessageState(scopeKey, apiMessageId) : null);
+    const sourceUuid = apiMessageId || msgState?.messageId || (typeof message.uuid === "string" ? message.uuid : undefined);
     const blocks = Array.isArray(message.message?.content) ? message.message.content : [];
-    for (const block of blocks) {
+    for (let i = 0; i < blocks.length; i += 1) {
+      const block = blocks[i];
+      const blockIndex = matchAssistantBlockIndex(msgState, block, i, blocks.length);
       if (block?.type === "text" && typeof block.text === "string") {
-        event("assistant_message", { text: block.text, role: "assistant" }, message.uuid);
+        const payload = { text: block.text, role: "assistant", block_index: blockIndex };
+        if (sourceUuid) payload.source_uuid = sourceUuid;
+        event("assistant_message", payload, message.uuid);
       } else if (block?.type === "thinking" && typeof block.thinking === "string") {
-        event("thinking", { text: block.thinking, role: "assistant" }, message.uuid);
+        const payload = { text: block.thinking, role: "assistant", block_index: blockIndex };
+        if (sourceUuid) payload.source_uuid = sourceUuid;
+        event("thinking", payload, message.uuid);
       } else if (block?.type === "tool_use") {
-        event("tool_use", {
+        const payload = {
           name: bounded(block.name, 160),
           call_id: bounded(block.id, 256),
           input: block.input,
-        }, block.id || message.uuid);
+          block_index: blockIndex,
+        };
+        if (sourceUuid) payload.source_uuid = sourceUuid;
+        event("tool_use", payload, block.id || message.uuid);
       }
     }
     return;
@@ -1052,6 +1153,8 @@ function normalizeSDKMessage(message) {
     return;
   }
   if (message.type === "result") {
+    streamScopeState.clear();
+    streamMessageHistory.clear();
     event("lifecycle", {
       subtype: "turn_result",
       status: message.subtype === "success" ? "completed" : "failed",

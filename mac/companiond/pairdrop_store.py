@@ -320,11 +320,27 @@ _PAIRDROP_BOOTSTRAPPED_INODES: set[tuple[str, int]] = set()
 UPLOAD_EXPIRY_SWEEP_INTERVAL_SECONDS = 15.0
 
 
+class _ThreadConnOwner:
+    """Per-thread sentinel whose GC triggers automatic SQLite connection cleanup."""
+
+    __slots__ = ("__weakref__",)
+
+
 def _safe_close_pairdrop_conn(conn: sqlite3.Connection) -> None:
     try:
         conn.close()
     except Exception:
         pass
+
+
+def _close_pairdrop_sqlite_conn(
+    conn: sqlite3.Connection,
+    open_connections: set[sqlite3.Connection],
+    connections_lock: threading.Lock,
+) -> None:
+    with connections_lock:
+        open_connections.discard(conn)
+    _safe_close_pairdrop_conn(conn)
 
 
 class PairDropStore:
@@ -864,9 +880,17 @@ class PairDropStore:
                 worker.join(timeout=1.5)
             except Exception:
                 pass
+        finalizer = getattr(self._local, "finalizer", None)
         self._local.conn = None
         self._local.conn_key = None
+        self._local.conn_owner = None
+        self._local.finalizer = None
         self._local.in_use = False
+        if finalizer is not None:
+            try:
+                finalizer.detach()
+            except Exception:
+                pass
         with self._connections_lock:
             conns = list(self._open_connections)
             self._open_connections.clear()
@@ -878,6 +902,7 @@ class PairDropStore:
         finalizer = getattr(self._local, "finalizer", None)
         self._local.conn = None
         self._local.conn_key = None
+        self._local.conn_owner = None
         self._local.finalizer = None
         self._local.in_use = False
         if finalizer is not None:
@@ -886,9 +911,9 @@ class PairDropStore:
             except Exception:
                 pass
         if cached is not None:
-            with self._connections_lock:
-                self._open_connections.discard(cached)
-            _safe_close_pairdrop_conn(cached)
+            _close_pairdrop_sqlite_conn(
+                cached, self._open_connections, self._connections_lock
+            )
 
     def __del__(self) -> None:
         try:
@@ -927,9 +952,17 @@ class PairDropStore:
             if cached is not None:
                 self.close_thread_connection()
             conn, ino = self._open_raw_connection()
-            finalizer = weakref.finalize(self, _safe_close_pairdrop_conn, conn)
+            owner = _ThreadConnOwner()
+            finalizer = weakref.finalize(
+                owner,
+                _close_pairdrop_sqlite_conn,
+                conn,
+                self._open_connections,
+                self._connections_lock,
+            )
             self._local.conn = conn
             self._local.conn_key = (resolved_path, ino)
+            self._local.conn_owner = owner
             self._local.finalizer = finalizer
             with self._connections_lock:
                 self._open_connections.add(conn)

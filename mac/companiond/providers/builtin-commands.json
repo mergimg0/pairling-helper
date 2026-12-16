@@ -41,6 +41,7 @@
     "codex": {
       "verified_version": "0.142.5",
       "commands": [
+        {"name": "/btw",    "description": "Ask a side question without interrupting Codex", "args": "[question]", "execution_kind": "side_question"},
         {"name": "/help",   "description": "Show Codex interactive help", "args": null, "execution_kind": "terminal_modal"},
         {"name": "/status", "description": "Show Codex session status when available", "args": null, "execution_kind": "terminal_modal"},
         {"name": "/model",  "description": "Switch the active Codex model", "args": "<model>", "execution_kind": "structured_control"},
@@ -124,13 +125,21 @@
       ]
     },
     "antigravity": {
-      "verified_version": "1.0.0",
+      "verified_version": "1.5.30",
       "commands": [
+        {"name": "/btw",     "description": "Ask a side question without interrupting Antigravity", "args": "[question]", "execution_kind": "side_question"},
+        {"name": "/model",   "description": "Switch the active Antigravity model", "args": "<model>", "execution_kind": "structured_control"},
+        {"name": "/effort",  "description": "Set thinking effort level", "args": "<level>", "execution_kind": "structured_control"},
+        {"name": "/mode",    "description": "Switch interaction mode (plan, accept-edits, auto)", "args": "[mode]", "execution_kind": "structured_control"},
+        {"name": "/clear",   "description": "Clear conversation context", "args": null, "execution_kind": "structured_control"},
+        {"name": "/compact", "description": "Compact conversation context", "args": "[instructions]", "execution_kind": "structured_control"},
         {"name": "/help",    "description": "Show Antigravity commands", "args": null, "execution_kind": "terminal_modal"},
-        {"name": "/plan",    "description": "Create a step-by-step plan", "args": null, "execution_kind": "prompt_turn"},
-        {"name": "/compact", "description": "Compact conversation context", "args": null, "execution_kind": "structured_control"},
         {"name": "/status",  "description": "Show session status", "args": null, "execution_kind": "terminal_modal"},
-        {"name": "/resume",  "description": "Resume a previous session", "args": "<session_id>", "execution_kind": "structured_control"}
+        {"name": "/usage",   "description": "Show account quota usage", "args": null, "execution_kind": "terminal_modal"},
+        {"name": "/resume",  "description": "Resume a previous Antigravity session", "args": "[session_id]", "execution_kind": "structured_control"},
+        {"name": "/rename",  "description": "Rename this Antigravity session", "args": "<name>", "execution_kind": "structured_control"},
+        {"name": "/exit",    "description": "Exit Antigravity", "args": null, "execution_kind": "structured_control"},
+        {"name": "/quit",    "description": "Quit Antigravity", "args": null, "execution_kind": "structured_control"}
       ]
     }
   }

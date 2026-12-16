@@ -60,6 +60,8 @@ CANONICAL_DAEMON_SOURCE_PATHS = (
     "mac/companiond/providers/registry.py",
     "mac/companiond/providers/registry_data.py",
     "mac/companiond/providers/visibility.py",
+    "mac/protocols/__init__.py",
+    "mac/protocols/session_control.py",
 )
 
 
@@ -115,6 +117,21 @@ def required_release_source_files(source_root: Path) -> dict[str, Path]:
         "mac/companiond/integrations/aperture_cli",
     )
     add_glob(source_root / "mac" / "mcp", "*.py", "mac/mcp")
+    protocols = source_root / "mac" / "protocols"
+    add_glob(protocols, "*.py", "mac/protocols")
+    protocol_schema = (
+        source_root
+        / "thoughts"
+        / "shared"
+        / "specs"
+        / "proof-carrying-session-control-protocol.schema.json"
+    )
+    if not protocol_schema.is_file():
+        protocol_schema = protocols / "proof-carrying-session-control-protocol.schema.json"
+    add(
+        protocol_schema,
+        "mac/protocols/proof-carrying-session-control-protocol.schema.json",
+    )
     add_glob(source_root / "mac" / "install", "*.sh", "mac/install")
     add_glob(source_root / "mac" / "install", "*.py", "mac/install")
     for relative in CANONICAL_DAEMON_SOURCE_PATHS:
